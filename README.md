@@ -78,6 +78,7 @@ Size presets and weight loaders are covered in the [model list](docs/en/04-model
 | Gemma 3 | Text generation / multi-turn chat (text and image input) | [demo.cpp](models/production/gemma3/demo.cpp), [chat.cpp](examples/chat-gemma3/main.cpp) |
 | PaliGemma | Text generation from image and text input | [demo.cpp](models/production/paligemma/demo.cpp) |
 | LFM2.5-VL | Text generation from image and text input (experimental) | [demo.cpp](models/experimental/lfm2vl/demo.cpp) |
+| SmolVLM2 | Text generation from image and text input (experimental) | [demo.cpp](models/experimental/smolvlm2/demo.cpp) |
 | π0 | Action chunks from images, instructions and state | [demo.cpp](models/production/pi0/demo.cpp) |
 | π0.5 | Action chunks from images, instructions and state | [demo.cpp](models/production/pi05/demo.cpp) |
 | Whisper | Speech recognition (transcription) | [demo.cpp](models/experimental/whisper/demo.cpp) |
