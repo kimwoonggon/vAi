@@ -59,3 +59,4 @@ loadWeights<"openai">(net);
 |---|---|
 | [π0](pi0.md) | 3B |
 | [ACT](act.md) | 단일 구성 (LeRobot 기본값) |
+| [VLA-JEPA](vla_jepa.md) (experimental) | 2B (LIBERO) |
