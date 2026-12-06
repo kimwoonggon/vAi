@@ -65,3 +65,4 @@ For new models, see [Writing custom models](../contributing/models.md).
 |---|---|
 | [π0](pi0.md) | 3B |
 | [ACT](act.md) | Single configuration (LeRobot defaults) |
+| [VLA-Adapter](vla_adapter.md) (experimental) | LIBERO-Spatial-Pro (0.5B LLM, 1.4B in all) |

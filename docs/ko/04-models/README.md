@@ -59,3 +59,4 @@ loadWeights<"openai">(net);
 |---|---|
 | [π0](pi0.md) | 3B |
 | [ACT](act.md) | 단일 구성 (LeRobot 기본값) |
+| [VLA-Adapter](vla_adapter.md) (experimental) | LIBERO-Spatial-Pro (LLM 0.5B, 전체 1.4B) |
