@@ -65,3 +65,4 @@ For new models, see [Writing custom models](../contributing/models.md).
 |---|---|
 | [π0](pi0.md) | 3B |
 | [ACT](act.md) | Single configuration (LeRobot defaults) |
+| [Evo-1](evo1.md) (experimental) | LIBERO (0.8B) |
