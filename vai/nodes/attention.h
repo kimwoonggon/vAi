@@ -835,6 +835,17 @@ inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRo
     t.stagingF16 = false;   // shaderFloat16 unknown: fp32 staging
     t.accF16 = false;
 
+    // Mesa KosmicKrisp (Vulkan on Metal, macOS; VK_DRIVER_ID_MESA_KOSMICKRISP = 28, newer
+    // than eva's enum): 4 query rows x 64 keys per tile. Measured on an M3 Pro (Dh 64,
+    // 5184 x 5184 and 9 x 576 x 576 keys, fp16 and fp32): 2.5-3x over 8 x 32 on long rows,
+    // 1.5x on short ones; wider row tiles (16, 32) are 4-7x slower there.
+    constexpr auto kMesaKosmicKrisp = eva::DRIVER_ID(28);
+    if (device.driverID() == kMesaKosmicKrisp && nRows > 4u && t.rowGroups == 1u)
+    {
+        t.wgRows = 4u;
+        t.wgKv = 64u;
+    }
+
     return scalarFlashAttentionTile(t, Dh, device);
 }
 

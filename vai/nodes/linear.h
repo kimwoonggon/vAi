@@ -643,6 +643,18 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
     };
 
     const uint32_t vendor = device.vendorID();
+
+    // Mesa KosmicKrisp (Vulkan on Metal, macOS; VK_DRIVER_ID_MESA_KOSMICKRISP = 28, newer
+    // than eva's enum) runs the scalar kernel fastest on the small tile at every shape
+    // measured (M3 Pro, M x K x N from 32 x 1024 x 4096 to 82944 x 256 x 256): fp16 2-3.5x,
+    // fp32 2-5x over the medium tile ggml gives Apple. The tile changes the accumulation
+    // order, so results move by rounding only (the conformance of SAM 3.1, Evo-1,
+    // VLA-Adapter and VLA-JEPA holds on KosmicKrisp). Without
+    // coopmat only; the other Apple drivers keep ggml's rule.
+    constexpr auto kMesaKosmicKrisp = eva::DRIVER_ID(28);
+    if (!coopmat && device.driverID() == kMesaKosmicKrisp)
+        return 0;
+
     const bool appleLike  = vendor == eva::VENDOR_ID::APPLE          // medium only
                          || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
 

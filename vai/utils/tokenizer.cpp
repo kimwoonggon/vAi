@@ -148,15 +148,27 @@ public:
                 fn(std::string_view(*symbolText_[size_t(s)]), tokenIds_[size_t(s)]);
     }
 
+    // Spellings a word's characters take before any merge: every character
+    // after the first carries `prefix` in front, the last one `suffix` behind
+    // (WordPiece-style "##" continuations, CLIP's "</w>" word ends). Set before
+    // the merges are added, since a merge's result drops the right side's prefix.
+    void setAffixes(std::string prefix, std::string suffix)
+    {
+        prefix_ = std::move(prefix);
+        suffix_ = std::move(suffix);
+    }
+
     void addMerge(std::string_view left, std::string_view right, int rank)
     {
         const SymbolId leftId  = intern(left);
         const SymbolId rightId = intern(right);
 
+        // The reference spells the result as left + right without its prefix.
+        const std::string_view rightTail = right.substr(std::min(prefix_.size(), right.size()));
         std::string merged;
-        merged.reserve(left.size() + right.size());
+        merged.reserve(left.size() + rightTail.size());
         merged.append(left.data(), left.size());
-        merged.append(right.data(), right.size());
+        merged.append(rightTail.data(), rightTail.size());
         const SymbolId resultId = intern(merged);
 
         merges_.emplace(pairKey(leftId, rightId), Merge{ rank, resultId });
@@ -187,6 +199,7 @@ public:
         std::vector<size_t> offsets;
         std::vector<Node> nodes;
         std::vector<Candidate> heap;
+        std::string affixed;
     };
 
     // Splits `text` into the symbols left after all ranked BPE merges. Scratch
@@ -212,10 +225,25 @@ public:
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.resize(scratch.cps.size());
+        const bool affixed = !prefix_.empty() || !suffix_.empty();
         for (size_t i = 0; i < scratch.cps.size(); ++i)
         {
-            auto it = singleCodepointSymbols_.find(scratch.cps[i]);
-            nodes[i].symbol = it == singleCodepointSymbols_.end() ? invalidSymbol : it->second;
+            if (affixed)
+            {
+                auto& piece = scratch.affixed;
+                piece.clear();
+                if (i > 0)
+                    piece += prefix_;
+                piece.append(text.substr(scratch.offsets[i], scratch.offsets[i + 1] - scratch.offsets[i]));
+                if (i + 1 == scratch.cps.size())
+                    piece += suffix_;
+                nodes[i].symbol = symbolId(piece);
+            }
+            else
+            {
+                auto it = singleCodepointSymbols_.find(scratch.cps[i]);
+                nodes[i].symbol = it == singleCodepointSymbols_.end() ? invalidSymbol : it->second;
+            }
             nodes[i].begin = scratch.offsets[i];
             nodes[i].end = scratch.offsets[i + 1];
             nodes[i].prev = i == 0 ? -1 : int(i - 1);
@@ -345,6 +373,7 @@ private:
 
     SymbolId nextSymbolId_ = 0;
     size_t   tokenCount_ = 0;
+    std::string prefix_, suffix_;   // continuing_subword_prefix, end_of_word_suffix
     std::unordered_map<std::string, SymbolId, StringHash, std::equal_to<>> symbolToId_;
     std::vector<const std::string*> symbolText_;   // symbol -> its key in symbolToId_
     std::vector<int> tokenIds_;                    // symbol -> token id, -1 when not a token
@@ -434,6 +463,133 @@ inline bool isUniSpace(char32_t c)
         {0x205F,0x205F}, {0x3000,0x3000},
     };
     return inRanges(c, kRanges, sizeof(kRanges) / sizeof(kRanges[0]));
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// Lowercase - the per-character full lowercase mapping (Rust's char::to_lowercase,
+// which the Lowercase normalizer applies one character at a time, so a capital sigma
+// always becomes U+03C3 and never takes the word-final form). Simple mappings come
+// from a run table derived from Python's str.lower() under Unicode 16.0.0, the
+// version unicode-nfc.h is built from, plus the Unicode 17.0.0 additions (U+A7CE,
+// U+A7D2, U+A7D4, U+16EA0..U+16EB8) so it agrees with tokenizers 0.23 on every code
+// point; U+0130 is the one character whose lowercase is two code points.
+/////////////////////////////////////////////////////////////////////////////////////////
+// lo..hi map to cp + delta, every stride-th code point counting from lo (the other
+// code points in between are the lowercase letters themselves).
+struct LowerRun
+{
+    char32_t lo, hi;
+    int32_t stride, delta;
+};
+
+inline void appendLower(std::string& out, char32_t c)
+{
+    if (c < 0x80)
+    {
+        out += char((c >= 'A' && c <= 'Z') ? c + 32 : c);
+        return;
+    }
+    if (c == 0x0130)   // LATIN CAPITAL LETTER I WITH DOT ABOVE -> i + COMBINING DOT ABOVE
+    {
+        out += 'i';
+        utf8Append(out, 0x0307);
+        return;
+    }
+
+    static const LowerRun kRuns[] = {
+        { 0x0041, 0x005A, 1, 32 },     { 0x00C0, 0x00D6, 1, 32 },     { 0x00D8, 0x00DE, 1, 32 },
+        { 0x0100, 0x012E, 2, 1 },      { 0x0132, 0x0136, 2, 1 },      { 0x0139, 0x0147, 2, 1 },
+        { 0x014A, 0x0176, 2, 1 },      { 0x0178, 0x0178, 1, -121 },   { 0x0179, 0x017D, 2, 1 },
+        { 0x0181, 0x0181, 1, 210 },    { 0x0182, 0x0184, 2, 1 },      { 0x0186, 0x0186, 1, 206 },
+        { 0x0187, 0x0187, 1, 1 },      { 0x0189, 0x018A, 1, 205 },    { 0x018B, 0x018B, 1, 1 },
+        { 0x018E, 0x018E, 1, 79 },     { 0x018F, 0x018F, 1, 202 },    { 0x0190, 0x0190, 1, 203 },
+        { 0x0191, 0x0191, 1, 1 },      { 0x0193, 0x0193, 1, 205 },    { 0x0194, 0x0194, 1, 207 },
+        { 0x0196, 0x0196, 1, 211 },    { 0x0197, 0x0197, 1, 209 },    { 0x0198, 0x0198, 1, 1 },
+        { 0x019C, 0x019C, 1, 211 },    { 0x019D, 0x019D, 1, 213 },    { 0x019F, 0x019F, 1, 214 },
+        { 0x01A0, 0x01A4, 2, 1 },      { 0x01A6, 0x01A6, 1, 218 },    { 0x01A7, 0x01A7, 1, 1 },
+        { 0x01A9, 0x01A9, 1, 218 },    { 0x01AC, 0x01AC, 1, 1 },      { 0x01AE, 0x01AE, 1, 218 },
+        { 0x01AF, 0x01AF, 1, 1 },      { 0x01B1, 0x01B2, 1, 217 },    { 0x01B3, 0x01B5, 2, 1 },
+        { 0x01B7, 0x01B7, 1, 219 },    { 0x01B8, 0x01B8, 1, 1 },      { 0x01BC, 0x01BC, 1, 1 },
+        { 0x01C4, 0x01C4, 1, 2 },      { 0x01C5, 0x01C5, 1, 1 },      { 0x01C7, 0x01C7, 1, 2 },
+        { 0x01C8, 0x01C8, 1, 1 },      { 0x01CA, 0x01CA, 1, 2 },      { 0x01CB, 0x01DB, 2, 1 },
+        { 0x01DE, 0x01EE, 2, 1 },      { 0x01F1, 0x01F1, 1, 2 },      { 0x01F2, 0x01F4, 2, 1 },
+        { 0x01F6, 0x01F6, 1, -97 },    { 0x01F7, 0x01F7, 1, -56 },    { 0x01F8, 0x021E, 2, 1 },
+        { 0x0220, 0x0220, 1, -130 },   { 0x0222, 0x0232, 2, 1 },      { 0x023A, 0x023A, 1, 10795 },
+        { 0x023B, 0x023B, 1, 1 },      { 0x023D, 0x023D, 1, -163 },   { 0x023E, 0x023E, 1, 10792 },
+        { 0x0241, 0x0241, 1, 1 },      { 0x0243, 0x0243, 1, -195 },   { 0x0244, 0x0244, 1, 69 },
+        { 0x0245, 0x0245, 1, 71 },     { 0x0246, 0x024E, 2, 1 },      { 0x0370, 0x0372, 2, 1 },
+        { 0x0376, 0x0376, 1, 1 },      { 0x037F, 0x037F, 1, 116 },    { 0x0386, 0x0386, 1, 38 },
+        { 0x0388, 0x038A, 1, 37 },     { 0x038C, 0x038C, 1, 64 },     { 0x038E, 0x038F, 1, 63 },
+        { 0x0391, 0x03A1, 1, 32 },     { 0x03A3, 0x03AB, 1, 32 },     { 0x03CF, 0x03CF, 1, 8 },
+        { 0x03D8, 0x03EE, 2, 1 },      { 0x03F4, 0x03F4, 1, -60 },    { 0x03F7, 0x03F7, 1, 1 },
+        { 0x03F9, 0x03F9, 1, -7 },     { 0x03FA, 0x03FA, 1, 1 },      { 0x03FD, 0x03FF, 1, -130 },
+        { 0x0400, 0x040F, 1, 80 },     { 0x0410, 0x042F, 1, 32 },     { 0x0460, 0x0480, 2, 1 },
+        { 0x048A, 0x04BE, 2, 1 },      { 0x04C0, 0x04C0, 1, 15 },     { 0x04C1, 0x04CD, 2, 1 },
+        { 0x04D0, 0x052E, 2, 1 },      { 0x0531, 0x0556, 1, 48 },     { 0x10A0, 0x10C5, 1, 7264 },
+        { 0x10C7, 0x10C7, 1, 7264 },   { 0x10CD, 0x10CD, 1, 7264 },   { 0x13A0, 0x13EF, 1, 38864 },
+        { 0x13F0, 0x13F5, 1, 8 },      { 0x1C89, 0x1C89, 1, 1 },      { 0x1C90, 0x1CBA, 1, -3008 },
+        { 0x1CBD, 0x1CBF, 1, -3008 },  { 0x1E00, 0x1E94, 2, 1 },      { 0x1E9E, 0x1E9E, 1, -7615 },
+        { 0x1EA0, 0x1EFE, 2, 1 },      { 0x1F08, 0x1F0F, 1, -8 },     { 0x1F18, 0x1F1D, 1, -8 },
+        { 0x1F28, 0x1F2F, 1, -8 },     { 0x1F38, 0x1F3F, 1, -8 },     { 0x1F48, 0x1F4D, 1, -8 },
+        { 0x1F59, 0x1F5F, 2, -8 },     { 0x1F68, 0x1F6F, 1, -8 },     { 0x1F88, 0x1F8F, 1, -8 },
+        { 0x1F98, 0x1F9F, 1, -8 },     { 0x1FA8, 0x1FAF, 1, -8 },     { 0x1FB8, 0x1FB9, 1, -8 },
+        { 0x1FBA, 0x1FBB, 1, -74 },    { 0x1FBC, 0x1FBC, 1, -9 },     { 0x1FC8, 0x1FCB, 1, -86 },
+        { 0x1FCC, 0x1FCC, 1, -9 },     { 0x1FD8, 0x1FD9, 1, -8 },     { 0x1FDA, 0x1FDB, 1, -100 },
+        { 0x1FE8, 0x1FE9, 1, -8 },     { 0x1FEA, 0x1FEB, 1, -112 },   { 0x1FEC, 0x1FEC, 1, -7 },
+        { 0x1FF8, 0x1FF9, 1, -128 },   { 0x1FFA, 0x1FFB, 1, -126 },   { 0x1FFC, 0x1FFC, 1, -9 },
+        { 0x2126, 0x2126, 1, -7517 },  { 0x212A, 0x212A, 1, -8383 },  { 0x212B, 0x212B, 1, -8262 },
+        { 0x2132, 0x2132, 1, 28 },     { 0x2160, 0x216F, 1, 16 },     { 0x2183, 0x2183, 1, 1 },
+        { 0x24B6, 0x24CF, 1, 26 },     { 0x2C00, 0x2C2F, 1, 48 },     { 0x2C60, 0x2C60, 1, 1 },
+        { 0x2C62, 0x2C62, 1, -10743 }, { 0x2C63, 0x2C63, 1, -3814 },  { 0x2C64, 0x2C64, 1, -10727 },
+        { 0x2C67, 0x2C6B, 2, 1 },      { 0x2C6D, 0x2C6D, 1, -10780 }, { 0x2C6E, 0x2C6E, 1, -10749 },
+        { 0x2C6F, 0x2C6F, 1, -10783 }, { 0x2C70, 0x2C70, 1, -10782 }, { 0x2C72, 0x2C72, 1, 1 },
+        { 0x2C75, 0x2C75, 1, 1 },      { 0x2C7E, 0x2C7F, 1, -10815 }, { 0x2C80, 0x2CE2, 2, 1 },
+        { 0x2CEB, 0x2CED, 2, 1 },      { 0x2CF2, 0x2CF2, 1, 1 },      { 0xA640, 0xA66C, 2, 1 },
+        { 0xA680, 0xA69A, 2, 1 },      { 0xA722, 0xA72E, 2, 1 },      { 0xA732, 0xA76E, 2, 1 },
+        { 0xA779, 0xA77B, 2, 1 },      { 0xA77D, 0xA77D, 1, -35332 }, { 0xA77E, 0xA786, 2, 1 },
+        { 0xA78B, 0xA78B, 1, 1 },      { 0xA78D, 0xA78D, 1, -42280 }, { 0xA790, 0xA792, 2, 1 },
+        { 0xA796, 0xA7A8, 2, 1 },      { 0xA7AA, 0xA7AA, 1, -42308 }, { 0xA7AB, 0xA7AB, 1, -42319 },
+        { 0xA7AC, 0xA7AC, 1, -42315 }, { 0xA7AD, 0xA7AD, 1, -42305 }, { 0xA7AE, 0xA7AE, 1, -42308 },
+        { 0xA7B0, 0xA7B0, 1, -42258 }, { 0xA7B1, 0xA7B1, 1, -42282 }, { 0xA7B2, 0xA7B2, 1, -42261 },
+        { 0xA7B3, 0xA7B3, 1, 928 },    { 0xA7B4, 0xA7C2, 2, 1 },      { 0xA7C4, 0xA7C4, 1, -48 },
+        { 0xA7C5, 0xA7C5, 1, -42307 }, { 0xA7C6, 0xA7C6, 1, -35384 }, { 0xA7C7, 0xA7C9, 2, 1 },
+        { 0xA7CB, 0xA7CB, 1, -42343 }, { 0xA7CC, 0xA7CE, 2, 1 },      { 0xA7D0, 0xA7D4, 2, 1 },
+        { 0xA7D6, 0xA7DA, 2, 1 },      { 0xA7DC, 0xA7DC, 1, -42561 }, { 0xA7F5, 0xA7F5, 1, 1 },
+        { 0xFF21, 0xFF3A, 1, 32 },     { 0x10400, 0x10427, 1, 40 },   { 0x104B0, 0x104D3, 1, 40 },
+        { 0x10570, 0x1057A, 1, 39 },   { 0x1057C, 0x1058A, 1, 39 },   { 0x1058C, 0x10592, 1, 39 },
+        { 0x10594, 0x10595, 1, 39 },   { 0x10C80, 0x10CB2, 1, 64 },   { 0x10D50, 0x10D65, 1, 32 },
+        { 0x118A0, 0x118BF, 1, 32 },   { 0x16E40, 0x16E5F, 1, 32 },   { 0x16EA0, 0x16EB8, 1, 27 },
+        { 0x1E900, 0x1E921, 1, 34 },
+    };
+    const LowerRun* end = kRuns + sizeof(kRuns) / sizeof(kRuns[0]);
+    const LowerRun* run = std::upper_bound(kRuns, end, c, [](char32_t v, const LowerRun& r) { return v < r.lo; });
+    if (run != kRuns)
+    {
+        --run;
+        if (c <= run->hi && (c - run->lo) % char32_t(run->stride) == 0)
+            c = char32_t(int32_t(c) + run->delta);
+    }
+    utf8Append(out, c);
+}
+
+inline void lowercase(std::string& text)
+{
+    // Text without a byte >= 0x80 or an upper-case ASCII letter is left untouched.
+    bool change = false;
+    for (unsigned char c : text)
+        if (c >= 0x80 || (c >= 'A' && c <= 'Z'))
+        {
+            change = true;
+            break;
+        }
+    if (!change)
+        return;
+
+    std::string out;
+    out.reserve(text.size());
+    utf8ForEach(text, [&](char32_t cp) { appendLower(out, cp); });
+    text = std::move(out);
 }
 
 
@@ -855,6 +1011,7 @@ struct SplitStep
 
     std::unique_ptr<Regex> pattern;
     Behavior behavior = isolated;
+    bool invert = false;   // the matches are the pieces, and the text between them the delimiters
 };
 
 
@@ -1076,12 +1233,41 @@ inline void normalizeNfc(std::string& text)
 /////////////////////////////////////////////////////////////////////////////////////////
 struct TextStep
 {
-    enum Kind { Prepend, Replace, Nfc };
+    enum Kind { Prepend, Replace, Nfc, Lowercase };
 
     Kind kind = Replace;
     std::string from;   // replace: the literal being matched
     std::string to;     // the text put in its place, or prepended
+    std::shared_ptr<const Regex> pattern;   // replace: a regex matched instead of `from`
 };
+
+// Every leftmost non-empty match, left to right, gives way to `to`.
+inline void replaceRegex(const Regex& pattern, const std::string& to, std::string& text)
+{
+    std::vector<char32_t> cps;
+    std::vector<size_t> offsets;
+    utf8Decode(text, cps, offsets);
+
+    std::string out;
+    size_t copied = 0;   // byte offset of the first input byte not yet in `out`
+    for (size_t i = 0; i < cps.size();)
+    {
+        size_t end = i;
+        if (!pattern.matchAt(cps, i, end) || end <= i)
+        {
+            ++i;
+            continue;
+        }
+        out.append(text, copied, offsets[i] - copied);
+        out += to;
+        copied = offsets[end];
+        i = end;
+    }
+    if (copied == 0)
+        return;   // nothing matched
+    out.append(text, copied, std::string::npos);
+    text = std::move(out);
+}
 
 inline void applyTextSteps(const std::vector<TextStep>& steps, std::string& text)
 {
@@ -1095,6 +1281,16 @@ inline void applyTextSteps(const std::vector<TextStep>& steps, std::string& text
         if (step.kind == TextStep::Nfc)
         {
             normalizeNfc(text);
+            continue;
+        }
+        if (step.kind == TextStep::Lowercase)
+        {
+            lowercase(text);
+            continue;
+        }
+        if (step.pattern)
+        {
+            replaceRegex(*step.pattern, step.to, text);
             continue;
         }
         if (step.from.empty())
@@ -1312,6 +1508,12 @@ class Tokenizer::Impl
         std::vector<std::string_view> piecesB;
         std::vector<char32_t> splitCps;
         std::vector<size_t> splitOffsets;
+        struct SplitSpan   // a code-point range of one inverted Split
+        {
+            size_t from, to;
+            bool delimiter;
+        };
+        std::vector<SplitSpan> splitSpans;
         tokenizer_detail::BpeModel::SegmentScratch bpe;
     };
 
@@ -1367,6 +1569,12 @@ class Tokenizer::Impl
                     out.push_back(text.substr(offs[from], offs[to] - offs[from]));
             };
 
+            if (step.invert)
+            {
+                splitInverted(step, emit);
+                return;
+            }
+
             size_t piece = 0;
             size_t i = 0;
             while (i < cps.size())
@@ -1393,6 +1601,93 @@ class Tokenizer::Impl
                 i = end;
             }
             emit(piece, cps.size());
+        }
+
+        // An inverted Split swaps the roles: the text between matches is what the
+        // behavior treats as the delimiter. Splits the code points splitWith just
+        // decoded the way the reference does: into alternating matched / unmatched
+        // spans first, then joined or dropped by the behavior.
+        template <typename Emit>
+        void splitInverted(const tokenizer_detail::SplitStep& step, Emit&& emit)
+        {
+            using Split = tokenizer_detail::SplitStep;
+            const auto& cps = scratch_.splitCps;
+
+            auto& spans = scratch_.splitSpans;
+            spans.clear();
+            size_t gap = 0;
+            for (size_t i = 0; i < cps.size();)
+            {
+                size_t end = i;
+                if (!step.pattern->matchAt(cps, i, end) || end <= i)
+                {
+                    ++i;
+                    continue;
+                }
+                if (gap < i)
+                    spans.push_back({ gap, i, true });
+                spans.push_back({ i, end, false });
+                gap = i = end;
+            }
+            if (gap < cps.size())
+                spans.push_back({ gap, cps.size(), true });
+
+            switch (step.behavior)
+            {
+            case Split::isolated:
+                for (const auto& s : spans)
+                    emit(s.from, s.to);
+                break;
+            case Split::removed:
+                for (const auto& s : spans)
+                    if (!s.delimiter)
+                        emit(s.from, s.to);
+                break;
+            case Split::mergedWithPrevious:
+            {
+                // A delimiter joins the piece before it, unless that is a delimiter too.
+                size_t from = 0, to = 0;
+                bool open = false, previousDelimiter = false;
+                for (const auto& s : spans)
+                {
+                    if (s.delimiter && !previousDelimiter && open)
+                        to = s.to;
+                    else
+                    {
+                        if (open)
+                            emit(from, to);
+                        from = s.from;
+                        to = s.to;
+                        open = true;
+                    }
+                    previousDelimiter = s.delimiter;
+                }
+                if (open)
+                    emit(from, to);
+                break;
+            }
+            case Split::mergedWithNext:
+            {
+                // A delimiter joins the piece after it, unless that is a delimiter too.
+                size_t from = 0;
+                bool open = false;
+                for (size_t k = 0; k < spans.size(); ++k)
+                {
+                    if (!open)
+                    {
+                        from = spans[k].from;
+                        open = true;
+                    }
+                    const bool joinNext = spans[k].delimiter && k + 1 < spans.size() && !spans[k + 1].delimiter;
+                    if (!joinNext)
+                    {
+                        emit(from, spans[k].to);
+                        open = false;
+                    }
+                }
+                break;
+            }
+            }
         }
 
         void encodeWord(std::string_view word)
@@ -1767,10 +2062,15 @@ private:
                 sj_Value pk, pv;
                 while (sj_iter_object(&r, v, &pk, &pv))
                 {
-                    if (std::string(pk.start, pk.end) != "String")
+                    const std::string pkey(pk.start, pk.end);
+                    if (pkey == "String")
+                        step.from = tokenizer_detail::jsonString(pv);
+                    else if (pkey == "Regex")
+                        step.pattern =
+                            std::make_shared<const tokenizer_detail::Regex>(tokenizer_detail::jsonString(pv));
+                    else
                         throw std::runtime_error(
-                            "tokenizer: only a String pattern is supported in the normalizer — " + path);
-                    step.from = tokenizer_detail::jsonString(pv);
+                            "tokenizer: normalizer pattern \"" + pkey + "\" is not supported — " + path);
                     haveFrom = true;
                 }
             }
@@ -1785,6 +2085,8 @@ private:
             return;   // the children registered themselves
         if (type == "NFC")
             step.kind = tokenizer_detail::TextStep::Nfc;
+        else if (type == "Lowercase")
+            step.kind = tokenizer_detail::TextStep::Lowercase;
         else if (type == "Prepend" && haveTo)
             step.kind = tokenizer_detail::TextStep::Prepend;
         else if (type == "Replace" && haveFrom && haveTo)
@@ -1877,6 +2179,10 @@ private:
     void loadModel(tinyjson::sj_Reader& r, tinyjson::sj_Value model, const std::string& path)
     {
         using namespace tinyjson;
+        // The merges are held back until the affixes are known: the file may
+        // list them in either order, and a merge's result depends on the prefix.
+        std::string prefix, suffix;
+        std::vector<std::pair<std::string, std::string>> merges;
         sj_Value k, v;
         while (sj_iter_object(&r, model, &k, &v))
         {
@@ -1915,11 +2221,15 @@ private:
                 if (v.type != SJ_NULL)
                     throw std::runtime_error("tokenizer: model.dropout is not supported — " + path);
             }
-            else if (key == "continuing_subword_prefix" || key == "end_of_word_suffix")
+            else if (key == "continuing_subword_prefix")
             {
-                // Both reshape how merges apply; neither is handled here.
-                if (v.type == SJ_STRING && v.start != v.end)
-                    throw std::runtime_error("tokenizer: model." + key + " is not supported");
+                if (v.type == SJ_STRING)
+                    prefix = tokenizer_detail::jsonString(v);   // null: none
+            }
+            else if (key == "end_of_word_suffix")
+            {
+                if (v.type == SJ_STRING)
+                    suffix = tokenizer_detail::jsonString(v);   // null: none
             }
             else if (key == "vocab")
             {
@@ -1941,7 +2251,6 @@ private:
             else if (key == "merges")
             {
                 sj_Value entry;
-                int rank = 0;
                 while (sj_iter_array(&r, v, &entry))
                 {
                     std::string left, right;
@@ -1964,7 +2273,7 @@ private:
                     }
                     else continue;
 
-                    bpeModel_.addMerge(left, right, rank++);
+                    merges.emplace_back(std::move(left), std::move(right));
                 }
             }
             else
@@ -1972,6 +2281,11 @@ private:
                 throw std::runtime_error("tokenizer: model." + key + " is not supported — " + path);
             }
         }
+
+        bpeModel_.setAffixes(std::move(prefix), std::move(suffix));
+        int rank = 0;
+        for (const auto& [left, right] : merges)
+            bpeModel_.addMerge(left, right, rank++);
     }
 
     // Whitespace stripping around a token and whole-word matching are not
@@ -2116,15 +2430,14 @@ private:
         else
             throw std::runtime_error(
                 "tokenizer: split behavior \"" + behavior + "\" is not supported — " + path);
-        if (invert)
-            throw std::runtime_error("tokenizer: an inverted Split pattern is not supported — " + path);
-
+        step.invert = invert;
         step.pattern = std::make_unique<tokenizer_detail::Regex>(pattern);
         splits_.push_back(std::move(step));
     }
 
     // The post-processor's fixed tokens: everything a TemplateProcessing "single"
-    // sequence places before and after the input.
+    // sequence places before and after the input, or the cls / sep pair a
+    // RobertaProcessing or BertProcessing wraps a single sequence in.
     void loadPostProcessor(tinyjson::sj_Reader& r, tinyjson::sj_Value node)
     {
         using namespace tinyjson;
@@ -2140,6 +2453,13 @@ private:
                 sj_Value child;
                 while (sj_iter_array(&r, v, &child))
                     loadPostProcessor(r, child);
+            }
+            else if ((key == "cls" || key == "sep") && v.type == SJ_ARRAY)
+            {
+                // ["<token>", id]: the name, resolved like a template's.
+                sj_Value name;
+                if (sj_iter_array(&r, v, &name) && name.type == SJ_STRING)
+                    (key == "cls" ? prefixNames_ : suffixNames_).push_back(tokenizer_detail::jsonString(name));
             }
             else if (key == "single")
             {
