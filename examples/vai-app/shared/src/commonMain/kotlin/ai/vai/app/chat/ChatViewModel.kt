@@ -27,6 +27,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.time.DurationUnit
+import kotlin.time.TimeSource
 
 enum class Role { User, Assistant }
 
@@ -98,22 +100,25 @@ class ChatViewModel(
         messages.clear()
     }
 
-    /** Adds images for the next turn (VLM only), up to the model's limit; returns how many were taken. */
+    /**
+     * Adds images for the next turn (VLM only), in the order given, up to the model's limit;
+     * the ones past it are left out (notice "attach_limit"). Returns how many were taken.
+     */
     fun attach(paths: List<String>): Int {
         if (!selected.acceptsImages) return 0
-        var taken = 0
-        for (p in paths) {
-            if (attachments.size >= selected.maxImagesPerTurn) {
-                attachments.removeAt(0)   // the newest images win
-            }
-            attachments.add(p)
-            taken++
-        }
-        return taken
+        val room = (selected.maxImagesPerTurn - attachments.size).coerceAtLeast(0)
+        val taken = paths.take(room)
+        attachments.addAll(taken)
+        if (taken.size < paths.size) notice = "attach_limit"
+        return taken.size
     }
 
-    fun removeAttachment(path: String) {
-        attachments.remove(path)
+    /** Room for more images this turn. */
+    val canAttachMore: Boolean get() = selected.acceptsImages && attachments.size < selected.maxImagesPerTurn
+
+    fun removeAttachment(index: Int) {
+        if (index in attachments.indices) attachments.removeAt(index)
+        if (notice == "attach_limit") notice = null
     }
 
     fun load(): Job {
@@ -155,6 +160,20 @@ class ChatViewModel(
         scope.launch { withContext(worker) { e.close() } }
     }
 
+    /**
+     * Unloads [modelId]'s engine if it is the loaded one (its files are about to be deleted),
+     * and waits until it is closed. False while that model is generating or loading.
+     */
+    suspend fun releaseModel(modelId: String): Boolean {
+        if (selectedId == modelId && (generating || engineState is EngineState.Loading)) return false
+        val e = engine?.takeIf { it.spec.id == modelId } ?: return true
+        engine = null
+        engineState = EngineState.NotLoaded
+        messages.clear()
+        withContext(worker) { e.close() }
+        return true
+    }
+
     /** Sends the input (and the attached images) as the next turn. Null when there is nothing to send. */
     fun send(): Job? {
         val text = input.trim()
@@ -167,19 +186,26 @@ class ChatViewModel(
         messages.add(ChatMessage(Role.Assistant, "", streaming = true))
         val index = messages.lastIndex
         generating = true
+        stopRequested = false
         notice = null
         return scope.launch {
             try {
                 val e = ensureLoaded()
                 val reply = StringBuilder()
+                var firstTokenMs = -1.0
                 val stats = withContext(worker) {
+                    val start = TimeSource.Monotonic.markNow()
                     e.generate(text, images, turnParams) { piece ->
+                        if (firstTokenMs < 0) firstTokenMs = start.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
+                        // A stop pressed before the engine started (it clears the flag) still counts.
+                        if (stopRequested) provider.requestStop()
                         reply.append(piece)
                         scope.launch {
                             if (index < messages.size && messages[index].streaming)
                                 messages[index] = messages[index].copy(text = messages[index].text + piece)
                         }
-                    }
+                    }.copy(firstTokenMs = firstTokenMs.coerceAtLeast(0.0),
+                        totalMs = start.elapsedNow().toDouble(DurationUnit.MILLISECONDS))
                 }
                 lastStats = stats
                 if (index < messages.size)
@@ -197,8 +223,12 @@ class ChatViewModel(
         }
     }
 
+    @kotlin.concurrent.Volatile
+    private var stopRequested = false
+
     /** Stops the running reply (it ends at the next token) or load. */
     fun stop() {
+        stopRequested = true
         provider.requestStop()
     }
 

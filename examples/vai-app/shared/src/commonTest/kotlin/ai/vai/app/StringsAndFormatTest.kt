@@ -11,6 +11,11 @@ import ai.vai.app.i18n.Strings
 import ai.vai.app.ui.fixed
 import ai.vai.app.ui.fmt2
 import ai.vai.app.ui.mib
+import ai.vai.app.ui.duration
+import ai.vai.app.ui.visionTimingLine
+import ai.vai.app.ui.chatTimingLine
+import ai.vai.app.vision.VisionTimings
+import ai.vai.app.chat.GenStats
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -50,5 +55,31 @@ class StringsAndFormatTest {
         assertEquals("1.9 GiB", mib(1999811208L))
         assertEquals("512 MiB", mib(512L shl 20))
         assertEquals("?", mib(-1))
+    }
+
+    @Test
+    fun durationsReadAsMillisecondsThenSeconds() {
+        assertEquals("0 ms", duration(0.0))
+        assertEquals("85 ms", duration(85.2))
+        assertEquals("0.40 s", duration(404.0))
+        assertEquals("1.00 s", duration(999.9))
+        assertEquals("14.4 s", duration(14_420.0))
+    }
+
+    @Test
+    fun visionCaptionShowsOnlyTheStagesThatRan() {
+        val all = VisionTimings(loadMs = 5_100.0, imageMs = 14_400.0, promptMs = 40.0, totalMs = 19_560.0)
+        assertEquals("모델 로드 5.1 s · 이미지 인코딩 14.4 s · 프롬프트 40 ms · 총 19.6 s", visionTimingLine(Lang.KO, all))
+        assertEquals("prompt 0.12 s · total 0.13 s", visionTimingLine(Lang.EN, VisionTimings(promptMs = 120.0, totalMs = 130.0)))
+        assertEquals("클릭 85 ms · 총 90 ms", visionTimingLine(Lang.KO, VisionTimings(clickMs = 85.0, totalMs = 90.0)))
+    }
+
+    @Test
+    fun chatCaptionHasFirstTokenSpeedTokensAndTotal() {
+        val s = GenStats(newTokens = 37, decodeMs = 360.0, firstTokenMs = 1_098.0, totalMs = 1_480.0, stopReason = "eos")
+        assertEquals("first token 1.1 s · 100.0 tok/s · 37 tokens · total 1.5 s · ${Strings.get(Lang.EN, "chat.stop.eos")}",
+            chatTimingLine(Lang.EN, s))
+        assertEquals("첫 토큰 1.1 s · 100.0 tok/s · 토큰 37개 · 총 1.5 s · ${Strings.get(Lang.KO, "chat.stop.eos")}",
+            chatTimingLine(Lang.KO, s))
     }
 }

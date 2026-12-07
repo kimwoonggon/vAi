@@ -19,6 +19,7 @@ import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.chat.EngineState
 import ai.vai.app.chat.Role
 import ai.vai.app.i18n.tr
+import ai.vai.app.i18n.LocalLang
 import ai.vai.app.model.MemoryBudget
 import ai.vai.app.model.Task
 import androidx.compose.foundation.Image
@@ -47,6 +48,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Stop
@@ -215,8 +220,9 @@ private fun Bubble(m: ChatMessage, modifier: Modifier) {
             Column(Modifier.padding(12.dp)) {
                 Text(tr(if (user) "chat.you" else "chat.model.reply"), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (m.images.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
-                    for (path in m.images) Thumb(path, 120)
+                if (m.images.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState())) {
+                    for (path in m.images) Thumb(path, if (m.images.size > 2) 88 else 120)
                 }
                 SelectionContainer {
                     Text(m.text + if (m.streaming) " ▍" else "", style = MaterialTheme.typography.bodyLarge)
@@ -225,9 +231,9 @@ private fun Bubble(m: ChatMessage, modifier: Modifier) {
                 m.stats?.let { s ->
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        tr("chat.stats", s.promptTokens, s.newTokens, s.prefillMs.roundToInt(), fixed(s.decodeTokensPerSecond, 1),
-                            tr("chat.stop.${s.stopReason}")),
+                        chatTimingLine(LocalLang.current, s),
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("chat_stats"),
                     )
                 }
             }
@@ -244,26 +250,50 @@ private fun Thumb(path: String, side: Int) {
         contentAlignment = Alignment.Center) { Text(path.substringAfterLast('/'), style = MaterialTheme.typography.labelSmall) }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Composer(vm: ChatViewModel) {
     val platform = LocalPlatform.current
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
             if (vm.task == Task.VLM) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (path in vm.attachments) Box {
-                        Thumb(path, 72)
-                        IconButton(onClick = { vm.removeAttachment(path) }, modifier = Modifier.size(24.dp).align(Alignment.TopEnd)) {
-                            Icon(Icons.Outlined.Close, null, Modifier.size(16.dp))
+                val max = vm.selected.maxImagesPerTurn
+                if (vm.attachments.isNotEmpty()) {
+                    // In the order they will be sent; each with its own remove button.
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()).testTag("chat_attachments")) {
+                        vm.attachments.forEachIndexed { i, path ->
+                            Box {
+                                Thumb(path, 72)
+                                IconButton(onClick = { vm.removeAttachment(i) }, enabled = !vm.generating,
+                                    modifier = Modifier.size(28.dp).align(Alignment.TopEnd)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+                                        .testTag("chat_remove_$i")) {
+                                    Icon(Icons.Outlined.Close, tr("chat.removeImage", i + 1), Modifier.size(16.dp))
+                                }
+                                Text("${i + 1}", style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.align(Alignment.BottomStart)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 4.dp))
+                            }
                         }
                     }
-                    FilledTonalButton(onClick = { platform.pickImagesAsync(vm.selected.maxImagesPerTurn > 1) { vm.attach(it) } },
-                        enabled = !vm.generating, modifier = Modifier.testTag("chat_attach")) {
+                    Spacer(Modifier.height(8.dp))
+                }
+                FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { platform.pickImagesAsync(max - vm.attachments.size > 1) { vm.attach(it) } },
+                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_attach")) {
                         Icon(Icons.Outlined.AddPhotoAlternate, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.attach"))
                     }
-                    Text(tr("chat.attachLimit", vm.selected.maxImagesPerTurn), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (platform.canCapture) FilledTonalButton(onClick = { platform.capturePhotos { paths, _ -> vm.attach(paths) } },
+                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_camera")) {
+                        Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.camera"))
+                    }
+                    Text(tr("chat.attachCount", vm.attachments.size, max), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
                 }
+                if (vm.notice == "attach_limit") Text(tr("chat.attachLimitHit", max), color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

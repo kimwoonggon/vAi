@@ -16,6 +16,9 @@
 #include "models/experimental/qwen3vl/net.h"
 #include "models/experimental/qwen3vl/processing.h"
 #include "models/experimental/qwen3vl/qwen-weights.h"
+#include "models/experimental/smolvlm2/huggingface-weights.h"
+#include "models/experimental/smolvlm2/net.h"
+#include "models/experimental/smolvlm2/processing.h"
 #include "models/production/gemma3/google-weights.h"
 #include "models/production/gemma3/net.h"
 #include "models/production/gemma3/processing.h"
@@ -32,6 +35,7 @@ namespace gemma3 = model::production::gemma3;
 namespace llama3 = model::production::llama3;
 namespace qwen3vl = model::experimental::qwen3vl;
 namespace lfm2vl = model::experimental::lfm2vl;
+namespace smolvlm2 = model::experimental::smolvlm2;
 
 namespace vai_app {
 
@@ -321,7 +325,8 @@ public:
     }
     const char* kind() const override { return "qwen3vl-2b"; }
     bool acceptsImages() const override { return true; }
-    uint32_t maxImagesPerTurn() const override { return 2; }
+    // Each image is 576 tokens (768 x 768, 32 px a token): four take 2304 of a 4096 context.
+    uint32_t maxImagesPerTurn() const override { return 4; }
 
 protected:
     std::string turnText(const std::string& userText, uint32_t imageCount, bool firstTurn) override
@@ -367,37 +372,106 @@ public:
     }
     const char* kind() const override { return "lfm2vl-450m"; }
     bool acceptsImages() const override { return true; }
-    uint32_t maxImagesPerTurn() const override { return 1; }
+    // HF's chat template takes any number of images, each its own <|image_start|> block.
+    // One image is tiled as the processor does (up to 10 tiles and a thumbnail); with
+    // several, each goes in whole (do_image_splitting off, at most 256 tokens), so four
+    // fit the 4096 context with room for the answer.
+    uint32_t maxImagesPerTurn() const override { return 4; }
 
 protected:
     std::string turnText(const std::string& userText, uint32_t, bool firstTurn) override
     {
-        // The image's text depends on its views, so it is spliced in by prefillTurn at "\x01".
+        // The images' text depends on their views, so it is spliced in by prefillTurn at "\x01".
         return std::string(firstTurn ? "<|startoftext|>" : "<|im_end|>\n") + "<|im_start|>user\n\x01" + userText +
                "<|im_end|>\n<|im_start|>assistant\n";
     }
     void prefillTurn(const std::string& text, const std::vector<std::string>& imagePaths, std::vector<int>& tokens,
                      Tensor* out) override
     {
+        lfm2vl::ProcessorConfig cfg = net_->modelCfg.processorCfg;
+        if (imagePaths.size() > 1)
+            cfg.doImageSplitting = false;
         std::vector<Tensor> inViews;
-        std::string image;
-        if (!imagePaths.empty())
+        std::string images;
+        for (const std::string& path : imagePaths)
         {
             uint32_t w = 0, h = 0;
-            std::vector<uint8_t> rgb = lfm2vl::decodeImage(imagePaths[0], w, h);
-            std::vector<lfm2vl::ImageView> views = lfm2vl::processImage(rgb, w, h, net_->modelCfg.processorCfg);
+            std::vector<uint8_t> rgb = lfm2vl::decodeImage(path, w, h);
+            std::vector<lfm2vl::ImageView> views = lfm2vl::processImage(rgb, w, h, cfg);
             for (const auto& view : views)
             {
                 const uint32_t rowSize = uint32_t(view.patches.size()) / (view.gridH * view.gridW);
                 inViews.push_back(Tensor({ view.gridH, view.gridW, rowSize }).setFloats(view.patches));
             }
-            image = lfm2vl::imagePrompt(views, net_->modelCfg.mergeSize);
+            images += lfm2vl::imagePrompt(views, net_->modelCfg.mergeSize);
         }
         std::string full = text;
-        full.replace(full.find('\x01'), 1, image);
+        full.replace(full.find('\x01'), 1, images);
         tokens = encodeChecked(full);
         Tensor in = Tensor({ uint32_t(tokens.size()) }).setData(tokens.data());
         net_->prefill(inViews, in, out);
+    }
+};
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// SmolVLM2 256M / 500M Video-Instruct (models/experimental/smolvlm2/demo.cpp)
+/////////////////////////////////////////////////////////////////////////////////////////
+class SmolVlm2Engine : public ChatEngine<smolvlm2::Net>
+{
+    const char* kind_;
+
+public:
+    SmolVlm2Engine(const char* kind, const smolvlm2::ModelConfig& cfg, const std::string& dir, bool fp16,
+                   uint32_t maxContext, const ProgressFn& progress, const std::atomic<bool>& cancel)
+    : kind_(kind)
+    {
+        checkpoint(cancel, progress, "tokenizer");
+        tokenizer_ = std::make_unique<utils::Tokenizer>(requireFile(dir, "tokenizer.json"));
+        eogIds_ = pieceIds(*tokenizer_, { "<end_of_utterance>", "<|im_end|>", "<|endoftext|>" });
+        checkpoint(cancel, progress, "net");
+        net_ = std::make_unique<smolvlm2::Net>(
+            netConfig(fp16), cfg,
+            smolvlm2::RuntimeConfig{ .kvCacheDtype = fp16 ? Dtype::Fp16 : Dtype::Fp32, .maxRuntimeContext = maxContext });
+        maxContext_ = net_->maxRuntimeContext;
+        checkpoint(cancel, progress, "weights");
+        smolvlm2::huggingface::loadWeights(*net_, Checkpoint(dir));
+    }
+    const char* kind() const override { return kind_; }
+    bool acceptsImages() const override { return true; }
+    // HF's chat template takes any number of images. Each goes in as one 512 x 512 view,
+    // 64 tokens (do_image_splitting off, the port's demo default): the split's up to 17
+    // views per image prefill one by one and cost seconds even on a desktop GPU.
+    uint32_t maxImagesPerTurn() const override { return 6; }
+
+protected:
+    // chat_template.json: "<|im_start|>" once, then "User:" ("User: " when the content
+    // starts with text), the images and the text, "<end_of_utterance>\n", "Assistant:".
+    std::string turnText(const std::string& userText, uint32_t imageCount, bool firstTurn) override
+    {
+        return std::string(firstTurn ? "<|im_start|>" : "<end_of_utterance>\n") + "User:" +
+               (imageCount ? "\x01" : " ") + userText + "<end_of_utterance>\nAssistant:";
+    }
+    void prefillTurn(const std::string& text, const std::vector<std::string>& imagePaths, std::vector<int>& tokens,
+                     Tensor* out) override
+    {
+        const uint32_t S = net_->modelCfg.imageSize;
+        std::vector<Tensor> views;
+        std::string images;
+        for (const std::string& path : imagePaths)
+        {
+            const smolvlm2::ImageViews image =
+                smolvlm2::processImage(path, { .viewSize = S, .splitImage = false });
+            for (const auto& pixels : image.pixels)
+                views.push_back(Tensor({ 3, S, S }).setFloats(pixels));
+            images += smolvlm2::imagePrompt(image, net_->modelCfg.tokensPerView());
+        }
+        std::string full = text;
+        if (const size_t at = full.find('\x01'); at != std::string::npos)
+            full.replace(at, 1, images);
+        tokens = encodeChecked(full);
+        Tensor in = Tensor({ uint32_t(tokens.size()) }).setData(tokens.data());
+        net_->prefill(views, in, out);
     }
 };
 
@@ -423,7 +497,7 @@ std::string gpuPoolJson()
 
 std::string knownKinds()
 {
-    return "gemma3-1b,llama3-1b,qwen3vl-2b,lfm2vl-450m";
+    return "gemma3-1b,llama3-1b,qwen3vl-2b,lfm2vl-450m,smolvlm2-500m,smolvlm2-256m";
 }
 
 std::unique_ptr<TextEngine> createTextEngine(const std::string& kind, const std::string& modelDir, bool fp16,
@@ -442,6 +516,12 @@ std::unique_ptr<TextEngine> createTextEngine(const std::string& kind, const std:
         engine = std::make_unique<Qwen3VlEngine>(modelDir, fp16, maxContext, progress, cancel);
     else if (kind == "lfm2vl-450m")
         engine = std::make_unique<Lfm2VlEngine>(modelDir, fp16, maxContext, progress, cancel);
+    else if (kind == "smolvlm2-500m")
+        engine = std::make_unique<SmolVlm2Engine>("smolvlm2-500m", smolvlm2::ModelConfig::_500M(), modelDir, fp16,
+                                                  maxContext, progress, cancel);
+    else if (kind == "smolvlm2-256m")
+        engine = std::make_unique<SmolVlm2Engine>("smolvlm2-256m", smolvlm2::ModelConfig::_256M(), modelDir, fp16,
+                                                  maxContext, progress, cancel);
     else
         throw std::runtime_error("unknown model kind " + kind + " (known: " + knownKinds() + ")");
     engine->loadMs = msSince(t0);

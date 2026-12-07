@@ -45,6 +45,25 @@ class VisionViewModelTest {
         VisionViewModel(backend, io, this, StandardTestDispatcher(testScheduler), previewMax = 256)
 
     @Test
+    fun timingsShowTheImageEncodeWithTheFirstPromptOnly() = runTest {
+        val vm = vm()
+        vm.openImage("/img/a.png"); advanceUntilIdle()
+        assertNull(vm.timings)
+        vm.prompt = "dog"
+        vm.run(); advanceUntilIdle()
+        val first = vm.timings!!
+        assertTrue(first.imageMs != null && first.promptMs != null && first.clickMs == null)
+        assertNull(first.loadMs, "the stub is always loaded")
+        vm.prompt = "cat"
+        vm.run(); advanceUntilIdle()
+        val second = vm.timings!!
+        assertNull(second.imageMs, "the image was encoded once, for the first prompt")
+        assertTrue(second.promptMs != null)
+        vm.closeImage()
+        assertNull(vm.timings)
+    }
+
+    @Test
     fun runOnceThenSlidersReFilterWithoutRerunning() = runTest {
         val backend = StubSegmentationBackend()
         val vm = vm(backend)

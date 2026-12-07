@@ -67,9 +67,11 @@ class ModelCatalogTest {
         for (m in ModelCatalog.all) assertTrue(MemoryBudget.total(m, true) < phoneHalf, "${m.id}: ${MemoryBudget.total(m, true)}")
         // Under the 4.5 GB conservative line:
         val safe = ModelCatalog.all.filter { MemoryBudget.fitsPhone(it) }.map { it.id }.toSet()
-        assertEquals(setOf("gemma3-1b", "llama3-1b", "lfm2vl-450m", "sam3"), safe)
-        // Qwen3-VL 2B is over it in FP16 (about 4.7 GiB), so the phone defaults to LFM2.5-VL there.
-        assertTrue(MemoryBudget.total(ModelCatalog.qwen3vl_2b, true) in (4_700L shl 20)..(5_000L shl 20))
+        assertEquals(setOf("gemma3-1b", "llama3-1b", "smolvlm2-500m", "smolvlm2-256m", "lfm2vl-450m", "sam3"), safe)
+        // Qwen3-VL 2B is over it in FP16 (about 4.9 GiB with its 4096 context for four images),
+        // so the phone defaults to SmolVLM2 500M there.
+        assertTrue(MemoryBudget.total(ModelCatalog.qwen3vl_2b, true) in (4_900L shl 20)..(5_100L shl 20))
+        assertEquals("smolvlm2-500m", ModelCatalog.forTask(Task.VLM).first().id)
         // FP32 doubles the weights: never the phone's default.
         assertTrue(MemoryBudget.weights(ModelCatalog.gemma3_1b, false) == 2 * MemoryBudget.weights(ModelCatalog.gemma3_1b, true))
     }

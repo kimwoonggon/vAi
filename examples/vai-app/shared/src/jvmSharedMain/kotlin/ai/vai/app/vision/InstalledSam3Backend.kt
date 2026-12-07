@@ -31,6 +31,8 @@ class InstalledSam3Backend(
     override val isReal get() = current?.isReal ?: false
     override val unavailableReason get() = if (current == null) native.unavailableReason else null
     override val loaded get() = current?.loaded ?: false
+    override val lastLoadMs get() = current?.lastLoadMs ?: 0.0
+    override val lastImageMs get() = current?.lastImageMs ?: 0.0
 
     private fun active(): SegmentationBackend =
         current ?: throw IllegalStateException(native.unavailableReason ?: "SAM 3.1 is not installed")
@@ -67,5 +69,9 @@ class InstalledSam3Backend(
     }
 
     override fun requestStop() { current?.requestStop() }
-    override fun close() = native.close()
+    override fun close() {
+        native.close()
+        encodedBy = null   // a later call loads again and re-encodes the image
+        encoded = null
+    }
 }

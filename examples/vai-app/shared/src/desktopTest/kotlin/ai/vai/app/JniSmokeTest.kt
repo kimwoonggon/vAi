@@ -200,7 +200,7 @@ class JniSmokeTest {
     fun c_realModelsInTheUi() {
         assumeTrue("smoke tests off (-Pvai.smoke=true)", enabled)
         val llmSpec = ModelCatalog.gemma3_1b
-        val vlmSpec = ModelCatalog.qwen3vl_2b
+        val vlmSpec = ModelCatalog.smolvlm2_500m   // the VLM tab's default
         assumeTrue(provider.unavailableReason(llmSpec) == null && provider.unavailableReason(vlmSpec) == null)
         val ui = TestEnv.uiScope("ui-real")
         val worker = TestEnv.workerDispatcher("engine-real")
@@ -215,24 +215,37 @@ class JniSmokeTest {
         try {
             // A real VLM prefill takes seconds: the default 1 min whole-test limit is too short.
             runDesktopComposeUiTest(1360, 880, testTimeout = 10.minutes) {
-                setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+                setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path, TestEnv.camHigh.path))) }
                 onNodeWithTag("chat_input").performTextInput("한국의 수도는 어디인가요? 한 문장으로 답해 주세요.")
                 onNodeWithTag("chat_send").performClick()
                 waitFor(180_000, "LLM reply") { s.llm.messages.size == 2 && !s.llm.generating }
                 assertNull(s.llm.messages[1].error)
                 assertTrue(s.llm.messages[1].text.contains("서울"), s.llm.messages[1].text)
+                s.llm.messages[1].stats!!.let { assertTrue(it.firstTokenMs > 0 && it.totalMs >= it.firstTokenMs && it.newTokens > 0, "$it") }
+                onNodeWithTag("chat_stats").assertExists()
                 shot("20_real_llm_gemma3")
                 s.llm.unload()
 
                 s.tab = Tab.Vlm
                 waitForIdle()
+                // Two photos picked at once, in order, then one question about both.
                 onNodeWithTag("chat_attach").performClick()
-                onNodeWithTag("chat_input").performTextInput("Describe this image in one sentence.")
+                waitForIdle()
+                assertEquals(listOf(TestEnv.dogJpg.path, TestEnv.camHigh.path), s.vlm.attachments.toList())
+                onNodeWithTag("chat_input").performTextInput("There are two images. Describe each in one sentence.")
                 onNodeWithTag("chat_send").performClick()
-                waitFor(300_000, "VLM reply") { s.vlm.messages.size == 2 && !s.vlm.generating }
+                // Streaming: the reply's text is seen growing while it is still being generated.
+                val seen = sortedSetOf<Int>()
+                waitFor(300_000, "VLM reply") {
+                    s.vlm.messages.getOrNull(1)?.let { if (it.streaming) seen += it.text.length }
+                    s.vlm.messages.size == 2 && !s.vlm.generating
+                }
                 assertNull(s.vlm.messages[1].error)
+                assertTrue(seen.count { it > 0 } >= 2, "no partial reply seen while streaming: $seen")
                 assertTrue(Regex("dog|corgi|puppy", RegexOption.IGNORE_CASE).containsMatchIn(s.vlm.messages[1].text))
-                shot("21_real_vlm_qwen3vl")
+                val st = s.vlm.messages[1].stats!!
+                assertTrue(st.firstTokenMs > 0 && st.decodeTokensPerSecond > 0 && st.totalMs >= st.firstTokenMs, "$st")
+                shot("21_real_vlm_smolvlm2")
             }
         } finally {
             // Whatever happened, no engine outlives the test: stop, unload, wait for the closes.
@@ -342,6 +355,8 @@ class JniSmokeTest {
                 waitFor(120_000, "dog") { s.vision.result != null && !s.vision.busy }
                 assertNull(s.vision.error)
                 assertEquals(1, s.vision.shown.size, "one dog")
+                s.vision.timings!!.let { assertTrue(it.promptMs != null && it.totalMs > 0, "$it") }
+                onNodeWithTag("vision_timings").assertExists()
                 shot("31_real_sam3_dog")
 
                 // A new prompt on the same image: the features are cached.

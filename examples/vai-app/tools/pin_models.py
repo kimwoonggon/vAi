@@ -23,6 +23,8 @@ MODELS = [
     ("llama3-1b", "unsloth/Llama-3.2-1B-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
     ("qwen3vl-2b", "Qwen/Qwen3-VL-2B-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
     ("lfm2vl-450m", "LiquidAI/LFM2.5-VL-450M", ["model.safetensors", "tokenizer.json", "config.json"]),
+    ("smolvlm2-500m", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
+    ("smolvlm2-256m", "HuggingFaceTB/SmolVLM2-256M-Video-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
 ]
 
 UA = {"User-Agent": "vai-app-pin/1.0"}

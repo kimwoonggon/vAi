@@ -99,6 +99,15 @@ class ModelsViewModel(
     val transfers = mutableStateMapOf<String, Transfer>()
     val errors = mutableStateMapOf<String, String>()
     var pendingDelete by mutableStateOf<ModelSpec?>(null)
+    /** Bytes the last delete of each model gave back (shown on its card until it is downloaded again). */
+    val freed = mutableStateMapOf<String, Long>()
+    /**
+     * Called before a model's files go: the app unloads its engine there (a loaded model's
+     * files must not vanish under it). Returns false to refuse (e.g. it is generating).
+     */
+    var beforeDelete: suspend (ModelSpec) -> Boolean = { true }
+    /** Disk the listed models take, partial downloads included. */
+    val usedBytes: Long get() = models.sumOf { states[it.id]?.bytesPresent ?: 0L }
     var freeBytes by mutableStateOf(-1L)
         private set
     private val cancelFlags = mutableMapOf<String, Boolean>()
@@ -119,6 +128,7 @@ class ModelsViewModel(
     fun download(spec: ModelSpec): Job? {
         if (spec.pendingReason != null || !spec.installable || isBusy(spec)) return null
         errors.remove(spec.id)
+        freed.remove(spec.id)
         cancelFlags[spec.id] = false
         transfers[spec.id] = Transfer("download", total = spec.downloadBytes)
         val job = scope.launch {
@@ -187,8 +197,16 @@ class ModelsViewModel(
         val spec = pendingDelete ?: return null
         pendingDelete = null
         return scope.launch {
+            if (!beforeDelete(spec)) {
+                errors[spec.id] = "in use: stop the running reply first"
+                return@launch
+            }
+            val before = withContext(io) { store.state(spec) }.bytesPresent
             withContext(io) { store.delete(spec) }
-            states[spec.id] = withContext(io) { store.state(spec) }
+            val after = withContext(io) { store.state(spec) }
+            states[spec.id] = after
+            freed[spec.id] = (before - after.bytesPresent).coerceAtLeast(0)
+            freeBytes = withContext(io) { store.freeBytes() }
             errors.remove(spec.id)
         }
     }

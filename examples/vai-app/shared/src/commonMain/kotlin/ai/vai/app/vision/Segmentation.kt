@@ -112,8 +112,26 @@ interface SegmentationBackend {
     fun click(points: List<ClickPoint>, box: Box?, multimask: Boolean, maskInput: FloatArray?): ClickResult =
         throw UnsupportedOperationException("$name has no click head")
 
+    /** ms of the last model load and image encode, as the backend measured them (0: unknown). */
+    val lastLoadMs: Double get() = 0.0
+    val lastImageMs: Double get() = 0.0
+
     /** Asks a running call to stop at its next checkpoint (any thread). */
     fun requestStop() {}
 
     fun close() {}
 }
+
+
+/**
+ * The stages behind the result on screen, ms; null for a stage that did not run for it
+ * (an image encoded once serves many prompts: its encode shows with the first one only).
+ * [totalMs]: the wall time of those stages together, as the app saw it.
+ */
+data class VisionTimings(
+    val loadMs: Double? = null,
+    val imageMs: Double? = null,
+    val promptMs: Double? = null,
+    val clickMs: Double? = null,
+    val totalMs: Double = 0.0,
+)

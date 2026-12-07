@@ -11,6 +11,8 @@
                  llama3-1b    Llama 3.2 1B-Instruct  (models/production/llama3)
                  qwen3vl-2b   Qwen3-VL 2B-Instruct   (models/experimental/qwen3vl)
                  lfm2vl-450m  LFM2.5-VL 450M         (models/experimental/lfm2vl)
+                 smolvlm2-500m / smolvlm2-256m
+                              SmolVLM2 Video-Instruct (models/experimental/smolvlm2)
 
                The conversation lives in the KV cache: each turn prefills only
                what was said since the last one (examples/chat-gemma3's scheme).

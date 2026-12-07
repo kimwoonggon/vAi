@@ -31,8 +31,14 @@ data class GenStats(
     val tokenIds: List<Int> = emptyList(),
     val residentMiB: Double = 0.0,
     val peakMiB: Double = 0.0,
+    /** From the turn's start (image preprocessing and prefill included) to its first token, as the UI saw it. */
+    val firstTokenMs: Double = 0.0,
+    /** The whole turn as the UI saw it: image preprocessing, prefill and decode. */
+    val totalMs: Double = 0.0,
 ) {
     val decodeTokensPerSecond: Double get() = if (decodeMs > 0 && newTokens > 1) (newTokens - 1) * 1000.0 / decodeMs else 0.0
+    /** Prompt tokens (image tokens included) per second of prefill. */
+    val prefillTokensPerSecond: Double get() = if (prefillMs > 0) promptTokens * 1000.0 / prefillMs else 0.0
 }
 
 interface TextEngine {

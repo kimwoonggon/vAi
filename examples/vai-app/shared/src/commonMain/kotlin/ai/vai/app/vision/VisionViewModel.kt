@@ -38,6 +38,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.math.max
+import kotlin.time.DurationUnit
+import kotlin.time.TimeSource
 import kotlin.math.roundToInt
 
 /** Files and pixels: the platform's part (desktop: ImageIO / AWT; Android: Bitmap / MediaStore). */
@@ -92,6 +94,21 @@ class VisionViewModel(
         private set
     var result by mutableStateOf<SegResult?>(null)
         private set
+    /** How long the result on screen took, by stage (the small caption under it). */
+    var timings by mutableStateOf<VisionTimings?>(null)
+        private set
+    // Stages that ran since the last result (a load, the image's encode): shown with the next one.
+    private var pendingLoadMs: Double? = null
+    private var pendingImageMs: Double? = null
+    private var pendingWallMs = 0.0
+
+    private fun takeTimings(promptMs: Double? = null, clickMs: Double? = null, wallMs: Double): VisionTimings {
+        val t = VisionTimings(pendingLoadMs, pendingImageMs, promptMs, clickMs, pendingWallMs + wallMs)
+        pendingLoadMs = null; pendingImageMs = null; pendingWallMs = 0.0
+        return t
+    }
+
+    private fun msSince(mark: TimeSource.Monotonic.ValueTimeMark) = mark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
     val hidden = mutableStateListOf<Int>()
 
     /** What the overlay shows now: filtered, thresholded at preview size, minus the hidden ones. */
@@ -178,10 +195,17 @@ class VisionViewModel(
     }
 
     /** The X on the photo: drop the photo, its result and every click; the next photo starts clean. */
+    /** Unloads the model (its files are about to be deleted). False while it is busy. */
+    suspend fun releaseModel(): Boolean {
+        if (busy || clicking) return false
+        withContext(worker) { backend.close() }
+        return true
+    }
+
     fun closeImage() {
         cancel()
         image = null; preview = null; imagePath = null; overlay = null
-        result = null; stashed = null
+        result = null; stashed = null; timings = null
         resetClicks(keepObjects = false)
         hidden.clear()
         recompute()
@@ -203,10 +227,16 @@ class VisionViewModel(
             hidden.clear()
             recompute()
             // Not installed: shown, encoded at the first prompt once SAM 3.1 is there (the tab says so).
+            timings = null
+            pendingLoadMs = null; pendingImageMs = null; pendingWallMs = 0.0
             if (backend.unavailableReason != null) return@launch
             ensureLoaded()
             stage = "image"
+            val t0 = TimeSource.Monotonic.markNow()
             onWorker { backend.setImage(img) }
+            val wall = msSince(t0)
+            pendingImageMs = backend.lastImageMs.takeIf { it > 0 } ?: wall
+            pendingWallMs += wall
             status = "image"
         } catch (e: CancellationException) {
             // Not encoded: no prompt may run on it (the backend's image is unknown now).
@@ -225,7 +255,11 @@ class VisionViewModel(
     private suspend fun ensureLoaded() {
         if (backend.loaded) return
         stage = "load"
+        val t0 = TimeSource.Monotonic.markNow()
         onWorker { backend.load(true) {} }
+        val wall = msSince(t0)
+        pendingLoadMs = backend.lastLoadMs.takeIf { it > 0 } ?: wall
+        pendingWallMs += wall
     }
 
     fun run(): Job? {
@@ -238,10 +272,16 @@ class VisionViewModel(
             singleJob = coroutineContext[Job]
             try {
                 stage = "prompt"
+                val wasLoaded = backend.loaded
+                val t0 = TimeSource.Monotonic.markNow()
                 val r = onWorker { backend.segment(concept) }
+                val wall = msSince(t0)
+                // An image opened before the model was there loads it inside segment().
+                if (!wasLoaded && backend.loaded) pendingLoadMs = backend.lastLoadMs.takeIf { it > 0 }
                 runs++
                 check(r.imageWidth == img.width && r.imageHeight == img.height) { "result is for another image" }
                 result = r
+                timings = takeTimings(promptMs = r.millis, wallMs = wall)
                 hidden.clear()
                 recompute()
                 status = "done"
@@ -452,11 +492,14 @@ class VisionViewModel(
                     val box = clickBox
                     val multi = pts.size == 1 && box == null
                     val prev = clickResult?.takeIf { refineNext }?.let { it.logits[candidate.coerceIn(0, it.logits.size - 1)] }
+                    val t0 = TimeSource.Monotonic.markNow()
                     val r = onWorker { backend.click(pts, box, multi, prev) }
+                    val wall = msSince(t0)
                     clickRuns++
                     if (image !== img0) break   // another photo opened meanwhile: drop it
                     if (clickDirty) continue   // input arrived meanwhile: run again with it
                     clickResult = r
+                    timings = takeTimings(clickMs = r.millis, wallMs = wall)
                     candidate = r.best
                     showClicks()
                 } while (clickDirty)

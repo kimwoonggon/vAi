@@ -8,7 +8,9 @@
 
                  LLM     Gemma 3 1B-it        models/production/gemma3   (default)
                          Llama 3.2 1B-Instruct models/production/llama3
-                 VLM     Qwen3-VL 2B-Instruct models/experimental/qwen3vl (default)
+                 VLM     SmolVLM2 500M        models/experimental/smolvlm2 (default)
+                         SmolVLM2 256M        models/experimental/smolvlm2
+                         Qwen3-VL 2B-Instruct models/experimental/qwen3vl
                          LFM2.5-VL 450M       models/experimental/lfm2vl
                  Vision  SAM 3.1              models/experimental/sam3, installed by
                                               the port's prepare-assets.py conversion
@@ -106,8 +108,9 @@ object ModelCatalog {
         ),
         licence = Licence("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0", true),
         vaiSource = "models/experimental/qwen3vl", params = 2_127_532_032L,
-        kvBytesPerToken = 28L * 8 * 128 * 2 * 2, defaultContext = 2048,
-        acceptsImages = true, maxImagesPerTurn = 2,
+        // Every image is 576 tokens (768 x 768): four take 2304 of the 4096.
+        kvBytesPerToken = 28L * 8 * 128 * 2 * 2, defaultContext = 4096,
+        acceptsImages = true, maxImagesPerTurn = 4,
     )
 
     val lfm2vl_450m = ModelSpec(
@@ -121,8 +124,40 @@ object ModelCatalog {
         licence = Licence("LFM Open License v1.0", "https://huggingface.co/LiquidAI/LFM2.5-VL-450M/blob/main/LICENSE",
             true, "Free below USD 10M annual revenue; above that a commercial licence is needed. Check before EVA use."),
         vaiSource = "models/experimental/lfm2vl", params = 448_000_000L,
+        // One image is tiled (up to ~2800 tokens); several go in whole, at most 256 tokens each.
         kvBytesPerToken = 6L * 8 * 64 * 2 * 2, defaultContext = 4096,
-        acceptsImages = true, maxImagesPerTurn = 1,
+        acceptsImages = true, maxImagesPerTurn = 4,
+    )
+
+    private val apache = Licence("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0", true)
+
+    /** SmolVLM2: the official FP32 checkpoints; FP16 is a cast at load time. 64 tokens per image. */
+    val smolvlm2_500m = ModelSpec(
+        id = "smolvlm2-500m", task = Task.VLM, displayName = "SmolVLM2 500M",
+        repo = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct", revision = "4cde9d208e19519c36917aa170fffc7e381aa0ad",
+        files = listOf(
+            ModelFile("model.safetensors", 2029990624L, "b9bfd456c9472c0acd5719d6e514c4b859891af205ee1a736552fd3497b8b0c3"),
+            ModelFile("tokenizer.json", 3548256L, "5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a"),
+            ModelFile("config.json", 3767L, "ea6bc1237e96247f6258de3e202e2e62b93d6f386dc47e7b36b5588bf3a15e17"),
+        ),
+        licence = apache,
+        vaiSource = "models/experimental/smolvlm2", params = 507_482_304L,
+        kvBytesPerToken = 32L * 5 * 64 * 2 * 2, defaultContext = 4096,
+        acceptsImages = true, maxImagesPerTurn = 6,
+    )
+
+    val smolvlm2_256m = ModelSpec(
+        id = "smolvlm2-256m", task = Task.VLM, displayName = "SmolVLM2 256M",
+        repo = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct", revision = "9cda5c165b28c68a52e9bb542d2b89f0f6963709",
+        files = listOf(
+            ModelFile("model.safetensors", 1025998224L, "dcc8f4c00d30d70bb3028a1bfc373e1b1972e25919f8788183cae4ae72431ce2"),
+            ModelFile("tokenizer.json", 3548256L, "5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a"),
+            ModelFile("config.json", 3812L, "756cb7d37d7659c9d5a71c563f9d2530f9dd674ab7e909d8d0dd5b1a2d3e8317"),
+        ),
+        licence = apache,
+        vaiSource = "models/experimental/smolvlm2", params = 256_484_928L,
+        kvBytesPerToken = 30L * 3 * 64 * 2 * 2, defaultContext = 4096,
+        acceptsImages = true, maxImagesPerTurn = 6,
     )
 
     /**
@@ -142,7 +177,7 @@ object ModelCatalog {
         installStep = "models/experimental/sam3/prepare-assets.py (sam3.1_multiplex.pt -> safetensors, on this machine)",
     )
 
-    val all = listOf(gemma3_1b, llama3_1b, qwen3vl_2b, lfm2vl_450m, sam3)
+    val all = listOf(gemma3_1b, llama3_1b, smolvlm2_500m, smolvlm2_256m, qwen3vl_2b, lfm2vl_450m, sam3)
 
     /**
      * VLA: listed so the category is there, not offered. No VLA inference in this app yet

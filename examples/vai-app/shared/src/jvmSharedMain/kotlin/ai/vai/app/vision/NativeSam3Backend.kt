@@ -45,6 +45,8 @@ class NativeSam3Backend(private val modelDir: String, private val fp16Default: B
         private set
 
     override val loaded get() = handle != 0L
+    override val lastLoadMs get() = loadMs
+    override val lastImageMs get() = imageMs
 
     override fun load(fp16: Boolean, onProgress: (String) -> Unit) {
         if (handle != 0L) return

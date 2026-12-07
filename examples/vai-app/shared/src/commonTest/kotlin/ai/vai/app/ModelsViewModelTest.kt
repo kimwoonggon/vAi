@@ -78,6 +78,39 @@ class ModelsViewModelTest {
     }
 
     @Test
+    fun deleteUnloadsFirstFreesThePartialToo() = runTest {
+        val store = FakeStore()
+        store.bytes[gemma.id] = gemma.downloadBytes / 3   // a partial download
+        val vm = ModelsViewModel(store, this, StandardTestDispatcher(testScheduler))
+        vm.refresh(); advanceUntilIdle()
+        assertEquals(gemma.downloadBytes / 3, vm.usedBytes)
+        val order = mutableListOf<String>()
+        vm.beforeDelete = { spec -> order += "unload ${spec.id}"; assertTrue(store.deleted.isEmpty()); true }
+        vm.askDelete(gemma)
+        vm.confirmDelete(); advanceUntilIdle()
+        assertEquals(listOf("unload ${gemma.id}"), order)
+        assertEquals(listOf(gemma.id), store.deleted)
+        assertEquals(gemma.downloadBytes / 3, vm.freed[gemma.id])
+        assertFalse(vm.states.getValue(gemma.id).complete)
+        assertEquals(0, vm.usedBytes)
+        // a new download clears the "freed" note
+        vm.download(gemma); advanceUntilIdle()
+        assertNull(vm.freed[gemma.id])
+    }
+
+    @Test
+    fun deleteIsRefusedWhileTheModelIsInUse() = runTest {
+        val store = FakeStore()
+        store.bytes[gemma.id] = gemma.downloadBytes
+        val vm = ModelsViewModel(store, this, StandardTestDispatcher(testScheduler))
+        vm.beforeDelete = { false }
+        vm.askDelete(gemma)
+        vm.confirmDelete(); advanceUntilIdle()
+        assertTrue(store.deleted.isEmpty())
+        assertTrue(vm.errors.getValue(gemma.id).contains("in use"))
+    }
+
+    @Test
     fun sam3InstallsThroughItsPrepareStep() = runTest {
         val store = FakeStore()
         val sam = ModelCatalog.sam3

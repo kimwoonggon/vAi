@@ -115,20 +115,54 @@ class ChatViewModelTest {
 
         val p = ScriptedProvider()
         val vlm = vm(Task.VLM, p)
-        assertEquals("qwen3vl-2b", vlm.selectedId)
-        vlm.attach(listOf("/1.png", "/2.png", "/3.png"))
-        assertEquals(listOf("/2.png", "/3.png"), vlm.attachments.toList(), "Qwen3-VL takes 2 per turn; the newest win")
+        assertEquals("smolvlm2-500m", vlm.selectedId, "SmolVLM2 500M is the VLM default")
+        vlm.select("qwen3vl-2b")
+        assertEquals(4, vlm.selected.maxImagesPerTurn)
+        assertEquals(3, vlm.attach(listOf("/1.png", "/2.png", "/3.png")))
+        assertTrue(vlm.canAttachMore)
+        assertEquals(1, vlm.attach(listOf("/4.png", "/5.png")), "only up to the limit; the rest are left out")
+        assertEquals("attach_limit", vlm.notice)
+        assertFalse(vlm.canAttachMore)
+        vlm.removeAttachment(1)
+        assertEquals(listOf("/1.png", "/3.png", "/4.png"), vlm.attachments.toList())
+        assertNull(vlm.notice)
         vlm.input = "what is this?"
         vlm.send(); advanceUntilIdle()
-        assertEquals(listOf("/2.png", "/3.png"), p.engines.single().turns.single().second)
-        assertEquals(listOf("/2.png", "/3.png"), vlm.messages[0].images)
+        assertEquals(listOf("/1.png", "/3.png", "/4.png"), p.engines.single().turns.single().second, "sent in order")
+        assertEquals(listOf("/1.png", "/3.png", "/4.png"), vlm.messages[0].images)
         assertTrue(vlm.attachments.isEmpty())
         vlm.select("lfm2vl-450m")
         vlm.attach(listOf("/x.png", "/y.png"))
-        assertEquals(listOf("/y.png"), vlm.attachments.toList())
-        // an image alone is a turn
+        assertEquals(listOf("/x.png", "/y.png"), vlm.attachments.toList())
+        // images alone are a turn
         vlm.send(); advanceUntilIdle()
         assertEquals(2, vlm.messages.size)
+        // switching to a model with a lower limit trims the attachments
+        vlm.attach(listOf("/a.png", "/b.png", "/c.png", "/d.png"))
+        vlm.select("smolvlm2-256m")
+        assertEquals(4, vlm.attachments.size)
+    }
+
+    @Test
+    fun replyCarriesTimeToFirstTokenAndSpeed() = runTest {
+        val p = ScriptedProvider(reply = "abcdef", pieces = 6)
+        val vm = vm(provider = p)
+        vm.input = "x"; vm.send(); advanceUntilIdle()
+        val s = vm.messages[1].stats!!
+        assertTrue(s.firstTokenMs >= 0.0)
+        assertEquals(5 * 1000.0 / 60.0, s.decodeTokensPerSecond, 1e-9)
+    }
+
+    @Test
+    fun stopPressedBeforeTheEngineStartsStillStops() = runTest {
+        val p = ScriptedProvider(reply = "one two three four", pieces = 4)
+        val vm = vm(provider = p)
+        vm.input = "count"
+        vm.send()
+        vm.stop()   // before the worker ran: the engine clears the native flag when it starts
+        advanceUntilIdle()
+        assertEquals("stopped", vm.messages[1].stats!!.stopReason)
+        assertEquals(1, vm.messages[1].stats!!.newTokens)
     }
 
     @Test

@@ -67,7 +67,8 @@ fun ModelsScreen(vm: ModelsViewModel) {
     LaunchedEffect(Unit) { vm.refresh() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ScreenTitle(tr("models.title")) {
-            Text(tr("models.free", mib(vm.freeBytes)), style = MaterialTheme.typography.bodyMedium)
+            Text(tr("models.used", mib(vm.usedBytes)) + " · " + tr("models.free", mib(vm.freeBytes)),
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("models_used"))
             IconButton(onClick = { vm.refresh() }) { Icon(Icons.Outlined.Refresh, tr("common.refresh")) }
         }
         Row(Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -150,6 +151,8 @@ private fun ModelCard(vm: ModelsViewModel, m: ModelSpec) {
             LinearProgressIndicator(progress = { transfer.fraction }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
             Text(tr("models.transfer", transfer.file, mib(transfer.done), mib(transfer.total)), style = MaterialTheme.typography.bodySmall)
         }
+        vm.freed[m.id]?.let { Text(tr("models.freed", mib(it)), style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.testTag("models_freed_${m.id}")) }
         vm.errors[m.id]?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         Spacer(Modifier.height(8.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

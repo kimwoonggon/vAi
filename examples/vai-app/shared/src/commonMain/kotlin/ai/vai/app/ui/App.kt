@@ -74,6 +74,14 @@ class AppState(
     var tab by mutableStateOf(initialTab)
     var lang by mutableStateOf(initialLang)
 
+    init {
+        // A model's files go only once no tab holds it loaded.
+        models.beforeDelete = { spec ->
+            if (spec.task == ai.vai.app.model.Task.VISION) vision.releaseModel()
+            else vlm.releaseModel(spec.id) && llm.releaseModel(spec.id)
+        }
+    }
+
     /** Files dropped on the window go to the tab that can take them. */
     fun onDrop(paths: List<String>, isDirectory: (String) -> Boolean) {
         if (paths.isEmpty()) return

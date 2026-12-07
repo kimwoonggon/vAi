@@ -14,6 +14,7 @@
 package ai.vai.app.ui
 
 import ai.vai.app.i18n.tr
+import ai.vai.app.i18n.LocalLang
 import ai.vai.app.model.ModelCatalog
 import ai.vai.app.model.Task
 import ai.vai.app.vision.Box as ImgBox
@@ -253,6 +254,10 @@ private fun VisionControls(vm: VisionViewModel, onOpenModels: (() -> Unit)?) {
                 else -> tr("vision.notInstalled.chip")
             })
         if (vm.backendIsStub) Badge(tr("vision.stub"), good = false, modifier = Modifier.testTag("vision_stub_badge"))
+        vm.timings?.let {
+            Text(visionTimingLine(LocalLang.current, it), style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp).testTag("vision_timings"))
+        }
         vm.error?.let { Spacer(Modifier.height(8.dp)); Text(tr("common.error", it), color = MaterialTheme.colorScheme.error) }
     }
     Section(tr("vision.thresholds"), icon = Icons.Outlined.Tune) {
