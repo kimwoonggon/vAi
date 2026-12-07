@@ -1,0 +1,616 @@
+/*=============================================================================
+  Written by   (contributor)
+  Vision       The Vision tab's state. Two modes:
+                 single  one image (file / drag & drop / camera later), a text
+                         concept, run, then the overlay: masks, boxes, labels,
+                         scores, a list of instances to toggle
+                 batch   a folder of images, the same concept on each, progress
+                         and cancel; each row opens in the single view
+               The model runs once per (image, prompt). The confidence and
+               mask-threshold sliders and the toggles only re-filter the kept
+               SegResult on the host (PostProcess), never the model.
+               Export: the overlay PNG (full resolution, labels drawn by the
+               platform) and the JSON (COCO RLE masks, boxes, scores).
+               Input in single mode: Text (a concept) or Click (SAM 3.1's
+               interactive head): taps (positive), long-presses (negative)
+               and a dragged box re-run click() with every input so far and
+               the shown mask's logits as refinement; one point alone gives
+               3 candidates to pick from. Rapid input coalesces (the latest
+               wins). "Keep" adds the mask to the objects and starts a new
+               one. Each mode keeps its own result while the other shows.
+=============================================================================*/
+
+package ai.vai.app.vision
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/** Files and pixels: the platform's part (desktop: ImageIO / AWT; Android: Bitmap / MediaStore). */
+interface VisionIo {
+    fun loadImage(path: String): RgbImage
+    fun listImages(folder: String): List<String>
+    fun fileName(path: String): String
+    /** The overlay with labels drawn at their boxes' top-left corners. */
+    fun writeOverlayPng(path: String, argb: IntArray, width: Int, height: Int, labels: List<OverlayLabel>)
+    fun writeText(path: String, text: String)
+    fun join(dir: String, name: String): String
+    fun ensureDir(dir: String)
+}
+
+data class OverlayLabel(val text: String, val x: Float, val y: Float, val color: Int)
+
+enum class VisionMode { Single, Batch }
+
+/** How the single image is prompted: a text concept or clicks (points / a box). */
+enum class InputMode { Text, Click }
+
+data class BatchItem(
+    val path: String,
+    val state: String = "pending",   // pending | running | done | failed | cancelled
+    val found: Int = 0,
+    val millis: Double = 0.0,
+    val error: String? = null,
+    val result: SegResult? = null,
+)
+
+class VisionViewModel(
+    private val backend: SegmentationBackend,
+    private val io: VisionIo,
+    private val scope: CoroutineScope,
+    private val worker: CoroutineDispatcher,
+    /** The longest side the preview overlay is computed at; export is always full size. */
+    private val previewMax: Int = 768,
+    val modelName: String = "SAM 3.1",
+) {
+    var mode by mutableStateOf(VisionMode.Single)
+    var prompt by mutableStateOf("")
+    var confidence by mutableStateOf(0.5f)
+        private set
+    var maskThreshold by mutableStateOf(0.5f)
+        private set
+
+    var imagePath by mutableStateOf<String?>(null)
+        private set
+    var image by mutableStateOf<RgbImage?>(null)
+        private set
+    var preview by mutableStateOf<RgbImage?>(null)
+        private set
+    var result by mutableStateOf<SegResult?>(null)
+        private set
+    val hidden = mutableStateListOf<Int>()
+
+    /** What the overlay shows now: filtered, thresholded at preview size, minus the hidden ones. */
+    var shown by mutableStateOf<List<ShownInstance>>(emptyList())
+        private set
+    /** Every instance above the confidence line (the list, with toggles). */
+    var candidates by mutableStateOf<List<SegInstance>>(emptyList())
+        private set
+    var overlay by mutableStateOf<IntArray?>(null)
+        private set
+
+    var busy by mutableStateOf(false)
+        private set
+    /** What the busy model is doing: "load", "image" (ViT + FPN), "prompt"; null when idle. */
+    var stage by mutableStateOf<String?>(null)
+        private set
+    var status by mutableStateOf<String?>(null)
+    var error by mutableStateOf<String?>(null)
+    var lastExport by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    var batchFolder by mutableStateOf<String?>(null)
+        private set
+    val batch = mutableStateListOf<BatchItem>()
+    var batchDone by mutableStateOf(0)
+        private set
+    private var batchJob: Job? = null
+    private var singleJob: Job? = null
+    /** The model's calls run here, apart from the caller: Cancel stops the waiting at once. */
+    private val detached = CoroutineScope(SupervisorJob())
+    @kotlin.concurrent.Volatile
+    private var batchCancel = false
+
+    // ---- click mode state ----
+    var inputMode by mutableStateOf(InputMode.Text)
+        private set
+    /** The current object's points, in image pixels, in the order placed. */
+    val points = mutableStateListOf<ClickPoint>()
+    var clickBox by mutableStateOf<Box?>(null)
+        private set
+    /** The click head's last answer for the current inputs (null: none yet / cleared). */
+    var clickResult by mutableStateOf<ClickResult?>(null)
+        private set
+    /** The candidate shown (of clickResult's K): SAM's best unless the user picked another. */
+    var candidate by mutableStateOf(0)
+        private set
+    /** Masks kept with "Keep as object" (click mode), ids 1, 2, ... */
+    val kept = mutableStateListOf<SegInstance>()
+    /** A click() is running or queued. */
+    var clicking by mutableStateOf(false)
+        private set
+    /** How many times click() ran (tests: rapid input coalesces). */
+    var clickRuns = 0
+        private set
+    private val inputs = ArrayList<Char>()          // 'p' point / 'b' box, for Undo
+    private var clickDirty = false
+    private var refineNext = false                  // the next call may refine the shown mask
+    private var stashed: SegResult? = null          // the other input mode's result
+    val supportsClicks get() = backend.supportsClicks
+
+    /** How many times the model ran (tests: sliders must not add to it). */
+    var runs = 0
+        private set
+
+    val backendName get() = backend.name
+    val backendIsReal get() = backend.isReal
+    val backendUnavailable get() = backend.unavailableReason
+    /** The synthetic stub (a debug flag only): the tab shows a STUB badge. */
+    val backendIsStub get() = backend.unavailableReason == null && !backend.isReal
+
+    /**
+     * A model call on the worker that the caller can stop waiting for (Cancel): the call itself
+     * runs to its end there (a GPU pass is not interrupted; with submit slicing it is short
+     * pieces), its result is dropped, and the next call queues behind it on the one worker.
+     */
+    private suspend fun <T> onWorker(block: () -> T): T = detached.async(worker) { block() }.await()
+
+    /** Cancel for the single image: the image encode (or load) or the prompt now running. */
+    fun cancel() {
+        val job = singleJob ?: return
+        if (!job.isActive) return
+        backend.requestStop()   // a load stops at its next checkpoint
+        job.cancel()
+    }
+
+    /** The X on the photo: drop the photo, its result and every click; the next photo starts clean. */
+    fun closeImage() {
+        cancel()
+        image = null; preview = null; imagePath = null; overlay = null
+        result = null; stashed = null
+        resetClicks(keepObjects = false)
+        hidden.clear()
+        recompute()
+        status = null; error = null
+    }
+
+    fun openImage(path: String): Job = scope.launch {
+        singleJob = coroutineContext[Job]
+        error = null
+        busy = true
+        try {
+            val img = withContext(worker) { io.loadImage(path) }
+            imagePath = path
+            image = img
+            preview = downscale(img, previewMax)
+            result = null
+            stashed = null
+            resetClicks(keepObjects = false)
+            hidden.clear()
+            recompute()
+            // Not installed: shown, encoded at the first prompt once SAM 3.1 is there (the tab says so).
+            if (backend.unavailableReason != null) return@launch
+            ensureLoaded()
+            stage = "image"
+            onWorker { backend.setImage(img) }
+            status = "image"
+        } catch (e: CancellationException) {
+            // Not encoded: no prompt may run on it (the backend's image is unknown now).
+            image = null; preview = null; imagePath = null; overlay = null
+            status = "cancelled"
+            throw e
+        } catch (e: Throwable) {
+            error = e.message ?: e.toString()
+        } finally {
+            busy = false
+            stage = null
+        }
+    }
+
+    /** The model's load (FP16), once, on the worker; the stub is always loaded. */
+    private suspend fun ensureLoaded() {
+        if (backend.loaded) return
+        stage = "load"
+        onWorker { backend.load(true) {} }
+    }
+
+    fun run(): Job? {
+        val img = image ?: return null
+        val concept = prompt.trim()
+        if (concept.isEmpty() || busy) return null
+        busy = true
+        error = null
+        return scope.launch {
+            singleJob = coroutineContext[Job]
+            try {
+                stage = "prompt"
+                val r = onWorker { backend.segment(concept) }
+                runs++
+                check(r.imageWidth == img.width && r.imageHeight == img.height) { "result is for another image" }
+                result = r
+                hidden.clear()
+                recompute()
+                status = "done"
+            } catch (e: CancellationException) {
+                status = "cancelled"   // the last result stays
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.toString()
+            } finally {
+                busy = false
+                stage = null
+            }
+        }
+    }
+
+    fun changeConfidence(v: Float) {
+        confidence = v.coerceIn(0f, 1f)
+        recompute()
+    }
+
+    fun changeMaskThreshold(v: Float) {
+        maskThreshold = v.coerceIn(0.01f, 0.99f)
+        recompute()
+    }
+
+    fun toggle(id: Int) {
+        if (id in hidden) hidden.remove(id) else hidden.add(id)
+        recompute()
+    }
+
+    fun showAll(on: Boolean) {
+        hidden.clear()
+        if (!on) hidden.addAll(candidates.map { it.id })
+        recompute()
+    }
+
+    /** Re-filters the kept result: no model call. */
+    private fun recompute() {
+        val r = result
+        val p = preview
+        if (r == null || p == null) {
+            candidates = emptyList(); shown = emptyList(); overlay = null
+            return
+        }
+        candidates = PostProcess.filter(r.instances, if (inputMode == InputMode.Click) 0f else confidence)
+        shown = candidates.filter { it.id !in hidden }.map { inst ->
+            val m = PostProcess.binarize(inst.mask, p.width, p.height, maskThreshold)
+            val box = PostProcess.scale(inst.box, r.imageWidth, r.imageHeight, p.width, p.height)
+            ShownInstance(inst.copy(box = box), m, Palette.of(inst.id))
+        }
+        overlay = Overlay.compose(p, shown, stroke = 0)
+    }
+
+    /** The full-resolution overlay and JSON of the current result, into [dir]. Returns the files. */
+    fun export(dir: String): Job? {
+        val r = result ?: return null
+        val img = image ?: return null
+        val path = imagePath ?: return null
+        return scope.launch {
+            try {
+                lastExport = withContext(worker) { exportOne(dir, path, img, r) }
+                status = "exported"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.toString()
+            }
+        }
+    }
+
+    private fun exportOne(dir: String, path: String, img: RgbImage, r: SegResult): List<String> {
+        io.ensureDir(dir)
+        val visible = PostProcess.filter(r.instances, if (inputMode == InputMode.Click) 0f else confidence).filter { it.id !in hidden }
+        val full = visible.map { ShownInstance(it, PostProcess.binarize(it.mask, img.width, img.height, maskThreshold), Palette.of(it.id)) }
+        val stroke = max(2, (max(img.width, img.height) / 300f).roundToInt())
+        val argb = Overlay.compose(img, full, stroke = stroke)
+        val base = io.fileName(path).substringBeforeLast('.')
+        val png = io.join(dir, "${base}_overlay.png")
+        val json = io.join(dir, "$base.json")
+        io.writeOverlayPng(png, argb, img.width, img.height,
+            full.map { OverlayLabel(label(it.instance), it.instance.box.x0, it.instance.box.y0, it.color) })
+        io.writeText(json, jsonPretty.encodeToString(JsonObject.serializer(),
+            SegExport.json(r, full, io.fileName(path), confidence, maskThreshold, modelName)))
+        return listOf(png, json)
+    }
+
+    // ---- click mode -----------------------------------------------------------------------
+
+    /** Text or Click: each keeps its own result, shown again when switched back. */
+    fun changeInputMode(m: InputMode) {
+        if (m == inputMode) return
+        val other = stashed
+        stashed = result
+        inputMode = m
+        result = other
+        hidden.clear()
+        recompute()
+    }
+
+    /** A tap (positive) or a long-press (negative) at image pixels. */
+    fun addPoint(x: Float, y: Float, positive: Boolean) {
+        if (image == null) return
+        points += ClickPoint(x.coerceIn(0f, (image!!.width - 1).toFloat()), y.coerceIn(0f, (image!!.height - 1).toFloat()), positive)
+        inputs += 'p'
+        refineNext = clickResult != null
+        requestClick()
+    }
+
+    /** A dragged box (image pixels, any corner order); a new box replaces the old one. */
+    fun setBox(b: Box) {
+        val img = image ?: return
+        val box = PostProcess.clamp(Box(minOf(b.x0, b.x1), minOf(b.y0, b.y1), maxOf(b.x0, b.x1), maxOf(b.y0, b.y1)), img.width, img.height)
+        if (box.width < 2f || box.height < 2f) return
+        if (clickBox == null) inputs += 'b'
+        clickBox = box
+        refineNext = false   // a box changes the object's extent: start from it
+        requestClick()
+    }
+
+    /** Takes back the last point (or the box), then re-runs on what is left. */
+    fun undoClick() {
+        when (inputs.removeLastOrNull()) {
+            'p' -> points.removeAt(points.lastIndex)
+            'b' -> clickBox = null
+            else -> return
+        }
+        refineNext = false   // the shown mask came from the input just taken back
+        if (points.isEmpty() && clickBox == null) {
+            clickResult = null
+            showClicks()
+        } else requestClick()
+    }
+
+    /** Clears the current object's inputs and every kept object. */
+    fun clearClicks() {
+        resetClicks(keepObjects = false)
+        showClicks()
+    }
+
+    /** Another of the K candidates (one point only): no model call. */
+    fun pickCandidate(k: Int) {
+        val r = clickResult ?: return
+        if (k !in r.iou.indices) return
+        candidate = k
+        showClicks()
+    }
+
+    /** Adds the shown mask to the objects; the next input starts a new object. */
+    fun keepObject() {
+        val cur = currentObject() ?: return
+        kept += cur
+        resetClicks(keepObjects = true)
+        showClicks()
+    }
+
+    private fun resetClicks(keepObjects: Boolean) {
+        points.clear()
+        clickBox = null
+        inputs.clear()
+        clickResult = null
+        candidate = 0
+        refineNext = false
+        clickDirty = false
+        if (!keepObjects) kept.clear()
+    }
+
+    private fun currentObject(): SegInstance? {
+        val r = clickResult ?: return null
+        val k = candidate.coerceIn(0, r.iou.size - 1)
+        val mask = r.mask(k)
+        val box = PostProcess.boxOf(PostProcess.binarize(mask, r.maskSize, r.maskSize, 0.5f))
+            ?.let { PostProcess.scale(it, r.maskSize, r.maskSize, r.imageWidth, r.imageHeight) } ?: Box(0f, 0f, 0f, 0f)
+        return SegInstance(kept.size + 1, CLICK_LABEL, r.iou[k], box, mask)
+    }
+
+    /** The click result as what the overlay, the list and Export show: the kept objects, then the current one. */
+    private fun showClicks() {
+        if (inputMode != InputMode.Click) return
+        val img = image ?: return
+        val cur = currentObject()
+        val all = kept + listOfNotNull(cur)
+        result = if (all.isEmpty()) null else SegResult(img.width, img.height, "click", all,
+            presenceScore = clickResult?.let { 1f / (1f + kotlin.math.exp(-it.objectScore)) } ?: 1f,
+            backend = backend.name, millis = clickResult?.millis ?: 0.0)
+        hidden.clear()
+        recompute()
+    }
+
+    /**
+     * Runs click() with every input so far, off the UI thread. While one runs, new input only
+     * marks it stale: when it ends, one more call runs with the latest inputs (the latest wins;
+     * a stale answer is never shown).
+     */
+    private fun requestClick() {
+        if (image == null || backend.unavailableReason != null) return
+        if (clicking) { clickDirty = true; return }
+        clicking = true
+        error = null
+        scope.launch {
+            try {
+                ensureLoaded()
+                stage = "click"
+                val img0 = image
+                do {
+                    clickDirty = false
+                    if (points.isEmpty() && clickBox == null) break
+                    val pts = points.toList()
+                    val box = clickBox
+                    val multi = pts.size == 1 && box == null
+                    val prev = clickResult?.takeIf { refineNext }?.let { it.logits[candidate.coerceIn(0, it.logits.size - 1)] }
+                    val r = onWorker { backend.click(pts, box, multi, prev) }
+                    clickRuns++
+                    if (image !== img0) break   // another photo opened meanwhile: drop it
+                    if (clickDirty) continue   // input arrived meanwhile: run again with it
+                    clickResult = r
+                    candidate = r.best
+                    showClicks()
+                } while (clickDirty)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.toString()
+            } finally {
+                clicking = false
+                stage = null
+            }
+        }
+    }
+
+    // ---- batch --------------------------------------------------------------------------
+
+    fun openFolder(folder: String): Job = scope.launch {
+        error = null
+        try {
+            val files = withContext(worker) { io.listImages(folder) }
+            batchFolder = folder
+            batch.clear()
+            batch.addAll(files.map { BatchItem(it) })
+            batchDone = 0
+            mode = VisionMode.Batch
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            error = e.message ?: e.toString()
+        }
+    }
+
+    /** Runs the prompt on every image of the folder, one after another; [exportDir] non-null also exports each. */
+    fun runBatch(exportDir: String? = null): Job? {
+        val concept = prompt.trim()
+        if (concept.isEmpty() || batch.isEmpty() || busy) return null
+        busy = true
+        batchCancel = false
+        batchDone = 0
+        for (i in batch.indices) batch[i] = BatchItem(batch[i].path)
+        val job = scope.launch {
+            try {
+                try {
+                    ensureLoaded()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    error = e.message ?: e.toString()
+                    return@launch
+                } finally {
+                    stage = null
+                }
+                for (i in batch.indices) {
+                    if (batchCancel) {
+                        for (j in i until batch.size) batch[j] = batch[j].copy(state = "cancelled")
+                        break
+                    }
+                    ensureActive()
+                    batch[i] = batch[i].copy(state = "running")
+                    val item = batch[i]
+                    try {
+                        val r = withContext(worker) {
+                            val img = io.loadImage(item.path)
+                            backend.setImage(img)
+                            val res = backend.segment(concept)
+                            if (exportDir != null) {
+                                val visible = PostProcess.filter(res.instances, confidence)
+                                val full = visible.map { ShownInstance(it, PostProcess.binarize(it.mask, img.width, img.height, maskThreshold), Palette.of(it.id)) }
+                                val base = io.fileName(item.path).substringBeforeLast('.')
+                                io.ensureDir(exportDir)
+                                io.writeText(io.join(exportDir, "$base.json"), jsonPretty.encodeToString(JsonObject.serializer(),
+                                    SegExport.json(res, full, io.fileName(item.path), confidence, maskThreshold, modelName)))
+                            }
+                            res
+                        }
+                        runs++
+                        batch[i] = item.copy(state = "done", result = r, millis = r.millis,
+                            found = PostProcess.filter(r.instances, confidence).size)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        batch[i] = item.copy(state = "failed", error = e.message ?: e.toString())
+                    }
+                    batchDone = i + 1
+                }
+            } finally {
+                busy = false
+            }
+        }
+        batchJob = job
+        return job
+    }
+
+    fun cancelBatch() {
+        batchCancel = true
+        backend.requestStop()
+    }
+
+    /** Opens a finished batch row in the single view, with its kept result (no re-run). */
+    fun openBatchItem(index: Int): Job? {
+        val item = batch.getOrNull(index) ?: return null
+        val r = item.result
+        return scope.launch {
+            try {
+                val img = withContext(worker) { io.loadImage(item.path) }
+                imagePath = item.path
+                image = img
+                preview = downscale(img, previewMax)
+                result = r
+                hidden.clear()
+                recompute()
+                mode = VisionMode.Single
+                ensureLoaded()
+                withContext(worker) { backend.setImage(img) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.toString()
+            }
+        }
+    }
+
+    companion object {
+        /** A click-made object has no concept name; the UI shows "Selection n · IoU x%" for it. */
+        const val CLICK_LABEL = "(click)"
+        fun label(i: SegInstance) = "${i.label} ${(i.score * 100).roundToInt()}%"
+        fun label(i: SegInstance, clickWord: String) =
+            if (i.label == CLICK_LABEL) "$clickWord ${i.id} · IoU ${(i.score * 100).roundToInt()}%" else label(i)
+
+        private val jsonPretty = Json { prettyPrint = true }
+
+        /** Box-filtered downscale so the longer side is at most [maxSide] (the image itself when it fits). */
+        fun downscale(img: RgbImage, maxSide: Int): RgbImage {
+            val longest = max(img.width, img.height)
+            if (longest <= maxSide) return img
+            val s = maxSide.toFloat() / longest
+            val w = max(1, (img.width * s).roundToInt())
+            val h = max(1, (img.height * s).roundToInt())
+            val out = IntArray(w * h)
+            for (y in 0 until h) {
+                val sy0 = y * img.height / h
+                val sy1 = max(sy0 + 1, (y + 1) * img.height / h)
+                for (x in 0 until w) {
+                    val sx0 = x * img.width / w
+                    val sx1 = max(sx0 + 1, (x + 1) * img.width / w)
+                    var r = 0L; var g = 0L; var b = 0L; var n = 0
+                    for (yy in sy0 until sy1) for (xx in sx0 until sx1) {
+                        val p = img.argb[yy * img.width + xx]
+                        r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; n++
+                    }
+                    out[y * w + x] = (0xFF shl 24) or ((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (b / n).toInt()
+                }
+            }
+            return RgbImage(w, h, out)
+        }
+    }
+}

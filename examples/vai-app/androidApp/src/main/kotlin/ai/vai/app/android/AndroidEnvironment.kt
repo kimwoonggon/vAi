@@ -1,0 +1,144 @@
+/*=============================================================================
+  Written by   (contributor)
+  Android      The app's state on Android, built once per process:
+                 paths      files/models/<id> (weights, private to the app),
+                            files/shaders (the .spv files, copied out of the
+                            APK's assets when the APK changed), external
+                            files/import/sam3 (SAM 3.1's import folder),
+                            external files/exports (Vision exports)
+                 engines    the same JNI engines as the desktop, on one
+                            "vai-engine" thread; submit slicing is on (JNI)
+                 samples    the repo's sample photos, put into the gallery
+                            (Pictures/vAi) once, so the Photo Picker has them
+=============================================================================*/
+
+package ai.vai.app.android
+
+import ai.vai.app.chat.ChatViewModel
+import ai.vai.app.diag.DiagRow
+import ai.vai.app.diag.DiagnosticsViewModel
+import ai.vai.app.diag.NativeDiagnostics
+import ai.vai.app.engine.NativeTextEngineProvider
+import ai.vai.app.engine.VaiNative
+import ai.vai.app.model.FileModelStore
+import ai.vai.app.model.ModelCatalog
+import ai.vai.app.model.ModelsViewModel
+import ai.vai.app.model.Sam3Preparer
+import ai.vai.app.model.Task
+import ai.vai.app.ui.AppState
+import ai.vai.app.ui.Tab
+import ai.vai.app.ui.mib
+import ai.vai.app.vision.AndroidVisionIo
+import ai.vai.app.vision.InstalledSam3Backend
+import ai.vai.app.vision.StubSegmentationBackend
+import ai.vai.app.vision.VisionViewModel
+import android.app.ActivityManager
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import java.io.File
+import java.util.concurrent.Executors
+
+/** The one thread every vAi call runs on. */
+val engineDispatcher: CoroutineDispatcher by lazy {
+    Executors.newSingleThreadExecutor { r -> Thread(r, "vai-engine").apply { isDaemon = true } }.asCoroutineDispatcher()
+}
+
+class AndroidEnvironment(private val context: Context) {
+    val modelsDir = File(context.filesDir, "models")
+    val shaderDir = File(context.filesDir, "shaders")
+    val importDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "import/sam3")
+    val exportDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "exports")
+    val resultsDir = File(context.filesDir, "results")
+    val io = AndroidVisionIo()
+
+    val store = FileModelStore(modelsDir, sam3 = Sam3Preparer(python = "", importFrom = null, importDir = { importDir }))
+    val textProvider = NativeTextEngineProvider(store)
+    val sam3Dir: String get() = store.dir(ModelCatalog.sam3)
+
+    /** Remembered choices (the Models tab's category and model). */
+    private val prefs = object : ai.vai.app.model.Prefs {
+        private val sp = context.getSharedPreferences("vai", Context.MODE_PRIVATE)
+        override fun get(key: String): String? = sp.getString(key, null)
+        override fun put(key: String, value: String) = sp.edit().putString(key, value).apply()
+    }
+
+    /** Debug only (am start ... --ez stubVision true): the synthetic stub while SAM 3.1 is missing. */
+    var debugStub = false
+
+    /** SAM 3.1 once it is installed (also when Prepare finishes while the app runs); no silent stub. */
+    val segmentation by lazy {
+        InstalledSam3Backend(sam3Dir, if (debugStub) StubSegmentationBackend(delayMillis = 350, sleep = { Thread.sleep(it) }) else null)
+    }
+
+    fun appState(scope: CoroutineScope, tab: Tab = Tab.Vision): AppState = AppState(
+        vision = VisionViewModel(segmentation, io, scope, engineDispatcher),
+        vlm = ChatViewModel(Task.VLM, textProvider, scope, engineDispatcher),
+        llm = ChatViewModel(Task.LLM, textProvider, scope, engineDispatcher),
+        models = ModelsViewModel(store, scope, Dispatchers.IO, prefs = prefs),
+        diagnostics = DiagnosticsViewModel(AndroidDiagnostics(context), scope, engineDispatcher),
+        initialTab = tab,
+    )
+
+    /**
+     * Copies the APK's shaders (assets/shaders, listed in assets/shaders.txt) to files/shaders
+     * when this APK has not done so yet. libvai_app reads them from there (VAI_SHADER_DIR).
+     */
+    fun installShaders(): Int {
+        val stamp = File(shaderDir, ".installed")
+        val version = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
+        if (stamp.isFile && stamp.readText() == version) return -1
+        shaderDir.deleteRecursively()
+        val names = context.assets.open("shaders.txt").bufferedReader().readLines().filter { it.isNotBlank() }
+        for (name in names) {
+            val out = File(shaderDir, name)
+            out.parentFile?.mkdirs()
+            context.assets.open("shaders/$name").use { input -> out.outputStream().use { input.copyTo(it) } }
+        }
+        stamp.writeText(version)
+        return names.size
+    }
+
+    /** The bundled sample photos into the gallery (Pictures/vAi), once; no permission needed. */
+    fun publishSamples() {
+        val prefs = context.getSharedPreferences("vai", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("samplesPublished", false)) return
+        val resolver = context.contentResolver
+        for (name in context.assets.list("samples").orEmpty().sorted()) {
+            if (!name.endsWith(".jpg") && !name.endsWith(".png")) continue
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, if (name.endsWith(".png")) "image/png" else "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/vAi")
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: continue
+            resolver.openOutputStream(uri)?.use { out -> context.assets.open("samples/$name").use { it.copyTo(out) } }
+        }
+        prefs.edit().putBoolean("samplesPublished", true).apply()
+    }
+}
+
+class AndroidDiagnostics(private val context: Context) : NativeDiagnostics() {
+    override fun systemRows(): List<DiagRow> {
+        val am = context.getSystemService(ActivityManager::class.java)
+        val mi = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+        val slicing = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(VaiNative.buildInfo())
+                .let { (it as kotlinx.serialization.json.JsonObject)["submitSlicing"].toString().trim('"') }
+        }.getOrDefault("?")
+        return listOf(
+            DiagRow("Android", "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"),
+            DiagRow("Device", "${Build.MANUFACTURER} ${Build.MODEL}"),
+            DiagRow("Memory available / total", "${mib(mi.availMem)} / ${mib(mi.totalMem)}", good = !mi.lowMemory),
+            DiagRow("App memory class (large heap)", "${am.largeMemoryClass} MiB"),
+            DiagRow("GPU submit slicing (nodes, in flight)", slicing.ifEmpty { "off" }),
+            DiagRow("CPU cores", Runtime.getRuntime().availableProcessors().toString()),
+        )
+    }
+}

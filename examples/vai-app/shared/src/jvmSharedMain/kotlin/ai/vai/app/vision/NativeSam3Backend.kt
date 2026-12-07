@@ -1,0 +1,97 @@
+/*=============================================================================
+  Written by   (contributor)
+  Vision       SAM 3.1 through libvai_app, for every JVM target (desktop and
+               Android): loads on first use (FP16), the image's ViT + FPN once
+               per image, then each prompt on the cached features.
+=============================================================================*/
+
+package ai.vai.app.vision
+
+import ai.vai.app.engine.NativeListener
+import ai.vai.app.engine.VaiNative
+import ai.vai.app.model.Sam3Preparer
+import java.io.File
+
+/**
+ * SAM 3.1 through libvai_app (native/src/sam3_engine.h on sam3::Detector):
+ *   load        sam3Load(dir, fp16)              Detector(ModelConfig::sam3(), Fp16|Fp32),
+ *                                                load(Checkpoint(dir)), Tokenizer(dir/tokenizer.json)
+ *   setImage    sam3SetImage(argb, w, h)         ViT + FPN on the RGB pixels, cached
+ *   click       sam3Click(points, labels, box, multimask, maskInput)   Detector::click: the
+ *                                                interactive head on the cached image
+ *   segment     sam3Segment(prompt, FLOOR)       Detector::segment: score = sigmoid(logit) x
+ *                                                sigmoid(presence), box = xyxy pixels,
+ *                                                mask = sigmoid(logits) at 288 x 288
+ * Every query above FLOOR comes back, so the confidence and mask-threshold sliders keep
+ * re-filtering on the host (Detector::results would binarize at full size per call). Calls
+ * block: the view-model makes them on the engine thread.
+ */
+class NativeSam3Backend(private val modelDir: String, private val fp16Default: Boolean = true) : SegmentationBackend {
+    override val name = "SAM 3.1"
+    override val isReal = true
+    override val unavailableReason: String?
+        get() = VaiNative.loadError
+            ?: if (Sam3Preparer.REQUIRED.all { File(modelDir, it).isFile }) null
+            else "SAM 3.1 is not installed in $modelDir (Models tab: Prepare)"
+
+    private var handle = 0L
+    private var width = 0
+    private var height = 0
+
+    /** ms of the last load / image encode (diagnostics, tests). */
+    var loadMs = 0.0
+        private set
+    var imageMs = 0.0
+        private set
+
+    override val loaded get() = handle != 0L
+
+    override fun load(fp16: Boolean, onProgress: (String) -> Unit) {
+        if (handle != 0L) return
+        unavailableReason?.let { throw IllegalStateException(it) }
+        VaiNative.stop(false)
+        handle = VaiNative.sam3Load(modelDir, fp16, object : NativeListener {
+            override fun onProgress(stage: String) = onProgress(stage)
+        })
+        loadMs = VaiNative.sam3LoadMs(handle)
+    }
+
+    override fun setImage(image: RgbImage) {
+        load(fp16Default) {}
+        imageMs = VaiNative.sam3SetImage(handle, image.argb, image.width, image.height)
+        width = image.width
+        height = image.height
+    }
+
+    override fun segment(prompt: String): SegResult {
+        check(handle != 0L && width > 0) { "SAM 3.1: no image set" }
+        return Sam3Packed.parse(VaiNative.sam3Segment(handle, prompt, FLOOR), width, height, prompt, name)
+    }
+
+    override val supportsClicks get() = true
+
+    override fun click(points: List<ClickPoint>, box: Box?, multimask: Boolean, maskInput: FloatArray?): ClickResult {
+        check(handle != 0L && width > 0) { "SAM 3.1: no image set" }
+        val xy = FloatArray(points.size * 2) { if (it % 2 == 0) points[it / 2].x else points[it / 2].y }
+        val labels = IntArray(points.size) { if (points[it].positive) 1 else 0 }
+        val b = box?.let { floatArrayOf(it.x0, it.y0, it.x1, it.y1) }
+        return Sam3Packed.parseClick(VaiNative.sam3Click(handle, xy, labels, b, multimask, maskInput), width, height)
+    }
+
+    override fun requestStop() = VaiNative.stop(true)
+
+    override fun close() {
+        if (handle != 0L) VaiNative.sam3Unload(handle)
+        handle = 0L
+        width = 0
+        height = 0
+    }
+
+    companion object {
+        /**
+         * The lowest score handed to the host: the confidence slider filters above it. Lower would
+         * copy up to 200 masks of 288 x 288 per prompt (66 MB) for instances nobody keeps.
+         */
+        const val FLOOR = 0.05f
+    }
+}

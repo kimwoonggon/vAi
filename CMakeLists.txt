@@ -71,6 +71,7 @@ add_library(vAi STATIC
     vai/engine/node-profiler.h
     vai/engine/tensor.h
     vai/engine/buffer-pool.h
+    vai/engine/descriptor-set-pool.h
     vai/engine/error.h
     vai/engine/safetensors-parser.h
     vai/engine/weights.h
@@ -90,10 +91,18 @@ add_library(vAi STATIC
 # Auto-detect and compile shaders
 eva_auto_compile_shaders(vAi ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 
-# Define shader output directory for runtime
+# Define shader output directory for runtime. VAI_SHADER_DIR, when set, names the folder
+# the program reads the .spv files from instead of the build's own (an Android app copies
+# them into its private files folder, so the build path does not exist on the phone).
+set(VAI_SHADER_DIR "" CACHE PATH "Run-time folder of vAi's .spv files (empty: the build's shaders/)")
+if(VAI_SHADER_DIR)
+    set(VAI_RUNTIME_SHADER_DIR "${VAI_SHADER_DIR}")
+else()
+    set(VAI_RUNTIME_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+endif()
 target_compile_definitions(vAi
 PUBLIC
-    SHADER_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders"
+    SHADER_OUTPUT_DIR="${VAI_RUNTIME_SHADER_DIR}"
 )
 
 # Include directories. Only the repo root, so a header in another folder is spelled in full

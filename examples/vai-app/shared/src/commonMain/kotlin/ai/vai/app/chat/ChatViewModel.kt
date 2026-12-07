@@ -1,0 +1,214 @@
+/*=============================================================================
+  Written by   (contributor)
+  Chat         The LLM and VLM tabs' state: the model picked and how it is
+               loaded (FP16 default, FP32 where the model allows), sampling,
+               the conversation (kept in the model's KV cache, so a turn only
+               sends what is new), the images attached to the next turn, and
+               the streaming reply with its stop button.
+
+               Threads: [scope] is the UI's; every engine call runs on
+               [worker] (one thread for the GPU). Tokens hop back to [scope]
+               as they come; the finished reply is the worker's own copy, so
+               the order of the hops does not matter.
+=============================================================================*/
+
+package ai.vai.app.chat
+
+import ai.vai.app.model.ModelCatalog
+import ai.vai.app.model.ModelSpec
+import ai.vai.app.model.Task
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class Role { User, Assistant }
+
+data class ChatMessage(
+    val role: Role,
+    val text: String,
+    val images: List<String> = emptyList(),
+    val stats: GenStats? = null,
+    val streaming: Boolean = false,
+    val error: String? = null,
+)
+
+sealed interface EngineState {
+    data object NotLoaded : EngineState
+    data class Loading(val stage: String) : EngineState
+    data class Ready(val loadMillis: Double, val fp16: Boolean) : EngineState
+    data class Failed(val message: String) : EngineState
+}
+
+class ChatViewModel(
+    val task: Task,
+    private val provider: TextEngineProvider,
+    private val scope: CoroutineScope,
+    private val worker: CoroutineDispatcher,
+    val models: List<ModelSpec> = ModelCatalog.forTask(task).filter { it.pendingReason == null },
+) {
+    init {
+        require(models.isNotEmpty()) { "no models for $task" }
+    }
+
+    var selectedId by mutableStateOf(models.first().id)
+        private set
+    val selected: ModelSpec get() = models.first { it.id == selectedId }
+
+    var fp16 by mutableStateOf(true)
+        private set
+    var params by mutableStateOf(GenParams())
+    var input by mutableStateOf("")
+    val attachments = mutableStateListOf<String>()
+    val messages = mutableStateListOf<ChatMessage>()
+    var engineState by mutableStateOf<EngineState>(EngineState.NotLoaded)
+        private set
+    var generating by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<String?>(null)
+
+    private var engine: TextEngine? = null
+    private var loadJob: Job? = null
+    var lastStats: GenStats? = null
+        private set
+
+    val unavailableReason: String? get() = provider.unavailableReason(selected)
+
+    fun select(id: String) {
+        if (id == selectedId || generating) return
+        require(models.any { it.id == id }) { "unknown model $id" }
+        selectedId = id
+        unload()
+        messages.clear()
+        if (!selected.acceptsImages) attachments.clear()
+        while (attachments.size > selected.maxImagesPerTurn && attachments.isNotEmpty()) attachments.removeAt(attachments.lastIndex)
+    }
+
+    fun changeFp16(on: Boolean) {
+        if (on == fp16 || generating) return
+        if (!on && !selected.supportsFp32) return
+        fp16 = on
+        unload()
+        messages.clear()
+    }
+
+    /** Adds images for the next turn (VLM only), up to the model's limit; returns how many were taken. */
+    fun attach(paths: List<String>): Int {
+        if (!selected.acceptsImages) return 0
+        var taken = 0
+        for (p in paths) {
+            if (attachments.size >= selected.maxImagesPerTurn) {
+                attachments.removeAt(0)   // the newest images win
+            }
+            attachments.add(p)
+            taken++
+        }
+        return taken
+    }
+
+    fun removeAttachment(path: String) {
+        attachments.remove(path)
+    }
+
+    fun load(): Job {
+        loadJob?.let { if (it.isActive) return it }
+        val job = scope.launch { ensureLoaded() }
+        loadJob = job
+        return job
+    }
+
+    private suspend fun ensureLoaded(): TextEngine {
+        engine?.let { if (it.spec.id == selectedId && it.fp16 == fp16) return it }
+        val spec = selected
+        val want16 = fp16
+        engineState = EngineState.Loading("start")
+        try {
+            val loaded = withContext(worker) {
+                engine?.close()
+                engine = null
+                provider.load(spec, want16, spec.defaultContext) { stage ->
+                    scope.launch { if (engineState is EngineState.Loading) engineState = EngineState.Loading(stage) }
+                }
+            }
+            engine = loaded
+            engineState = EngineState.Ready(loaded.loadMillis, want16)
+            return loaded
+        } catch (e: CancellationException) {
+            engineState = EngineState.NotLoaded
+            throw e
+        } catch (e: Throwable) {
+            engineState = EngineState.Failed(e.message ?: e.toString())
+            throw e
+        }
+    }
+
+    fun unload() {
+        val e = engine ?: return
+        engine = null
+        engineState = EngineState.NotLoaded
+        scope.launch { withContext(worker) { e.close() } }
+    }
+
+    /** Sends the input (and the attached images) as the next turn. Null when there is nothing to send. */
+    fun send(): Job? {
+        val text = input.trim()
+        if (generating || (text.isEmpty() && attachments.isEmpty())) return null
+        val images = attachments.toList()
+        val turnParams = params
+        input = ""
+        attachments.clear()
+        messages.add(ChatMessage(Role.User, text, images))
+        messages.add(ChatMessage(Role.Assistant, "", streaming = true))
+        val index = messages.lastIndex
+        generating = true
+        notice = null
+        return scope.launch {
+            try {
+                val e = ensureLoaded()
+                val reply = StringBuilder()
+                val stats = withContext(worker) {
+                    e.generate(text, images, turnParams) { piece ->
+                        reply.append(piece)
+                        scope.launch {
+                            if (index < messages.size && messages[index].streaming)
+                                messages[index] = messages[index].copy(text = messages[index].text + piece)
+                        }
+                    }
+                }
+                lastStats = stats
+                if (index < messages.size)
+                    messages[index] = messages[index].copy(text = reply.toString(), stats = stats, streaming = false)
+                if (stats.stopReason == "context_full") notice = "context_full"
+            } catch (e: CancellationException) {
+                if (index < messages.size) messages[index] = messages[index].copy(streaming = false)
+                throw e
+            } catch (e: Throwable) {
+                if (index < messages.size)
+                    messages[index] = messages[index].copy(streaming = false, error = e.message ?: e.toString())
+            } finally {
+                generating = false
+            }
+        }
+    }
+
+    /** Stops the running reply (it ends at the next token) or load. */
+    fun stop() {
+        provider.requestStop()
+    }
+
+    /** A new conversation on the same model. */
+    fun newChat(): Job? {
+        if (generating) return null
+        messages.clear()
+        lastStats = null
+        notice = null
+        val e = engine ?: return null
+        return scope.launch { withContext(worker) { e.reset() } }
+    }
+}

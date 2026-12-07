@@ -3,6 +3,7 @@
 
 #include "tensor.h"
 #include "pipeline-pool.h"
+#include <functional>
 #include <map>
 #include <memory>
 
@@ -281,6 +282,24 @@ struct NeuralNetConfig
     // Fallback dtype for layer outputs. A layer's input dtype is whatever its
     // producer wrote; Dtype::None is not allowed.
     Dtype oDefaultDtype = Dtype::Fp16;
+
+    // 0 (default): a forward is one command buffer and one submission.
+    // N > 0: the same recording is cut into command buffers of N recorded nodes each,
+    // submitted in order on the same queue, so other work on the GPU (a phone's UI
+    // rendering) can run between them instead of waiting for the whole forward. The
+    // dispatches, their order and their barriers are unchanged (a barrier's scopes reach
+    // across submissions on one queue), so the results are bit-identical. Off while
+    // profiling tags are set (the profiler times one command buffer).
+    uint32_t submitSliceNodes = 0;
+
+    // With slicing: at most this many slices queued on the GPU at once; the host waits
+    // for the oldest before submitting more (0: submit every slice at once).
+    uint32_t submitSlicesInFlight = 0;   // (both: or VAI_SUBMIT_SLICING="N,M" in the environment)
+
+    // With slicing and an in-flight cap: called on the forward's thread each time the host
+    // has waited for a slice, with the number of slices finished and their total. Host-side
+    // only (a progress display); it must not throw.
+    std::function<void(uint32_t done, uint32_t total)> onSliceDone;
 };
 
 
@@ -314,6 +333,16 @@ class NeuralNet
     eva::TimelineSemaphore timeline_;
     uint64_t submitCount_ = 0;
     uint64_t syncedCount_ = 0;
+
+    // submitSliceNodes > 0: the recorded slices (the last one signals timeline_),
+    // the buffers they are recorded into, and their own timeline for the in-flight cap.
+    std::vector<eva::CommandBuffer> slicePool_;
+    size_t recordedSlices_ = 0;   // 0: the recording is cmdBuffer_ alone
+    std::vector<size_t> sliceFirstNode_;   // per slice, the index in sortedNodes_ it starts at
+    eva::TimelineSemaphore sliceTimeline_;
+    uint64_t sliceCount_ = 0;
+    eva::CommandBuffer sliceBuffer(size_t index);
+    void submitSlices();
 
     std::shared_ptr<vai::BufferPool> bufferPool_;
     std::shared_ptr<vai::PipelinePool> pipelinePool_;
@@ -355,6 +384,25 @@ public:
     void invalidateCommandBuffer() const
     {
         needToRerecordCommands_ = true;
+    }
+
+    // With slicing: the slice the named output's node was recorded in, or -1 (no slicing,
+    // not recorded yet, no such output). Lets a progress display name the part that runs.
+    int sliceOfOutput(const std::string& name) const;
+
+    void setSliceCallback(std::function<void(uint32_t, uint32_t)> callback)
+    {
+        config_.onSliceDone = std::move(callback);
+    }
+
+    // NeuralNetConfig::submitSliceNodes / submitSlicesInFlight after construction; the
+    // next forward records again.
+    void setSubmitSlicing(uint32_t nodes, uint32_t inFlight = 0)
+    {
+        if (config_.submitSliceNodes != nodes || config_.submitSlicesInFlight != inFlight)
+            needToRerecordCommands_ = true;
+        config_.submitSliceNodes = nodes;
+        config_.submitSlicesInFlight = inFlight;
     }
 
     void setProfileTag(const Node* node, const std::string& tag) const;
@@ -435,7 +483,10 @@ public:
             needToRerecordCommands_ = false;
         }
 
-        device_.queue() << cmdBuffer_ / timeline_(++submitCount_);
+        if (recordedSlices_ == 0)
+            device_.queue() << cmdBuffer_ / timeline_(++submitCount_);
+        else
+            submitSlices();
 
         for (auto& [name, node] : outputs_)
             if (node.reached_)

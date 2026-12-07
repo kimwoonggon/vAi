@@ -326,6 +326,11 @@ public:
         return reinterpret_cast<const T*>(downloadToHost().data_->hostData_.data());
     }
 
+    // The readback pool below: what it holds, and freeing its idle buffers (see
+    // BufferPool::trim; e.g. after unloading a model).
+    static BufferPoolStats readbackPoolStats() { return pool()->stats(); }
+    static size_t trimReadbackPool() { return pool()->trim(); }
+
 private:
     // Engine-default pool for downloadToHost() readback buffers — not tied to any NeuralNet.
     static std::shared_ptr<BufferPool> pool();

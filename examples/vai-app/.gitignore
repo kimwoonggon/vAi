@@ -1,0 +1,50 @@
+# vai-app: the root .gitignore whitelists examples/**, so everything the app's builds,
+# tests and runs produce is excluded here again (basic rules: no results, device
+# information, weights or personal data in git).
+
+# Build outputs and local tooling
+build/
+.gradle/
+.kotlin/
+.cxx/
+.idea/
+*.iml
+local.properties
+out/
+
+# Test results, reports, screenshots, logs
+results/
+result/
+screenshots/
+reports/
+*.log
+*.hprof
+logcat*
+bugreport*
+device-info*
+*diagnostic*.json
+*diagnostic*.txt
+*diagnostic*.html
+*diagnostic*.zip
+
+# Weights, dumps and model data (downloaded at run time, never committed)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.onnx
+*.npy
+*.npz
+models-data/
+
+# Packages and signing keys
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+*.dmg
+*.pkg
+*.msi
+*.deb
