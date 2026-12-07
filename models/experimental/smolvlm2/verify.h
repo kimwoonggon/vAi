@@ -6,13 +6,25 @@
                What has to hold                     FP32        FP16
                  pixels, max |diff|                 1e-6        1e-6
                  prompt ids                         equal       equal
-                 image features, relative L2        1e-4        2e-2
-                 logits of every step, relative L2  1e-4        2e-2
+                 image features, relative L2        2e-5        1e-2
+                 logits of every step, relative L2  2e-5        2e-2
                  generated ids                      equal       reported only
 
                Logits are compared up to the first generated id that differs:
                past it the two sides have read different text. Bit equality is not
                asked for, as the two sum in different orders.
+
+               The limits are set without looking at vAi, from HF's own error, 2x
+               and rounded up to a 1-2-5 step, measured with
+               huggingface-reference.py --floor (teacher-forced on the golden's
+               ids) on the calibration goldens cal-a and cal-b of both sizes only
+               (conformance.py; no conformance case shares them).
+               FP32: the FP32 golden against the same model in FP64. That floor,
+               max over the four: features 5.7e-6, logits 7.2e-6.
+               FP16 (weights cast at load time, FP16 activations): PyTorch's model
+               in float16 on MPS against the FP32 golden. That floor: features
+               3.1e-3, logits 7.6e-3. The pixels' limit is a priori; both sides
+               decode the same PNG.
 =============================================================================*/
 
 #ifndef EXPERIMENTAL_SMOLVLM2_VERIFY_H
@@ -111,7 +123,7 @@ public:
         const std::vector<float> expected = load("image_features");
         const double error =
             actual.size() == expected.size() ? relativeL2(actual.data(), expected.data(), expected.size()) : INFINITY;
-        report("image features", "relative L2", error, tolerance());
+        report("image features", "relative L2", error, fp16_ ? 1e-2 : 2e-5);
     }
 
     // The logits a generated token was picked from, in order from the first. `tokensSoFar`
@@ -135,15 +147,13 @@ public:
     bool finish(const std::vector<int>& generated)
     {
         const std::string name = "logits, " + std::to_string(step_) + " steps";
-        report(name.c_str(), "worst relative L2", step_ ? worstLogits_ : INFINITY, tolerance());
+        report(name.c_str(), "worst relative L2", step_ ? worstLogits_ : INFINITY, fp16_ ? 2e-2 : 2e-5);
         reportEqual("generated ids", generated, tokens, !fp16_);
         printf("Verification %s\n", passed_ ? "PASSED" : "FAILED");
         return passed_;
     }
 
 private:
-    double tolerance() const { return fp16_ ? 2e-2 : 1e-4; }
-
     std::vector<float> load(const char* key)
     {
         const vai::Tensor tensor(ckpt_[key], vai::Dtype::Fp32);   // on the host only

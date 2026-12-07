@@ -268,6 +268,6 @@ Measured on an Apple M3 Pro (Mesa KosmicKrisp 26.3.1), the largest error over fo
 | Inputs | | 5 | 5 | 1 | 1 |
 | Pixels, max difference | 1e-6 / 1e-6 | 5.9e-8 | 5.9e-8 | 5.9e-8 | 5.9e-8 |
 | Prompt ids | equal | equal | equal | equal | equal |
-| Image features, relative L2 | 1e-4 / 2e-2 | 3.7e-6 | 2.0e-3 | 2.6e-6 | 9.4e-4 |
-| Logits, relative L2 | 1e-4 / 2e-2 | 6.2e-6 | 4.5e-3 | 7.5e-6 | 4.8e-3 |
+| Image features, relative L2 | 2e-5 / 1e-2 | 3.7e-6 | 2.0e-3 | 2.6e-6 | 9.4e-4 |
+| Logits, relative L2 | 2e-5 / 2e-2 | 6.2e-6 | 4.5e-3 | 7.5e-6 | 4.8e-3 |
 | Generated ids | equal / reported only | all equal | all equal | all 201 equal | first 115 equal |

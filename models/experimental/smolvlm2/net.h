@@ -49,9 +49,9 @@ struct ModelConfig
     static constexpr ModelConfig get(std::string_view variant)
     {
         if (variant == "256M")
-            return { .variant = "256M", .languageTrf = llama(30, 576, 3, 1536) };
+            return { .variant = "256M", .languageTrf = smolLM2(30, 576, 3, 1536) };
         if (variant == "500M")
-            return { .variant = "500M", .languageTrf = llama(32, 960, 5, 2560) };
+            return { .variant = "500M", .languageTrf = smolLM2(32, 960, 5, 2560) };
         throw std::invalid_argument("unknown SmolVLM2 variant");
     }
 
@@ -75,7 +75,7 @@ private:
         };
     }
 
-    static constexpr vai::TransformerConfig llama(
+    static constexpr vai::TransformerConfig smolLM2(
         uint32_t nBlocks, uint32_t embedDim, uint32_t numKVHeads, uint32_t ffnHiddenDim)
     {
         return {
