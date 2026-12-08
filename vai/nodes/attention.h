@@ -942,14 +942,14 @@ inline Attention::PipeParamsReduce selectFlashAttentionReduce(const Attention::P
 // attention-fa-tile (32 query rows x 64 keys a step, 128 threads, 26 KB of shared
 // memory; VAI_ATTN_TILE_CFG=threads,rows-per-thread,p32,q32 overrides) in place of the
 // scalar FA tile for long fp16 prefills on devices without coopmat: Dh 32 or 64, 64+ rows
-// and keys, every row a key (no key count, mask or ring). Opt-in, VAI_ATTN_TILE=1: at the
-// scalar kernel's precision it still reorders the sums, and on SAM 3.1's heldout-c (FP16)
-// that flips a duplicate decoder query, which the conformance counts as a miss.
+// and keys, every row a key (no key count, mask or ring). The default where it applies;
+// VAI_ATTN_TILE=0 keeps the scalar FA kernel (A/B runs). At the scalar kernel's precision it
+// still reorders the sums, so near-tied scores may swap order (SAM 3.1's heldout-c, FP16:
+// two duplicate decoder queries), which the conformance matches order-insensitively.
 inline bool tileFaUsable(uint32_t Dh, uint32_t Tq, uint32_t kvRows, vai::Dtype iDtype, vai::Dtype kvDtype,
                          bool plainKeys, eva::Device device)
 {
-    const char* env = std::getenv("VAI_ATTN_TILE");
-    if (!env || env[0] != '1')
+    if (const char* env = std::getenv("VAI_ATTN_TILE"); env && env[0] == '0')
         return false;
     return !ggmlCoopmatShape(device).valid() && plainKeys && iDtype == vai::Dtype::Fp16 &&
            kvDtype == vai::Dtype::Fp16 && (Dh == 32u || Dh == 64u) && Tq >= 64u && kvRows >= 64u &&

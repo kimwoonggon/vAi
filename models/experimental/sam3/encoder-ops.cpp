@@ -7,8 +7,8 @@
                Attention (Dh 64, 16 heads, fp16, the ViT's 2D RoPE): the window
                blocks' [9, 16, 576, 64] and the global blocks' [1, 16, 5184, 64],
                plus Dh 32 / no RoPE (the DETR encoder's [1, 8, 5184, 32]). Each shape
-               runs on the tiled kernel (VAI_ATTN_TILE=1) and on the scalar FA
-               kernel (the default): the two outputs must agree within fp16 rounding,
+               runs on the tiled kernel (the default) and on the scalar FA
+               kernel (VAI_ATTN_TILE=0): the two outputs must agree within fp16 rounding,
                and without RoPE both against a float64 host reference.
                Linear: the ViT's GEMMs (5184 x 1024 -> 1024 / 3072 / 4736, 4736 ->
                1024), fp16.
@@ -160,7 +160,7 @@ bool runAttention(const AttnCase& c, int repeats, const std::string& dumpDir)
     bool tile[2];
     for (int pass = 0; pass < 2; ++pass)
     {
-        // pass 0: the tiled kernel (VAI_ATTN_TILE=1); pass 1: the default, the scalar FA kernel
+        // pass 0: the tiled kernel (the default); pass 1: the scalar FA kernel (VAI_ATTN_TILE=0)
         setenv("VAI_ATTN_TILE", pass == 0 ? "1" : "0", 1);
         AttnNet net(Dh, H, rope, c.gridW);
         vai::Tensor out;
