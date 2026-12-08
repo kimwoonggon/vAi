@@ -91,6 +91,21 @@ public:
         device_ = eva::Device{};
     }
 
+    // Destroys every block but stays bound to the device: for when no node holds a set any more
+    // (every net that took sets from here is gone, its GPU work waited), e.g. after the last
+    // model was unloaded. Without it the blocks only grow: sets are never freed one by one.
+    // Returns the number of blocks destroyed.
+    size_t reset()
+    {
+        std::lock_guard lock(mutex_);
+        const size_t n = blocks_.size();
+        for (auto& block : blocks_)
+            block.destroy();
+        blocks_.clear();
+        usedInBlock_ = totalSets_ = 0;
+        return n;
+    }
+
     size_t blockCount() const
     {
         std::lock_guard lock(mutex_);
