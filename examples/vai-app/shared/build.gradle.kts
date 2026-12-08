@@ -102,4 +102,7 @@ tasks.named<Test>("desktopTest") {
     // A hung UI or GPU test must not hang the runner. The SAM 3D end-to-end run (the interim
     // CPU backend) takes longer than everything else together: more time when it is asked for.
     timeout.set(Duration.ofMinutes(if (providers.gradleProperty("vai.sam3dE2e").isPresent) 180L else 40L))
+    // runDesktopComposeUiTest's outer runTest takes kotlinx-coroutines-test's default (60 s,
+    // checked when the body returns): the end-to-end body runs for most of an hour.
+    if (providers.gradleProperty("vai.sam3dE2e").isPresent) systemProperty("kotlinx.coroutines.test.default_timeout", "180m")
 }
