@@ -328,6 +328,7 @@ class VisionViewModel(
         image = null; preview = null; imagePath = null; overlay = null
         result = null; stashed = null; timings = null; encodedImage = null
         resetClicks(keepObjects = false)
+        clearExemplars()
         hidden.clear()
         recompute()
         status = null; error = null
@@ -345,6 +346,7 @@ class VisionViewModel(
             result = null
             stashed = null
             resetClicks(keepObjects = false)
+            clearExemplars()
             hidden.clear()
             recompute()
             // Not installed or not loaded: only shown; encoded once the model is loaded (the tab says so).
@@ -376,7 +378,8 @@ class VisionViewModel(
     fun run(): Job? {
         val img = image ?: return null
         val concept = prompt.trim()
-        if (concept.isEmpty() || busy) return null
+        val boxes = if (supportsExemplars) exemplars.toList() else emptyList()
+        if ((concept.isEmpty() && boxes.isEmpty()) || busy) return null
         if (needModel()) return null
         busy = true
         error = null
@@ -387,7 +390,9 @@ class VisionViewModel(
                 stage = "prompt"
                 val wasLoaded = backend.loaded
                 val t0 = TimeSource.Monotonic.markNow()
-                val r = onWorker { backend.segment(concept) }
+                val r0 = onWorker { if (boxes.isEmpty()) backend.segment(concept) else backend.segment(concept, boxes) }
+                // Boxes alone: the instances have no concept name; the UI says "example" for them.
+                val r = if (concept.isEmpty()) r0.copy(instances = r0.instances.map { it.copy(label = EXEMPLAR_LABEL) }) else r0
                 val wall = msSince(t0)
                 // An image opened before the model was there loads it inside segment().
                 if (!wasLoaded && backend.loaded) pendingLoadMs = backend.lastLoadMs.takeIf { it > 0 }
@@ -479,6 +484,48 @@ class VisionViewModel(
         io.writeText(json, jsonPretty.encodeToString(JsonObject.serializer(),
             SegExport.json(r, full, io.fileName(path), confidence, maskThreshold, modelName)))
         return listOf(png, json)
+    }
+
+    // ---- exemplar boxes (Text mode) ----------------------------------------------------------
+
+    /** True when the backend takes exemplar boxes with (or instead of) the text. */
+    val supportsExemplars get() = backend.supportsExemplars
+
+    /** The example boxes on this photo (image pixels), in the order drawn. */
+    val exemplars = mutableStateListOf<Exemplar>()
+
+    /** The box tool's polarity: + "more like this" or − "not this". */
+    var exemplarPositive by mutableStateOf(true)
+
+    /** The tapped box (index into [exemplars]), offered for deletion; null: none. */
+    var selectedExemplar by mutableStateOf<Int?>(null)
+
+    /** A dragged box (image pixels, any corner order) of the current polarity; tiny drags are dropped. */
+    fun addExemplar(b: Box): Boolean {
+        val img = image ?: return false
+        val box = PostProcess.clamp(Box(minOf(b.x0, b.x1), minOf(b.y0, b.y1), maxOf(b.x0, b.x1), maxOf(b.y0, b.y1)), img.width, img.height)
+        if (box.width < 2f || box.height < 2f) return false
+        exemplars += Exemplar(box, exemplarPositive)
+        selectedExemplar = null
+        return true
+    }
+
+    /** A tap at image pixels: selects the last-drawn box under it, or clears the selection. */
+    fun selectExemplarAt(x: Float, y: Float): Int? {
+        val i = exemplars.indices.lastOrNull { val b = exemplars[it].box; x in b.x0..b.x1 && y in b.y0..b.y1 }
+        selectedExemplar = i
+        return i
+    }
+
+    fun deleteSelectedExemplar() {
+        val i = selectedExemplar ?: return
+        if (i in exemplars.indices) exemplars.removeAt(i)
+        selectedExemplar = null
+    }
+
+    fun clearExemplars() {
+        exemplars.clear()
+        selectedExemplar = null
     }
 
     // ---- click mode -----------------------------------------------------------------------
@@ -739,6 +786,7 @@ class VisionViewModel(
                 preview = downscale(img, previewMax)
                 result = r
                 timings = item.timings
+                clearExemplars()
                 hidden.clear()
                 recompute()
                 mode = VisionMode.Single
@@ -754,9 +802,14 @@ class VisionViewModel(
     companion object {
         /** A click-made object has no concept name; the UI shows "Selection n · IoU x%" for it. */
         const val CLICK_LABEL = "(click)"
+        /** Found from example boxes alone (no text): the UI shows its word for "example" instead. */
+        const val EXEMPLAR_LABEL = "(exemplar)"
         fun label(i: SegInstance) = "${i.label} ${(i.score * 100).roundToInt()}%"
-        fun label(i: SegInstance, clickWord: String) =
-            if (i.label == CLICK_LABEL) "$clickWord ${i.id} · IoU ${(i.score * 100).roundToInt()}%" else label(i)
+        fun label(i: SegInstance, clickWord: String, exemplarWord: String = "example") = when (i.label) {
+            CLICK_LABEL -> "$clickWord ${i.id} · IoU ${(i.score * 100).roundToInt()}%"
+            EXEMPLAR_LABEL -> "$exemplarWord ${(i.score * 100).roundToInt()}%"
+            else -> label(i)
+        }
 
         private val jsonPretty = Json { prettyPrint = true }
 

@@ -216,6 +216,10 @@ object Strings {
         "vision.step.up" to "Raise {0} by 0.05",
         "vision.slider.desc" to "{0} slider",
         "vision.value.desc" to "{0} value (0–1)",
+        "vision.exemplar.word" to "Example",
+        "vision.exemplar.delete" to "Delete the selected box",
+        "vision.exemplar.select" to "Tap a box to select it; the bin deletes it.",
+        "vision.canvas.boxes" to "Photo: {0} + box(es), {1} − box(es)",
 
         // Chat
         "chat.vlm.title" to "VLM: image + text",
@@ -631,6 +635,10 @@ object Strings {
         "vision.step.up" to "{0} 0.05 올리기",
         "vision.slider.desc" to "{0} 슬라이더",
         "vision.value.desc" to "{0} 값 (0–1)",
+        "vision.exemplar.word" to "예시",
+        "vision.exemplar.delete" to "선택한 박스 지우기",
+        "vision.exemplar.select" to "박스를 탭하면 선택되고, 휴지통 버튼으로 지웁니다.",
+        "vision.canvas.boxes" to "사진: ＋ 박스 {0}개, − 박스 {1}개",
 
         "chat.vlm.title" to "VLM: 이미지 + 텍스트",
         "chat.llm.title" to "LLM: 대화",

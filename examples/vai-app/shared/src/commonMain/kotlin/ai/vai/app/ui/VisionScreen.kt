@@ -5,8 +5,9 @@
                (an empty placeholder that opens the photo picker or camera; with
                a photo, a "change photo" sheet and the timing chip) and the
                active mode's tools: Click = + point / − point / box with Undo /
-               Clear, Text = the concept with Segment (and the example-box row,
-               disabled until the engine has exemplars). Below it one scrolling
+               Clear, Text = the concept with Segment and the example boxes
+               (+ / − box tool: drag to draw, tap to select, delete / clear;
+               disabled where the backend has none). Below it one scrolling
                panel: model card, status, help, candidates, Keep, thresholds
                (slider, ±0.05, a number), the results with toggles and export.
                On a wide window the photo and tools sit left, the panel right.
@@ -138,12 +139,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-
-/**
- * Text mode's example boxes (+ / −). The engine has no exemplar input yet: the row is shown
- * disabled with a "port in progress" badge and never produces a result. Turn on with the API.
- */
-internal const val EXEMPLAR_BOXES_READY = false
 
 /** The − marker's fill (the + marker uses the theme's primary). */
 private val NegativeMarker = Color(0xFFA63C00)
@@ -293,7 +288,7 @@ private fun ToolRow(vm: VisionViewModel, compact: Boolean, imeOpen: Boolean) {
             else Text(tr("vision.click.unsupported"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         else -> {
             PromptRow(vm, batch = false)
-            if (!imeOpen) ExemplarRow()
+            if (!imeOpen) ExemplarRow(vm)
         }
     }
 }
@@ -376,7 +371,9 @@ private fun ClickToolRow(vm: VisionViewModel) {
 private fun PromptRow(vm: VisionViewModel, batch: Boolean) {
     val platform = LocalPlatform.current
     val nonEnglish = vm.prompt.any { it.code > 127 && it.isLetter() }
-    val canRun = !vm.busy && vm.prompt.isNotBlank() && vm.backendUnavailable == null && vm.modelLoaded &&
+    // Single: the text, the example boxes, or both; a batch needs the text.
+    val hasPrompt = vm.prompt.isNotBlank() || (!batch && vm.supportsExemplars && vm.exemplars.isNotEmpty())
+    val canRun = !vm.busy && hasPrompt && vm.backendUnavailable == null && vm.modelLoaded &&
         (if (batch) vm.batch.isNotEmpty() else vm.image != null)
     val run = { if (batch) vm.runBatch(platform.exportDir()) else vm.run() }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -407,11 +404,10 @@ private fun PromptRow(vm: VisionViewModel, batch: Boolean) {
     }
 }
 
-/** ＋ 박스 / − 박스 for Text mode: disabled with a badge until the engine takes exemplars. */
+/** ＋ 박스 / − 박스 for Text mode, with Delete (the tapped box) and Clear; disabled with a badge where unsupported. */
 @Composable
-private fun ExemplarRow() {
-    var positive by remember { mutableStateOf(true) }
-    val ready = EXEMPLAR_BOXES_READY
+private fun ExemplarRow(vm: VisionViewModel) {
+    val ready = vm.supportsExemplars
     Column(Modifier.fillMaxWidth().testTag("vision_exemplar"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("vision.exemplar.title"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
@@ -425,16 +421,24 @@ private fun ExemplarRow() {
             SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
                 listOf(true, false).forEachIndexed { i, pos ->
                     SegmentedButton(
-                        selected = positive == pos,
-                        onClick = { positive = pos },
+                        selected = vm.exemplarPositive == pos,
+                        onClick = { vm.exemplarPositive = pos },
                         enabled = ready,
                         shape = SegmentedButtonDefaults.itemShape(i, 2),
                         icon = {},
                         modifier = Modifier.height(44.dp).testTag(if (pos) "vision_exemplar_pos" else "vision_exemplar_neg"),
-                    ) { Text(tr(if (pos) "vision.exemplar.Positive" else "vision.exemplar.Negative"), maxLines = 1) }
+                    ) {
+                        Text(tr(if (pos) "vision.exemplar.Positive" else "vision.exemplar.Negative"), maxLines = 1,
+                            fontWeight = if (vm.exemplarPositive == pos && ready) FontWeight.Bold else FontWeight.Medium)
+                    }
                 }
             }
-            FilledTonalIconButton(onClick = {}, enabled = ready, modifier = Modifier.size(44.dp)) {
+            if (ready && vm.selectedExemplar != null) FilledTonalIconButton(onClick = { vm.deleteSelectedExemplar() },
+                modifier = Modifier.size(44.dp).testTag("vision_exemplar_delete")) {
+                Icon(Icons.Outlined.DeleteOutline, tr("vision.exemplar.delete"), tint = MaterialTheme.colorScheme.error)
+            }
+            FilledTonalIconButton(onClick = { vm.clearExemplars() }, enabled = ready && vm.exemplars.isNotEmpty(),
+                modifier = Modifier.size(44.dp).testTag("vision_exemplar_clear")) {
                 Icon(Icons.Outlined.Close, tr("vision.exemplar.clear"))
             }
         }
@@ -454,6 +458,7 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
         val overBitmap = remember(over) { over?.let { argbToImageBitmap(it, preview.width, preview.height) } }
         val measurer = rememberTextMeasurer()
         val clickWord = tr("vision.click.obj")
+        val exemplarWord = tr("vision.exemplar.word")
         val shown = vm.shown
         val clickMode = vm.inputMode == InputMode.Click && vm.supportsClicks
         val img = vm.image
@@ -466,9 +471,40 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
             Offset(px * s, py * s)
         }
         val encoding = vm.stage == "image" || vm.stage == "load"
+        // Text mode with exemplars: a drag draws a box of the chosen polarity, a tap selects one.
+        val boxMode = vm.inputMode == InputMode.Text && vm.supportsExemplars
         val pos = vm.points.count { it.positive }
-        val canvasDesc = tr("vision.canvas.desc", pos, vm.points.size - pos)
-        val input = if (!clickMode || img == null || encoding) Modifier else Modifier.testTag("vision_click_canvas").pointerInput(img) {
+        val posBoxes = vm.exemplars.count { it.positive }
+        val canvasDesc = if (boxMode) tr("vision.canvas.boxes", posBoxes, vm.exemplars.size - posBoxes)
+            else tr("vision.canvas.desc", pos, vm.points.size - pos)
+        val boxInput = Modifier.testTag("vision_box_canvas").pointerInput(img) {
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var last = down.position
+                var dragging = false
+                var up = false
+                while (true) {
+                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                    last = ch.position
+                    if (!dragging && (last - down.position).getDistance() > slop) dragging = true
+                    if (dragging) { drag = down.position to last; ch.consume() }
+                    if (!ch.pressed) { up = true; break }
+                }
+                drag = null
+                if (!up) return@awaitEachGesture
+                if (dragging) {
+                    val a = toImage(down.position, size)
+                    val b = toImage(last, size)
+                    vm.addExemplar(ImgBox(a.x, a.y, b.x, b.y))
+                } else {
+                    val p = toImage(down.position, size)
+                    vm.selectExemplarAt(p.x, p.y)
+                }
+            }
+        }
+        val input = if (img == null || encoding) Modifier else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput(img) {
             val slop = viewConfiguration.touchSlop
             val longMs = viewConfiguration.longPressTimeoutMillis
             awaitEachGesture {
@@ -512,11 +548,30 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
                 val b = fit.toView(s.instance.box)
                 val c = Color(s.color)
                 drawRect(c, Offset(b.x0, b.y0), Size(b.width, b.height), style = Stroke(2.5f))
-                val text = VisionViewModel.label(s.instance, clickWord)
+                val text = VisionViewModel.label(s.instance, clickWord, exemplarWord)
                 val layout = measurer.measure(text, TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White))
                 val ty = (b.y0 - layout.size.height).coerceAtLeast(0f)
                 drawRect(c, Offset(b.x0, ty), Size(layout.size.width + 8f, layout.size.height.toFloat()))
                 drawText(layout, topLeft = Offset(b.x0 + 4f, ty))
+            }
+            if (boxMode && img != null) {
+                val s = preview.width.toFloat() / img.width
+                val dash = PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 5.dp.toPx()))
+                vm.exemplars.forEachIndexed { i, e ->
+                    val b = fit.toView(ImgBox(e.box.x0 * s, e.box.y0 * s, e.box.x1 * s, e.box.y1 * s))
+                    val col = if (e.positive) positiveFill else NegativeMarker
+                    val tl = Offset(b.x0, b.y0)
+                    val sz = Size(b.width, b.height)
+                    drawRect(col.copy(alpha = if (e.positive) 0.18f else 0.14f), tl, sz)
+                    if (i == vm.selectedExemplar) drawRect(Color.White, tl, sz, style = Stroke(7.dp.toPx()))
+                    drawRect(col, tl, sz, style = Stroke(3.dp.toPx(), pathEffect = if (e.positive) null else dash))
+                    marker(tl, e.positive, col)
+                }
+                drag?.let { (a, b) ->
+                    val col = if (vm.exemplarPositive) positiveFill else NegativeMarker
+                    drawRect(col, Offset(minOf(a.x, b.x), minOf(a.y, b.y)),
+                        Size(kotlin.math.abs(b.x - a.x), kotlin.math.abs(b.y - a.y)), style = Stroke(2.dp.toPx(), pathEffect = dash))
+                }
             }
             if (clickMode && img != null) {
                 val s = preview.width.toFloat() / img.width
@@ -712,7 +767,8 @@ private fun Panel(vm: VisionViewModel, onOpenModels: (() -> Unit)?, compact: Boo
     vm.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error) }
     if (single && hasPhoto) {
         if (vm.inputMode == InputMode.Click) { if (vm.supportsClicks) ClickDetails(vm) }
-        else Text(tr("vision.exemplar.help"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else Text(tr("vision.exemplar.help") + if (vm.supportsExemplars) " " + tr("vision.exemplar.select") else "",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (hasPhoto || !single) ThresholdsCard(vm, startOpen = !compact)
     if (single && vm.result != null) ResultsCard(vm)
@@ -890,7 +946,11 @@ private fun ResultsCard(vm: VisionViewModel) {
                 Checkbox(on, { vm.toggle(inst.id) })
                 Box(Modifier.size(14.dp).background(Color(ai.vai.app.vision.Palette.of(inst.id)), RoundedCornerShape(3.dp)))
                 Spacer(Modifier.width(12.dp))
-                Text(if (inst.label == VisionViewModel.CLICK_LABEL) "#${inst.id} ${tr("vision.click.obj")} ${inst.id}" else "#${inst.id} ${inst.label}",
+                Text(when (inst.label) {
+                    VisionViewModel.CLICK_LABEL -> "#${inst.id} ${tr("vision.click.obj")} ${inst.id}"
+                    VisionViewModel.EXEMPLAR_LABEL -> "#${inst.id} ${tr("vision.exemplar.word")}"
+                    else -> "#${inst.id} ${inst.label}"
+                },
                     Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 Text(if (click) "IoU ${fmt2(inst.score)}" else fmt2(inst.score), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)

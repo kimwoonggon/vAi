@@ -6,7 +6,8 @@
                <vai.resultDir>/screenshots/ for the HTML report:
                  Vision       open (picker), concept, run, sliders, toggle,
                               export (files checked), batch on a folder, English;
-                              on a phone: empty photo + sheet, + / − / box tools
+                              on a phone: empty photo + sheet, + / − / box tools,
+                              Text mode's + / − example boxes
                  VLM / LLM    attach, type, send, the streamed reply
                  Models       cards, delete -> confirmation dialog -> gone
                  Diagnostics  the real libvai_app device rows when it loads
@@ -46,6 +47,7 @@ import androidx.compose.ui.test.swipe
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -68,8 +70,9 @@ class UiScreenshotTest {
         if (VaiNative.available) DesktopDiagnostics()
         else DiagnosticsSource { listOf(DiagSection("vAi native", listOf(DiagRow("libvai_app", VaiNative.loadError!!, false)))) }
 
-    private fun state(tab: Tab, lang: Lang = Lang.KO, asr: ai.vai.app.asr.AsrEngineProvider? = null) = AppState(
-        vision = VisionViewModel(backend, DesktopVisionIo(), ui, worker),
+    private fun state(tab: Tab, lang: Lang = Lang.KO, asr: ai.vai.app.asr.AsrEngineProvider? = null,
+                      vision: ai.vai.app.vision.SegmentationBackend = backend) = AppState(
+        vision = VisionViewModel(vision, DesktopVisionIo(), ui, worker),
         vlm = ChatViewModel(Task.VLM, provider, ui, worker),
         llm = ChatViewModel(Task.LLM, provider, ui, worker),
         models = ModelsViewModel(store, ui, Dispatchers.IO),
@@ -250,6 +253,58 @@ class UiScreenshotTest {
         shot("19_vision_phone_change_sheet")
         onNodeWithTag("vision_close_image").performClick()
         waitFor(what = "closed") { vm.preview == null }
+    }
+
+    /** Text mode with example boxes on a phone: a + and a − box by drag, select and delete, boxes alone, then with text. */
+    @Test
+    fun visionPhoneExemplars() = runDesktopComposeUiTest(390, 844) {
+        val exemplars = RecordingExemplarBackend()
+        val s = state(Tab.Vision, vision = exemplars)
+        val vm = s.vision
+        setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+        onNodeWithTag("vision_open").performClick()
+        waitFor(what = "image") { vm.preview != null && !vm.busy }
+        waitForIdle()
+        onNodeWithTag("vision_exemplar_pos").assertIsEnabled()
+        onNodeWithTag("vision_run").assertIsNotEnabled()
+        val canvas = onNodeWithTag("vision_box_canvas")
+        canvas.performTouchInput { swipe(Offset(width * 0.30f, height * 0.08f), Offset(width * 0.70f, height * 0.95f), 300) }
+        waitForIdle()
+        onNodeWithTag("vision_exemplar_neg").performClick()
+        waitForIdle()
+        canvas.performTouchInput { swipe(Offset(width * 0.03f, height * 0.50f), Offset(width * 0.26f, height * 0.72f), 300) }
+        waitForIdle()
+        assertEquals(listOf(true, false), vm.exemplars.map { it.positive })
+        val img = vm.image!!
+        for (e in vm.exemplars) assertTrue(e.box.x0 >= 0f && e.box.x1 <= img.width && e.box.y0 >= 0f && e.box.y1 <= img.height, "image pixels: ${e.box}")
+        shot("20_vision_phone_exemplars")
+
+        // Tap the − box: selected, with Delete; a third box is deleted again.
+        canvas.performTouchInput { swipe(Offset(width * 0.75f, height * 0.10f), Offset(width * 0.95f, height * 0.30f), 300) }
+        waitForIdle()
+        assertEquals(3, vm.exemplars.size)
+        canvas.performTouchInput { click(Offset(width * 0.85f, height * 0.20f)) }
+        waitForIdle()
+        assertEquals(2, vm.selectedExemplar)
+        shot("21_vision_phone_exemplar_selected")
+        onNodeWithTag("vision_exemplar_delete").performClick()
+        waitForIdle()
+        assertEquals(2, vm.exemplars.size)
+
+        // Boxes alone run (no text), then text + boxes.
+        onNodeWithTag("vision_run").performClick()
+        waitFor(what = "boxes-only result") { vm.result != null && !vm.busy }
+        assertEquals("" to vm.exemplars.toList(), exemplars.calls.last())
+        waitForIdle()
+        shot("22_vision_phone_exemplars_result")
+        onNodeWithTag("vision_prompt").performTextInput("dog")
+        onNodeWithTag("vision_run").performClick()
+        waitFor(what = "text + boxes") { exemplars.calls.size == 2 && !vm.busy }
+        assertEquals("dog", exemplars.calls.last().first)
+        assertEquals(2, exemplars.calls.last().second!!.size)
+        onNodeWithTag("vision_exemplar_clear").performClick()
+        waitForIdle()
+        assertTrue(vm.exemplars.isEmpty())
     }
 
     @Test
