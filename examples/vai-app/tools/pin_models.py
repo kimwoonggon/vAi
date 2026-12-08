@@ -25,6 +25,10 @@ MODELS = [
     ("lfm2vl-450m", "LiquidAI/LFM2.5-VL-450M", ["model.safetensors", "tokenizer.json", "config.json"]),
     ("smolvlm2-500m", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
     ("smolvlm2-256m", "HuggingFaceTB/SmolVLM2-256M-Video-Instruct", ["model.safetensors", "tokenizer.json", "config.json"]),
+    # A fixed revision (4th item) instead of the repo's head.
+    ("qwen3asr-0.6b", "Qwen/Qwen3-ASR-0.6B", ["model.safetensors", "config.json", "generation_config.json",
+     "preprocessor_config.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.json"],
+     "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"),
 ]
 
 UA = {"User-Agent": "vai-app-pin/1.0"}
@@ -37,8 +41,9 @@ def get(url):
 
 def main():
     out = []
-    for app_id, repo, files in MODELS:
-        meta = json.loads(get(f"https://huggingface.co/api/models/{repo}?blobs=true"))
+    for app_id, repo, files, *pinned in MODELS:
+        api = f"https://huggingface.co/api/models/{repo}" + (f"/revision/{pinned[0]}" if pinned else "")
+        meta = json.loads(get(api + "?blobs=true"))
         rev = meta["sha"]
         sib = {s["rfilename"]: s for s in meta["siblings"]}
         entries = []

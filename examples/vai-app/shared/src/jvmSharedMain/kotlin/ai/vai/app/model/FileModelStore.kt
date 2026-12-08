@@ -8,6 +8,9 @@
                deletes it. A cancel keeps the .part for the next try. Plain
                java.net / java.security, so Android can use it as it is.
                SAM 3.1 (no file list) goes through Sam3Preparer instead.
+               A spec with a converted file (Silero VAD) downloads its source
+               (the official ONNX), makes the converted file from it on the
+               device, checks that by its own SHA-256 and drops the source.
 =============================================================================*/
 
 package ai.vai.app.model
@@ -35,8 +38,22 @@ class FileModelStore(
     private fun target(spec: ModelSpec, f: ModelFile) = File(File(root, spec.id), f.name)
     private fun part(spec: ModelSpec, f: ModelFile) = File(File(root, spec.id), f.name + ".part")
 
+    /** The on-device conversion for a spec with a converted file: the downloads' folder in, the bytes out. */
+    private fun converter(spec: ModelSpec): ((File) -> ByteArray)? = when (spec.id) {
+        ModelCatalog.sileroVad.id -> { d -> ai.vai.app.asr.SileroOnnx.toSafetensors(File(d, spec.files[0].name).readBytes()) }
+        ModelCatalog.qwen3asr_06b.id -> { d ->
+            ai.vai.app.asr.QwenTokenizerJson.build(File(d, "vocab.json").readText(), File(d, "merges.txt").readText(),
+                File(d, "tokenizer_config.json").readText()).encodeToByteArray()
+        }
+        else -> null
+    }
+
     override fun state(spec: ModelSpec): InstallState {
         prepared(spec)?.let { return it.state(File(dir(spec))) }
+        spec.converted?.let { c ->
+            val t = target(spec, c)
+            if (!spec.keepSources && t.isFile && t.length() == c.size) return InstallState(bytesPresent = c.size, complete = true, dir = dir(spec))
+        }
         var bytes = 0L
         var complete = spec.files.isNotEmpty()
         for (f in spec.files) {
@@ -51,6 +68,7 @@ class FileModelStore(
                 }
             }
         }
+        spec.converted?.let { c -> if (!(target(spec, c).isFile && target(spec, c).length() == c.size)) complete = false }
         return InstallState(bytesPresent = bytes, complete = complete, dir = dir(spec))
     }
 
@@ -59,6 +77,13 @@ class FileModelStore(
         require(spec.files.isNotEmpty()) { "${spec.id} has nothing to download" }
         val dir = File(root, spec.id)
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("cannot create $dir")
+        spec.converted?.let { c ->
+            val t = target(spec, c)
+            if (!spec.keepSources && t.isFile && t.length() == c.size && sha256(t, cancel) == c.sha256) {
+                onProgress(c.name, spec.downloadBytes, spec.downloadBytes); return
+            }
+            t.delete()
+        }
         val total = spec.downloadBytes
         var before = 0L
         for (f in spec.files) {
@@ -86,11 +111,33 @@ class FileModelStore(
             before += f.size
             onProgress(f.name, before, total)
         }
+        spec.converted?.let { c -> convert(spec, c, dir, cancel) }
+    }
+
+    private fun convert(spec: ModelSpec, c: ModelFile, dir: File, cancel: CancelCheck) {
+        val make = converter(spec) ?: throw IOException("${spec.id}: no converter for ${c.name}")
+        if (cancel.cancelled()) throw DownloadCancelled()
+        val p = part(spec, c)
+        p.writeBytes(make(dir))
+        val got = sha256(p, cancel)
+        if (got != c.sha256) {
+            p.delete()
+            throw IOException("${c.name}: converted SHA-256 $got is not the catalog's ${c.sha256}")
+        }
+        val t = target(spec, c)
+        if (t.exists()) t.delete()
+        if (!p.renameTo(t)) throw IOException("cannot rename $p")
+        if (!spec.keepSources) for (f in spec.files) target(spec, f).delete()   // the source is not needed any more
     }
 
     override fun verify(spec: ModelSpec, onProgress: (String, Long, Long) -> Unit, cancel: CancelCheck): List<String> {
         prepared(spec)?.let { return it.verify(File(dir(spec)), onProgress, cancel) }
         val bad = ArrayList<String>()
+        spec.converted?.let { c ->
+            val t = target(spec, c)
+            if (!(t.isFile && t.length() == c.size && sha256(t, cancel) { done -> onProgress(c.name, done, c.size) } == c.sha256)) bad.add(c.name)
+            if (!spec.keepSources) return bad
+        }
         val total = spec.downloadBytes
         var before = 0L
         for (f in spec.files) {
@@ -109,7 +156,7 @@ class FileModelStore(
         prepared(spec)?.let { return it.delete(File(dir(spec))) }
         val dir = File(root, spec.id)
         // Only the catalog's files and their .part: never a whole folder the user may have pointed elsewhere.
-        for (f in spec.files) {
+        for (f in spec.files + listOfNotNull(spec.converted)) {
             target(spec, f).delete()
             part(spec, f).delete()
         }

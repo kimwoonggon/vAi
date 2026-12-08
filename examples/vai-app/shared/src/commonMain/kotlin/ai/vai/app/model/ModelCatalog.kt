@@ -15,6 +15,8 @@
                  Vision  SAM 3.1              models/experimental/sam3, installed by
                                               the port's prepare-assets.py conversion
                                               (or an import of a folder it made)
+                 ASR     Qwen3-ASR 0.6B       models/experimental/qwen3asr (port in progress)
+                         Silero VAD           models/experimental/silerovad (port in progress)
 
                The Gemma and Llama originals are gated (google/..., meta-llama/...);
                the app downloads unsloth's public mirrors, whose weight files are
@@ -25,9 +27,10 @@
 package ai.vai.app.model
 
 /** The Models tab's categories, in its order. */
-enum class Task { VISION, VLM, VLA, LLM }
+enum class Task { VISION, VLM, VLA, LLM, ASR }
 
-data class ModelFile(val name: String, val size: Long, val sha256: String)
+/** [url]: where it comes from when not the spec's Hugging Face repo (a pinned GitHub raw URL). */
+data class ModelFile(val name: String, val size: Long, val sha256: String, val url: String? = null)
 
 data class Licence(
     val name: String,
@@ -58,12 +61,20 @@ data class ModelSpec(
     val installStep: String? = null,
     /** Not downloadable / runnable yet; why (shown on the card). */
     val pendingReason: String? = null,
+    /**
+     * The file the app makes from the downloaded [files] on the device (a weight conversion),
+     * checked by its own SHA-256; the downloads are removed once it is made.
+     */
+    val converted: ModelFile? = null,
+    /** The downloads stay next to [converted] (the engine reads both), else they go once it is made. */
+    val keepSources: Boolean = false,
 ) {
     val downloadBytes: Long get() = files.sumOf { it.size }
     /** Downloadable files, or a prepare step that makes them on this machine. */
     val installable: Boolean get() = files.isNotEmpty() || installStep != null
-    fun url(file: ModelFile) = "https://huggingface.co/$repo/resolve/$revision/${file.name}"
-    val pageUrl get() = "https://huggingface.co/$repo/tree/$revision"
+    fun url(file: ModelFile) = file.url ?: "https://huggingface.co/$repo/resolve/$revision/${file.name}"
+    val pageUrl get() = if (files.any { it.url?.startsWith("https://raw.githubusercontent.com/") == true })
+        "https://github.com/$repo/tree/$revision" else "https://huggingface.co/$repo/tree/$revision"
 }
 
 object ModelCatalog {
@@ -177,7 +188,46 @@ object ModelCatalog {
         installStep = "models/experimental/sam3/prepare-assets.py (sam3.1_multiplex.pt -> safetensors, on this machine)",
     )
 
-    val all = listOf(gemma3_1b, llama3_1b, smolvlm2_500m, smolvlm2_256m, qwen3vl_2b, lfm2vl_450m, sam3)
+    /**
+     * Speech to text: Qwen3-ASR 0.6B (audio encoder + Qwen3 decoder, BF16 upstream, FP16 at load).
+     * KV: 28 decoder layers x 8 KV heads x 128 x (K, V) x 2 bytes. A 12 s segment is ~160 audio
+     * tokens plus the text, so 1024 tokens of context is plenty.
+     */
+    val qwen3asr_06b = ModelSpec(
+        id = "qwen3asr-0.6b", task = Task.ASR, displayName = "Qwen3-ASR 0.6B",
+        repo = "Qwen/Qwen3-ASR-0.6B", revision = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+        files = listOf(
+            ModelFile("model.safetensors", 1876091704L, "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea"),
+            ModelFile("tokenizer_config.json", 12487L, "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"),
+            ModelFile("vocab.json", 2776833L, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+            ModelFile("merges.txt", 1671853L, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"),
+        ),
+        // The engine reads model.safetensors and the tokenizer; its config is the port's ModelConfig.
+        converted = ModelFile("tokenizer.json", 5367527L, "bebd6d45b56a3e743ed42dbf5a38fc4d7c56f69dfd366e62e46ad0a3fba0ea4c"), keepSources = true,
+        licence = Licence("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0", true),
+        vaiSource = "models/experimental/qwen3asr", params = 938_008_576L,
+        kvBytesPerToken = 28L * 8 * 128 * 2 * 2, defaultContext = 1024,
+    )
+
+    /**
+     * Silero VAD: the official silero_vad.onnx (MIT) from GitHub at the pinned revision,
+     * SHA-256 checked, then its 16 kHz weights copied into model.safetensors on the device
+     * (SileroOnnx, the twin of the port's silero-weights-convertor.py: the same bytes, checked
+     * by the converter output's SHA-256). No ONNX runtime; the ONNX is deleted afterwards.
+     */
+    val sileroVad = ModelSpec(
+        id = "silero-vad", task = Task.ASR, displayName = "Silero VAD",
+        repo = "snakers4/silero-vad", revision = "1e261b036686cd0017d500ee96acd1c4ba572a9d",
+        files = listOf(
+            ModelFile("silero_vad.onnx", 2327524L, "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+                url = "https://raw.githubusercontent.com/snakers4/silero-vad/1e261b036686cd0017d500ee96acd1c4ba572a9d/src/silero_vad/data/silero_vad.onnx"),
+        ),
+        converted = ModelFile("model.safetensors", 1240124L, "6463078b70391015c1baee9afefac174f8da5d365fdb514f64e0caf50e9434d3"),
+        licence = Licence("MIT", "https://github.com/snakers4/silero-vad/blob/1e261b036686cd0017d500ee96acd1c4ba572a9d/LICENSE", true),
+        vaiSource = "models/experimental/silerovad", params = 309_633L, kvBytesPerToken = 0, defaultContext = 0,
+    )
+
+    val all = listOf(gemma3_1b, llama3_1b, smolvlm2_500m, smolvlm2_256m, qwen3vl_2b, lfm2vl_450m, sam3, qwen3asr_06b, sileroVad)
 
     /**
      * VLA: listed so the category is there, not offered. No VLA inference in this app yet

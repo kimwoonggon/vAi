@@ -23,13 +23,19 @@ class ModelCatalogTest {
         assertTrue(hex40.matches(ModelCatalog.sam3.revision), "sam3 revision")   // prepare-assets.py's pin
         for (m in ModelCatalog.all.filter { it.files.isNotEmpty() }) {
             assertTrue(hex40.matches(m.revision), "${m.id} revision ${m.revision}")
-            assertTrue(m.files.any { it.name.endsWith(".safetensors") }, "${m.id} has no weights")
-            assertTrue(m.files.any { it.name == "tokenizer.json" }, "${m.id} has no tokenizer.json")
-            for (f in m.files) {
+            val names = m.files.map { it.name } + listOfNotNull(m.converted?.name)
+            assertTrue(names.any { it.endsWith(".safetensors") }, "${m.id} has no weights")
+            // A tokenizer.json, or (Qwen3-ASR) the BPE vocab and merges it is built from; a VAD has none.
+            if (m.task != Task.ASR || m.id == ModelCatalog.qwen3asr_06b.id)
+                assertTrue("tokenizer.json" in names || ("vocab.json" in names && "merges.txt" in names), "${m.id} has no tokenizer")
+            for (f in m.files + listOfNotNull(m.converted)) {
                 assertTrue(hex64.matches(f.sha256), "${m.id}/${f.name} sha ${f.sha256}")
                 assertTrue(f.size > 0)
             }
-            assertTrue(m.url(m.files[0]).startsWith("https://huggingface.co/${m.repo}/resolve/${m.revision}/"))
+            // Hugging Face at the revision, or a raw GitHub URL at the same pinned commit.
+            val url = m.url(m.files[0])
+            assertTrue(url.startsWith("https://huggingface.co/${m.repo}/resolve/${m.revision}/") ||
+                url.startsWith("https://raw.githubusercontent.com/${m.repo}/${m.revision}/"), url)
         }
     }
 
@@ -67,7 +73,7 @@ class ModelCatalogTest {
         for (m in ModelCatalog.all) assertTrue(MemoryBudget.total(m, true) < phoneHalf, "${m.id}: ${MemoryBudget.total(m, true)}")
         // Under the 4.5 GB conservative line:
         val safe = ModelCatalog.all.filter { MemoryBudget.fitsPhone(it) }.map { it.id }.toSet()
-        assertEquals(setOf("gemma3-1b", "llama3-1b", "smolvlm2-500m", "smolvlm2-256m", "lfm2vl-450m", "sam3"), safe)
+        assertEquals(setOf("gemma3-1b", "llama3-1b", "smolvlm2-500m", "smolvlm2-256m", "lfm2vl-450m", "sam3", "qwen3asr-0.6b", "silero-vad"), safe)
         // Qwen3-VL 2B is over it in FP16 (about 4.9 GiB with its 4096 context for four images),
         // so the phone defaults to SmolVLM2 500M there.
         assertTrue(MemoryBudget.total(ModelCatalog.qwen3vl_2b, true) in (4_900L shl 20)..(5_100L shl 20))

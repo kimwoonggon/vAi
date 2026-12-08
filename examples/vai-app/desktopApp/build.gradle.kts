@@ -26,6 +26,15 @@ compose.desktop {
             targetFormats(TargetFormat.Dmg)
             packageName = "vAi"
             packageVersion = "1.0.0"
+            macOS {
+                // The voice tab's microphone (macOS asks once; audio is never stored).
+                infoPlist {
+                    extraKeysRawXml = """
+                        <key>NSMicrophoneUsageDescription</key>
+                        <string>vAi turns your speech into text on this Mac. Nothing is recorded to disk.</string>
+                    """.trimIndent()
+                }
+            }
         }
     }
 }

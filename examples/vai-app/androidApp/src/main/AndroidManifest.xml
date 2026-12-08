@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The Vision tab's camera (asked for when the camera opens). -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- The voice tab: speech to text on the device; audio is never stored. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- Vulkan 1.3 (EVA's minimum); the app still installs elsewhere and Diagnostics says what is missing. -->
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="false" />
