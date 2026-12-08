@@ -79,6 +79,8 @@ class AppState(
     val monitor: ai.vai.app.monitor.ResourceMonitor? = null,
     /** Every model in memory across the tabs, and the check before each load; null: none (tests). */
     val residency: ai.vai.app.residency.ModelResidency? = null,
+    /** Photo + mask to a 3D object and its viewer (desktop only for now); null: not offered. */
+    val object3d: ai.vai.app.object3d.Object3dViewModel? = null,
     initialTab: Tab = Tab.Vision,
     initialLang: Lang = Lang.KO,
 ) {
@@ -149,13 +151,16 @@ class AppState(
 /** True on a narrow window (a phone in portrait): bottom navigation, one column per screen. */
 val LocalCompact = staticCompositionLocalOf { false }
 
+/** The 3D feature (Vision's "3D로 만들기" and the viewer); null where the platform has none. */
+val LocalObject3d = staticCompositionLocalOf<ai.vai.app.object3d.Object3dViewModel?> { null }
+
 /** On a compact screen the language switch sits in each screen's title row. */
 val LocalLangToggle = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 fun App(state: AppState, platform: PlatformUi = NoPlatformUi, dark: Boolean = false) {
     CompositionLocalProvider(LocalLang provides state.lang, LocalPlatform provides platform, LocalMonitor provides state.monitor,
-        LocalResidency provides state.residency) {
+        LocalResidency provides state.residency, LocalObject3d provides state.object3d) {
         VaiTheme(dark = dark) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 // System Back: a screen's own handlers (sheets, selections) come first, then the previous tab.

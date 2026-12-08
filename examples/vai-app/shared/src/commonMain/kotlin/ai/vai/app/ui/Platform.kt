@@ -45,6 +45,12 @@ interface PlatformUi {
     /** Opens the camera; one or more shots come back with the folder they were saved in. */
     fun capturePhotos(onCaptured: (paths: List<String>, folder: String) -> Unit) {}
 
+    /**
+     * Where to save a file named like [suggestedName] (a save dialog), or null when cancelled.
+     * Default: the export folder, under that name (no dialog).
+     */
+    fun pickSavePath(suggestedName: String): String? = exportDir().trimEnd('/') + "/" + suggestedName
+
     /** An audio file the user picks (a local copy on Android), or null. */
     fun pickAudioAsync(onPicked: (String?) -> Unit) = onPicked(null)
 

@@ -89,6 +89,11 @@ tasks.named<Test>("desktopTest") {
     // tools/qa_sam3.py: the SAM 3.1 prompt x photo QA plan (Sam3QaTest).
     providers.gradleProperty("vai.qa").orNull?.let { systemProperty("vai.qa", it) }
     providers.gradleProperty("vai.click").orNull?.let { systemProperty("vai.click", it) }
+    providers.gradleProperty("vai.splatPly").orNull?.let { systemProperty("vai.splatPly", it) }
+    // Sam3dEndToEndTest and the interim SAM 3D backend's settings (ReferenceHarnessBackend.kt).
+    for (k in listOf("vai.sam3dE2e", "vai.sam3dPrompt", "vai.sam3d.python", "vai.sam3d.reference", "vai.sam3d.ckpt",
+            "vai.sam3d.dinov2", "vai.sam3d.official", "vai.sam3d.steps", "vai.sam3d.threads"))
+        providers.gradleProperty(k).orNull?.let { systemProperty(k, it) }
     maxHeapSize = "4g"
     testLogging { events("passed", "failed", "skipped"); showStandardStreams = false }
     // Native smoke tests keep one GPU context; never run classes in parallel.

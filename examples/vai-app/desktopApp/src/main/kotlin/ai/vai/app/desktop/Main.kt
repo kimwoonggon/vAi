@@ -72,6 +72,8 @@ fun main(cliArgs: Array<String>) {
                 }
             }
             App(state, platform, dark = dark)
+            // The webcam (카메라): a window of its own while the Vision tab asks for a shot.
+            CameraWindowHost(platform, state.lang)
         }
     }
 }

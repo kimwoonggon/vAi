@@ -12,6 +12,7 @@
 package ai.vai.app.desktop
 
 import kotlinx.coroutines.launch
+import androidx.compose.ui.unit.dp
 import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.chat.TextEngineProvider
 import ai.vai.app.diag.DesktopDiagnostics
@@ -43,6 +44,8 @@ import java.awt.Frame
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 
 object DesktopPaths {
     val home: File = System.getenv("VAI_APP_HOME")?.let { File(it) }
@@ -58,6 +61,26 @@ val engineDispatcher: CoroutineDispatcher by lazy {
 
 class DesktopPlatformUi(private val window: () -> Frame? = { null }) : PlatformUi {
     private val thumbs = ConcurrentHashMap<Pair<String, Int>, ImageBitmap>()
+
+    /** The Mac's webcam through the vai-camera helper (built with the native library). */
+    override val canCapture: Boolean get() = DesktopCamera.helperFile() != null
+
+    /** A camera window the app shows while set (Main.kt: CameraWindowHost); the callback takes the shot. */
+    var cameraRequest by androidx.compose.runtime.mutableStateOf<((List<String>, String) -> Unit)?>(null)
+
+    override fun capturePhotos(onCaptured: (paths: List<String>, folder: String) -> Unit) {
+        cameraRequest = onCaptured
+    }
+
+    override fun pickSavePath(suggestedName: String): String? {
+        val d = FileDialog(window(), "Save", FileDialog.SAVE)
+        d.directory = DesktopPaths.exports.apply { mkdirs() }.path
+        d.file = suggestedName
+        d.isVisible = true
+        val dir = d.directory ?: return null
+        val file = d.file ?: return null
+        return File(dir, file).path
+    }
 
     override fun pickImages(multiple: Boolean): List<String> {
         val d = FileDialog(window(), "Image", FileDialog.LOAD)
@@ -118,6 +141,9 @@ class DesktopEnvironment(
     val audio: ai.vai.app.asr.AudioInput = ai.vai.app.asr.DesktopAudioInput(),
     /** The resource monitor (the app turns it on; tests leave it off: its loop never ends). */
     val monitor: Boolean = false,
+    /** Photo + mask to 3D (interim: the PyTorch reference harness) and vAi's splat viewer. */
+    val object3dBackend: ai.vai.app.object3d.ObjectTo3d = ai.vai.app.object3d.ReferenceHarnessBackend(DesktopPaths.home),
+    val splatRenderer: ai.vai.app.object3d.SplatRenderer = ai.vai.app.object3d.NativeSplatRenderer,
 ) {
     fun appState(tab: Tab = Tab.Vision): AppState = AppState(
         vision = VisionViewModel(segmentation, visionIo, scope, worker),
@@ -131,6 +157,8 @@ class DesktopEnvironment(
         residency = if (monitor) ai.vai.app.monitor.MemReader(useAvail = false).let { reader ->
             ai.vai.app.residency.ModelResidency(scope, memNow = { kotlinx.coroutines.withContext(io) { reader.read() } }, prefs = DesktopPrefs)
         } else null,
+        object3d = ai.vai.app.object3d.Object3dViewModel(object3dBackend, splatRenderer,
+            ai.vai.app.object3d.DesktopObject3dIo(File(DesktopPaths.home, "sam3d")), scope, worker, io),
         initialTab = tab,
     ).also { s ->
         s.monitor?.let { it.start(scope); it.watch(s, scope) }
@@ -146,4 +174,25 @@ object DesktopPrefs : ai.vai.app.model.Prefs {
     private val node = java.util.prefs.Preferences.userRoot().node("ai/vai/app")
     override fun get(key: String): String? = node.get(key, null)
     override fun put(key: String, value: String) = node.put(key, value)
+}
+
+/** Shows the camera in a window of its own while [platform] has a request; the shot goes to the Vision tab. */
+@androidx.compose.runtime.Composable
+fun CameraWindowHost(platform: DesktopPlatformUi, lang: ai.vai.app.i18n.Lang) {
+    val request = platform.cameraRequest ?: return
+    val camera = androidx.compose.runtime.remember(request) { DesktopCamera() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    androidx.compose.runtime.DisposableEffect(camera) {
+        camera.start { block -> scope.launch { block() } }
+        onDispose { camera.stop() }
+    }
+    androidx.compose.ui.window.Window(onCloseRequest = { platform.cameraRequest = null }, title = "vAi · Camera",
+        state = androidx.compose.ui.window.rememberWindowState(width = 960.dp, height = 720.dp)) {
+        androidx.compose.runtime.CompositionLocalProvider(ai.vai.app.i18n.LocalLang provides lang) {
+            CameraPanel(camera, onPhoto = { path ->
+                platform.cameraRequest = null
+                request(listOf(path), File(path).parent)
+            }, onCancel = { platform.cameraRequest = null })
+        }
+    }
 }

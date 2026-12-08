@@ -468,6 +468,20 @@ class VisionViewModel(
         overlay = Overlay.compose(p, shown, stroke = 0)
     }
 
+    /** The masks shown on the photo, united at its full size (the 3D input); null: no photo or no mask. */
+    fun objectMask(): BinaryMask? {
+        val img = image ?: return null
+        if (mode != VisionMode.Single) return null
+        val visible = candidates.filter { it.id !in hidden }
+        if (visible.isEmpty()) return null
+        val bits = BooleanArray(img.width * img.height)
+        for (inst in visible) {
+            val m = PostProcess.binarize(inst.mask, img.width, img.height, maskThreshold)
+            for (i in bits.indices) if (m.bits[i]) bits[i] = true
+        }
+        return BinaryMask(img.width, img.height, bits).takeIf { it.area > 0 }
+    }
+
     /** The full-resolution overlay and JSON of the current result, into [dir]. Returns the files. */
     fun export(dir: String): Job? {
         val r = result ?: return null
