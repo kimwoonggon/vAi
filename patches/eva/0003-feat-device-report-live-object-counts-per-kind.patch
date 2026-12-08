@@ -1,0 +1,61 @@
+From 434749cf98716d871e84c4f8e4a050ac288d106a Mon Sep 17 00:00:00 2001
+From: kimwoonggon <60002940+kimwoonggon@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:31:20 +0900
+Subject: [PATCH 3/3] feat(device): report live object counts per kind
+
+Device::liveObjectCounts() returns, as JSON, how many command pools and
+buffers, fences, semaphores, shader modules, pipelines, buffers, images,
+samplers, layouts, descriptor pools and query pools the device made and
+has not destroyed: a load/unload loop that leaks shows a count that grows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/eva-runtime.cpp | 19 +++++++++++++++++++
+ src/eva-runtime.h   |  4 ++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/src/eva-runtime.cpp b/src/eva-runtime.cpp
+index 02cf58e..e7d8cc8 100644
+--- a/src/eva-runtime.cpp
++++ b/src/eva-runtime.cpp
+@@ -3610,6 +3610,25 @@ bool Device::mergePipelineCache(const void* data, size_t size)
+     return ok;
+ }
+ 
++std::string Device::liveObjectCounts() const
++{
++    const auto& d = impl();
++    auto live = [](const auto& set) { size_t n = 0; for (auto pp : set) n += *pp != nullptr; return n; };
++    size_t cmdBuffers = 0;
++    for (auto pp : d.cmdPools)
++        if (*pp)
++            cmdBuffers += live([&] { std::vector<CommandBuffer::Impl**> v; for (auto& cb : (*pp)->cmdBuffers) v.push_back(cb.ppImpl); return v; }());
++    return "{\"cmdPools\":" + std::to_string(live(d.cmdPools)) + ",\"cmdBuffers\":" + std::to_string(cmdBuffers) + ",\"fences\":" + std::to_string(live(d.fences))
++         + ",\"semaphores\":" + std::to_string(live(d.semaphores)) + ",\"shaderModules\":" + std::to_string(live(d.shaderModules))
++         + ",\"pipelines\":" + std::to_string(live(d.computePipelines)) + ",\"buffers\":" + std::to_string(live(d.buffers))
++         + ",\"images\":" + std::to_string(live(d.images)) + ",\"samplers\":" + std::to_string(live(d.samplers))
++         + ",\"descSetLayouts\":" + std::to_string(live(d.descSetLayouts)) + ",\"pipelineLayouts\":" + std::to_string(live(d.pipelineLayouts))
++         + ",\"descPools\":" + std::to_string(live(d.descPools)) + ",\"queryPools\":" + std::to_string(live(d.queryPools))
++         + ",\"handlesTracked\":" + std::to_string(d.cmdPools.size() + d.fences.size() + d.semaphores.size() + d.shaderModules.size()
++             + d.computePipelines.size() + d.buffers.size() + d.images.size() + d.descSetLayouts.size() + d.pipelineLayouts.size()
++             + d.descPools.size() + d.queryPools.size()) + "}";
++}
++
+ std::vector<uint8_t> Device::pipelineCacheData() const
+ {
+     std::vector<uint8_t> out;
+diff --git a/src/eva-runtime.h b/src/eva-runtime.h
+index 649dda0..4ffb52a 100644
+--- a/src/eva-runtime.h
++++ b/src/eva-runtime.h
+@@ -316,6 +316,10 @@ public:
+     bool mergePipelineCache(const void* data, size_t size);
+     std::vector<uint8_t> pipelineCacheData() const;
+ 
++    // Live objects of each kind this device made and has not destroyed (leak hunting), JSON;
++    // "handlesTracked" also counts the bookkeeping of destroyed ones (it is never pruned).
++    std::string liveObjectCounts() const;
++
+     Buffer createBuffer(const BufferCreateInfo& info) ;
+     Image createImage(const ImageCreateInfo& info);
+     Sampler createSampler(const SamplerCreateInfo& info);

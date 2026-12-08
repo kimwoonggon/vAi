@@ -42,6 +42,9 @@ endif()
 # Easy Vulkan API Library
 ################################################################################
 if(NOT TARGET eva)
+    # vAi's changes to EVA, kept as patches over the upstream submodule commit.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/patches/eva/apply-patches.cmake)
+    vai_apply_eva_patches(${VAI_EXTERNAL_DIR}/eva ${CMAKE_CURRENT_SOURCE_DIR}/patches/eva)
     message(STATUS "[vAi] Configuring EVA library...")
     add_subdirectory(${VAI_EXTERNAL_DIR}/eva)
     message(STATUS "[vAi] EVA library configuration completed.")

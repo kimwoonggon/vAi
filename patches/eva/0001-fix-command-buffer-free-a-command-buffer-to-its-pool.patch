@@ -1,0 +1,64 @@
+From 5ce27067d0d55acae6170d00dd66b617a36a0b59 Mon Sep 17 00:00:00 2001
+From: kimwoonggon <60002940+kimwoonggon@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:31:20 +0900
+Subject: [PATCH 1/3] fix(command-buffer): free a command buffer to its pool
+ when it is destroyed
+
+CommandBuffer::destroy() deleted the wrapper but left the VkCommandBuffer
+allocated in its pool until the pool itself went away, so an app that
+records one-shot buffers (weight uploads, one-off copies) grew the pool on
+every model load. The buffer now remembers its pool and frees itself; the
+pool's own destruction still frees every buffer at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/eva-runtime.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/eva-runtime.cpp b/src/eva-runtime.cpp
+index 0ca7b1e..67e07a3 100644
+--- a/src/eva-runtime.cpp
++++ b/src/eva-runtime.cpp
+@@ -438,6 +438,10 @@ struct CommandBuffer::Impl {
+     const QueueType type;
+     Pipeline boundPipeline;
+     Queue lastSubmittedQueue;
++    // Set when the buffer is destroyed on its own (destroy()): it goes back to its pool.
++    // The pool's own destruction frees every buffer with it and leaves these null.
++    VkDevice vkDevice = VK_NULL_HANDLE;
++    VkCommandPool vkPool = VK_NULL_HANDLE;
+ 
+     Impl( 
+         VkCommandBuffer vkCmdBuffer, 
+@@ -449,6 +453,11 @@ struct CommandBuffer::Impl {
+     , qfIndex(qfIndex)
+     , type(type)
+     {}
++    ~Impl()
++    {
++        if (vkPool)
++            vkFreeCommandBuffers(vkDevice, vkPool, 1, &vkCmdBuffer);
++    }
+ };
+ 
+ 
+@@ -457,7 +466,10 @@ CommandPool::Impl::~Impl()
+     for (auto& cmdBuffer : cmdBuffers) 
+     {
+         if (*cmdBuffer.ppImpl) 
++        {
++            (*cmdBuffer.ppImpl)->vkPool = VK_NULL_HANDLE;   // freed with the pool below
+             delete *cmdBuffer.ppImpl;
++        }
+         delete cmdBuffer.ppImpl;
+     }
+     vkDestroyCommandPool(vkDevice, vkCmdPool, nullptr); 
+@@ -2432,6 +2444,8 @@ std::vector<CommandBuffer> CommandPool::newCommandBuffers(uint32_t count)
+             impl().qfIndex,
+             impl().type
+         );
++        pImpl->vkDevice = impl().vkDevice;
++        pImpl->vkPool = impl().vkCmdPool;
+ 
+         cmdBuffers[i] = impl().cmdBuffers.emplace_back(new CommandBuffer::Impl*(pImpl));
+     }

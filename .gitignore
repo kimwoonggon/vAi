@@ -25,6 +25,10 @@ models/internal/
 !examples/
 !examples/**
 
+# EVA changes kept as patches over the upstream submodule (patches/eva/README.md)
+!patches/
+!patches/**
+
 # !tests/
 # !tests/**
 
