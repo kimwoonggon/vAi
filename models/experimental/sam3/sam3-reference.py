@@ -2,12 +2,22 @@
 
     python sam3-reference.py --out DIR [--model data/ckpts/sam3/facebook-sam3.1] [--revision REV]
                              [--image PATH | --synthetic | --synthetic-small SEED] [--prompt "dog"]
+                             [--exemplar x1,y1,x2,y2[,label] ...]
                              [--threshold 0.3] [--dtype float32|float64|float16] [--device cpu|mps]
 
 Writes DIR/reference.safetensors (every stage the vAi port compares, F32), DIR/image.png
 (the input as the port reads it, lossless), DIR/prompt.txt and DIR/meta.json (model id and
 revision, library versions, image source). The model runs with eager attention in FP32 on
 the CPU, one image and one text prompt, as Sam3Processor prepares them.
+
+--exemplar adds a box prompt for the concept (PCS exemplars: Sam3Model's input_boxes /
+input_boxes_labels through its geometry encoder): image pixels x1, y1, x2, y2, label 1 positive
+(default) or 0 negative; repeatable, alone or with --prompt. With --prompt "" the text is left to
+Sam3Processor, which reads "visual" for a box-only prompt (prompt.txt stays empty: the port
+substitutes the same). The dump then also holds input_boxes (normalized cxcywh), their labels and
+pixel boxes, geo_roi (roi_align's 7 x 7 samples of the normed 72 level, rows (box, bin), channels
+last), geo_feats (the geometry encoder's output: the boxes, then its CLS token) and prompt_feats
+(text then geometry, what the DETR encoder, decoder and scoring read).
 
 --model takes any Sam3Model checkpoint on the Hub or a local folder:
 data/ckpts/sam3/facebook-sam3.1 (SAM 3.1, the golden of record: prepare-assets.py's remap of the
@@ -136,6 +146,13 @@ def main():
         help="a procedural scene of many small discs and squares (seeded), for small multi-instance tests",
     )
     ap.add_argument("--prompt", default="dog")
+    ap.add_argument(
+        "--exemplar",
+        action="append",
+        default=[],
+        metavar="X1,Y1,X2,Y2[,LABEL]",
+        help="an exemplar box in image pixels, label 1 positive (default) or 0 negative; repeatable",
+    )
     ap.add_argument("--threshold", type=float, default=0.3)
     ap.add_argument("--mask-threshold", type=float, default=0.5)
     ap.add_argument(
@@ -164,6 +181,15 @@ def main():
     image.save(a.out / "image.png")
     image = Image.open(a.out / "image.png").convert("RGB")   # exactly what the port reads
     (a.out / "prompt.txt").write_text(a.prompt, encoding="utf-8")
+    boxes, labels = [], []
+    for e in a.exemplar:
+        v = [float(x) for x in e.split(",")]
+        if len(v) not in (4, 5):
+            sys.exit("--exemplar x1,y1,x2,y2[,label]")
+        boxes.append(v[:4])
+        labels.append(int(v[4]) if len(v) == 5 else 1)
+    if not a.prompt and not boxes:
+        sys.exit("an empty --prompt needs --exemplar boxes")
 
     model, info = Sam3Model.from_pretrained(
         a.model, revision=a.revision, dtype=getattr(torch, a.dtype), attn_implementation="eager", output_loading_info=True
@@ -180,9 +206,16 @@ def main():
         reinit(model, a.reinit)
         (a.out / "ckpt").mkdir(exist_ok=True)
         save_file({k: v.contiguous().cpu() for k, v in model.state_dict().items()}, str(a.out / "ckpt" / "model.safetensors"))
-    inputs = processor(images=image, text=a.prompt, return_tensors="pt")
+    if boxes:
+        inputs = processor(
+            images=image, text=a.prompt or None, input_boxes=[boxes], input_boxes_labels=[labels], return_tensors="pt"
+        )
+    else:
+        inputs = processor(images=image, text=a.prompt, return_tensors="pt")
     inputs = {k: v.to(a.device) for k, v in inputs.items()}
     inputs["pixel_values"] = inputs["pixel_values"].to(getattr(torch, a.dtype))
+    if boxes:
+        inputs["input_boxes"] = inputs["input_boxes"].to(getattr(torch, a.dtype))
 
     vcfg = model.config.vision_config.backbone_config
     L = vcfg.num_hidden_layers
@@ -228,6 +261,20 @@ def main():
     hooks.append(md.pixel_decoder.register_forward_hook(keep("pixel_embed")))
     hooks.append(md.instance_projection.register_forward_hook(keep("instance_embed")))
 
+    def prompt_in(_m, _args, kwargs):   # the DETR encoder's prompt: text, then geometry (if any)
+        dumps["prompt_feats"] = kwargs["text_features"]
+        dumps["prompt_mask"] = kwargs["text_mask"]
+
+    hooks.append(model.detr_encoder.register_forward_pre_hook(prompt_in, with_kwargs=True))
+    if boxes:
+        ge = model.geometry_encoder
+        hooks.append(ge.register_forward_hook(lambda _m, _i, out: dumps.__setitem__("geo_feats", out.last_hidden_state)))
+
+        def roi_in(_m, args):
+            dumps["geo_roi"] = args[0]   # [N, C, 7, 7]
+
+        hooks.append(ge.boxes_pool_project.register_forward_pre_hook(roi_in))
+
     with torch.inference_mode():
         text = model.get_text_features(
             input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"], return_dict=True
@@ -263,6 +310,14 @@ def main():
         "pred_masks": f32(out.pred_masks[0]),
         "semantic_seg": f32(out.semantic_seg[0, 0]),
     }
+    if boxes:
+        roi = dumps["geo_roi"]
+        g["input_boxes"] = f32(inputs["input_boxes"][0])   # [N, 4] normalized cxcywh
+        g["input_boxes_labels"] = f32(inputs["input_boxes_labels"][0])
+        g["exemplar_boxes"] = torch.tensor(boxes, dtype=torch.float32)   # [N, 4] pixels xyxy
+        g["geo_roi"] = f32(roi.permute(0, 2, 3, 1).reshape(-1, roi.shape[1]))
+        g["geo_feats"] = f32(dumps["geo_feats"][0])
+        g["prompt_feats"] = f32(dumps["prompt_feats"][0][dumps["prompt_mask"][0]])   # valid rows (no CLIP padding)
     for i in vit_layers:
         g[f"vit_layer_{i}"] = f32(dumps[f"vit_layer_{i}"][0].reshape(H * W, D))
     for lvl, (feat, pos) in enumerate(zip(vision.fpn_hidden_states[:3], vision.fpn_position_encoding[:3])):
@@ -280,15 +335,15 @@ def main():
     with torch.inference_mode():
         enc = model.detr_encoder(
             vision_features=[vision.fpn_hidden_states[2]],
-            text_features=text.pooler_output,
+            text_features=dumps["prompt_feats"],
             vision_pos_embeds=[vision.fpn_position_encoding[2]],
-            text_mask=inputs["attention_mask"].bool(),
+            text_mask=dumps["prompt_mask"],
         )
         dec = model.detr_decoder(
             vision_features=enc.last_hidden_state,
             text_features=enc.text_features,
             vision_pos_encoding=enc.pos_embeds_flattened,
-            text_mask=inputs["attention_mask"].bool(),
+            text_mask=dumps["prompt_mask"],
             spatial_shapes=enc.spatial_shapes,
         )
         offsets = model.detr_decoder.box_head(dec.intermediate_hidden_states)
@@ -323,6 +378,7 @@ def main():
         image=source,
         image_size=[image.width, image.height],
         prompt=a.prompt,
+        exemplars=[b + [lab] for b, lab in zip(boxes, labels)],
         valid_tokens=valid,
         threshold=a.threshold,
         mask_threshold=a.mask_threshold,

@@ -26,6 +26,7 @@ REL = {
     "fpn": r"fpn_[012]",
     "text": r"text_hidden|text_feats",
     "encoder": r"enc_layer_\d+|mask_enc|pixel_embed|instance_embed",
+    "geometry": r"geo_roi|geo_feats|prompt_feats",   # exemplar-box cases only
     "decoder": r"dec_query_pos_0|dec_hidden_\d+|dec_queries",
     "masks": r"pred_masks|semantic_seg",
 }
@@ -41,7 +42,9 @@ def case(d, test, refdir):
     got = load_file(str(d / test / "reference.safetensors"))
     r = {}
     for group, pat in REL.items():
-        r[group] = max(rel_l2(got[k], ref[k]) for k in ref if re.fullmatch(pat, k))
+        keys = [k for k in ref if re.fullmatch(pat, k)]
+        if keys:
+            r[group] = max(rel_l2(got[k], ref[k]) for k in keys)
     for group, pat in MAXABS.items():
         r[group] = max(float(np.abs(got[k] - ref[k]).max()) for k in ref if re.fullmatch(pat, k))
     K, K16 = ref["post_scores"].size, got["post_scores"].size

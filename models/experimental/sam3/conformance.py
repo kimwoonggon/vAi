@@ -41,6 +41,31 @@ REF30 = ["--model", "facebook/sam3", "--revision", REV30, "--out", "{out}"]
 SAM30_ARGS = ["--ckpt", "data/ckpts/sam3/facebook-sam3"]
 TINY = ["--model", "tiny-random/sam3", "--revision", "718472c9de166b6fa52b5d8119b14722ebbbc3d1", "--out", "{out}"]
 RANDOM_CKPT = "data/verify/conformance/sam3/random-net/ckpt"
+RANDOM_EX_CKPT = "data/verify/conformance/sam3/random-net-ex/ckpt"
+
+# Exemplar boxes (PCS: Sam3Model's input_boxes / input_boxes_labels through its geometry encoder),
+# with the text or alone (--prompt "": Sam3Processor reads "visual"); x1, y1, x2, y2 image pixels,
+# label 1 positive / 0 negative. verify.h's geometry limit comes from three calibration cases that
+# none of these share (see there); every other limit is the text cases' own.
+EXEMPLARS = {
+    # a negative box on one of three red discs: it drops out (threshold 0.5: the reference scores
+    # it 0.30 with the box, against 0.84 without)
+    "ex-text-neg": ["--synthetic", "--prompt", "red circle", "--threshold", "0.5",
+                    "--exemplar", "615,135,705,225,0"],
+    # one positive box on a small disc, no text: the other discs
+    "ex-boxes": ["--synthetic-small", "11", "--prompt", "", "--exemplar", "541,118,571,148,1"],
+    # text, a positive and a negative disc
+    "ex-text-posneg": ["--synthetic-small", "11", "--prompt", "small red circles",
+                       "--exemplar", "541,118,571,148,1", "--exemplar", "114,238,144,268,0"],
+    # Held out (added after the geometry limit was set): a photo-like scene, text + a positive box
+    # on the sneaker; a paper figure, no text, a positive circled symbol and a negative neighbour
+    "ex-heldout-a": ["--image", "{repo}/data/images/cam_high.jpg", "--prompt", "white sneaker",
+                     "--exemplar", "240,105,500,285,1"],
+    "ex-heldout-c": ["--image", "{repo}/data/images/paper_captured0.jpg", "--prompt", "",
+                     "--exemplar", "645,858,682,895,1", "--exemplar", "372,845,408,880,0"],
+}
+TINY_EX = ["--synthetic", "--prompt", "Red circles", "--exemplar", "90,100,210,220,1",
+           "--exemplar", "300,100,500,260,0"]
 
 # The click head (Sam3TrackerModel's prompt encoder and mask decoder): sam3-tracker-reference.py,
 # a list of clicks per image (x, y, label in image pixels; label 1 positive, 0 negative; boxes
@@ -204,6 +229,12 @@ CONFIG = {
         {"name": "random-net", "script": "sam3-reference.py",
          "args": TINY + ["--reinit", "7", "--synthetic", "--prompt", "Red circles, NOT squares!",
                          "--threshold", "0.1556"]},
+        *[{"name": name, "script": "sam3-reference.py", "args": REF + args} for name, args in EXEMPLARS.items()],
+        {"name": "tiny-ex-posneg", "script": "sam3-reference.py", "args": TINY + TINY_EX},
+        {"name": "random-net-ex", "script": "sam3-reference.py",
+         "args": TINY + ["--reinit", "7", "--synthetic", "--prompt", "Red circles, NOT squares!",
+                         "--threshold", "0.1556", "--exemplar", "90,100,210,220,1",
+                         "--exemplar", "300,100,500,260,0"]},
     ],
     "cases": _cases("sample", [], ["rope", "rpb"], mixed=True)
     + _cases("heldout-a", [], mixed=True)
@@ -219,6 +250,14 @@ CONFIG = {
     # FP32 only: the FP16 limits are calibrated on the real weights (verify.h); the random net's
     # O(1) weights amplify FP16 rounding by design (mask IoU 0.975 there), outside that regime.
     + _cases("random-net", RANDOM_ARGS, ["rope", "rpb"], fp16=False)
+    # Exemplar boxes. Must fail: every box's label flipped (positive <-> negative).
+    + _cases("ex-text-neg", [], ["flip-label"], mixed=True)
+    + _cases("ex-boxes", [], ["flip-label"], mixed=True)
+    + _cases("ex-text-posneg", [], mixed=True)
+    + _cases("ex-heldout-a", [], mixed=True)
+    + _cases("ex-heldout-c", [], mixed=True)
+    + _cases("tiny-ex-posneg", TINY_ARGS)
+    + _cases("random-net-ex", ["--variant", "tiny", "--ckpt", RANDOM_EX_CKPT], ["flip-label"], fp16=False)
     + _cases("click-sample", [], CLICK_MUTATIONS)
     + sum((_cases(name, []) for name in CLICKS if name != "click-sample"), []),
     "unit_tests": [
