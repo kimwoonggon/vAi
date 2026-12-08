@@ -4,8 +4,8 @@
                generated, and reports the timings; or compares itself with
                Hugging Face stage by stage; or measures the app's two uses.
                  demo-qwen3asr [--fp16] [--language NAME] [--max-new-tokens N]
-                               [--verify DIR] [--perturb rope-base|no-positions|no-window]
-                               [--bench] [--live STEP_MS] [audio.wav]
+                               [--verify DIR] [--perturb rope-base|no-positions|no-window|locked-final]
+                               [--bench] [--live STEP_MS] [--stream STEP_MS] [audio.wav]
                --fp16     FP16 weights, activations and KV cache in place of FP32
                --language force it ("English", "Korean", ...); the model names it
                           when left out
@@ -16,12 +16,20 @@
                           cases: rope-base the decoder's RoPE base 1e4 in place of
                           1e6; no-positions the encoder's per-chunk sinusoids left
                           out; no-window one attention span over the whole clip in
-                          place of 8 s windows (changes clips over 8 s only)
+                          place of 8 s windows (changes clips over 8 s only);
+                          locked-final (with --stream) finish() keeping stable ids
+                          unchecked, as the official streaming keeps its prefix
                --bench    the clip cut to 1, 5 and 12 s, each transcribed 5 times:
                           encoder ms, time to the first token, decode tokens/s, RTF
                --live     the clip fed as a microphone would, re-transcribed every
                           STEP_MS of audio as the app does with a growing VAD
                           segment, then once more as the final pass
+               --stream   the clip arriving in real time (a simulated clock), both
+                          ways: re-transcribed whole, and a StreamingSession updated
+                          every STEP_MS; how stale the text on screen gets. With
+                          --verify: the golden's clip streamed in STEP_MS pieces,
+                          its final result compared with the reference and with
+                          vAi's own offline pass
   Assets       data/ckpts/qwen3asr/qwen/0.6B/model.safetensors
                data/tokenizers/qwen3asr/tokenizer.json
                  from  huggingface.co/Qwen/Qwen3-ASR-0.6B (see qwen-weights.h)
@@ -58,6 +66,7 @@ struct Options
     std::string perturb;
     bool bench = false;
     uint32_t liveStepMs = 0;
+    uint32_t streamStepMs = 0;
     std::string audioPath = VAI_DATA_DIR "/audio/jfk.wav";
 };
 
@@ -87,6 +96,8 @@ Options parseOptions(int argc, char** argv)
             options.bench = true;
         else if (arg == "--live")
             options.liveStepMs = uint32_t(std::stoul(value()));
+        else if (arg == "--stream")
+            options.streamStepMs = uint32_t(std::stoul(value()));
         else if (arg.starts_with("--"))
             throw std::invalid_argument("unknown option " + arg);
         else
@@ -206,6 +217,183 @@ void live(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const qwe
 }
 
 
+// The clip arriving in real time on a simulated clock: the audio's own time, plus the
+// compute, which runs one update at a time. An update starts once stepMs of new audio is in
+// (or at once, if more came in while the last one ran); the last one when the audio ends.
+// update(samples, final) returns the update's text and wall time.
+struct SimRow
+{
+    double audioSec, startSec, costMs, staleMs;
+    std::string shown;
+};
+
+template <typename Update>
+std::vector<SimRow> simulate(size_t total, uint32_t stepMs, Update update)
+{
+    const size_t step = size_t(stepMs) * qwen3asr::kSampleRate / 1000;
+    std::vector<SimRow> rows;
+    size_t done = 0;
+    double clock = 0.0;
+    while (done < total)
+    {
+        const size_t ready = std::min(total, done + step);
+        clock = std::max(clock, double(ready) / qwen3asr::kSampleRate);
+        const size_t available = std::min(total, size_t(clock * qwen3asr::kSampleRate + 0.5));
+        const bool final = available == total;
+        auto [shown, costMs] = update(done, available, final);
+        SimRow row{ double(available) / qwen3asr::kSampleRate, clock, costMs, 0.0, shown };
+        clock += costMs / 1000.0;
+        row.staleMs = (clock - row.audioSec) * 1000.0;   // the newest audio's age as its text shows
+        rows.push_back(row);
+        done = available;
+    }
+    return rows;
+}
+
+void summarize(const char* name, const std::vector<SimRow>& rows, uint32_t stepMs)
+{
+    double sumCost = 0, worstCost = 0, sumStale = 0, worstStale = 0, firstText = -1;
+    for (const SimRow& r : rows)
+    {
+        sumCost += r.costMs;
+        worstCost = std::max(worstCost, r.costMs);
+        sumStale += r.staleMs;
+        worstStale = std::max(worstStale, r.staleMs);
+        if (firstText < 0 && !r.shown.empty())
+            firstText = r.startSec * 1000.0 + r.costMs;
+    }
+    const SimRow& last = rows.back();
+    printf("%-15s %4zu updates  cost mean %6.1f worst %6.1f ms  text age mean %6.1f worst %6.1f ms  "
+           "first text at %6.1f ms  final %6.1f ms after the audio ends\n",
+           name, rows.size(), sumCost / rows.size(), worstCost, sumStale / rows.size(), worstStale, firstText,
+           last.staleMs);
+    (void)stepMs;
+}
+
+void stream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const qwen3asr::Options& options,
+            uint32_t stepMs)
+{
+    printf("\n=== Stream: the clip in real time, an update every %u ms of audio ===\n", stepMs);
+    const qwen3asr::StreamingOptions so{ .asr = options, .stepSec = stepMs / 1000.0 };
+
+    // Each way runs twice and the second run counts: the first compiles the pipelines and
+    // records the shapes, as an app's first segment would.
+    bool quiet = true;
+    qwen3asr::StreamingSession session(asr, so);
+    auto incrementalUpdate = [&](size_t from, size_t to, bool final) {
+        session.pushAudio(audio.data() + from, to - from);
+        std::string stable, tentative;
+        double ms;
+        uint32_t reused = 0, encoded = 0, kept = 0, checked = 0, added = 0;
+        if (final)
+        {
+            const qwen3asr::Result r = session.finish();
+            stable = r.text;
+            ms = r.timings.totalMs;
+        }
+        else
+        {
+            const qwen3asr::Partial p = session.poll();
+            stable = p.stableText;
+            tentative = p.tentativeText;
+            ms = p.timings.totalMs;
+            reused = p.timings.windowsReused, encoded = p.timings.windowsEncoded;
+            kept = p.timings.keptTokens, checked = p.timings.checkedTokens, added = p.timings.newTokens;
+        }
+        if (!quiet)
+            printf("[%5.2f s] %-7s %6.1f ms  windows %u kept %u run  ids %3u/%-3u kept +%-2u  %s | %s\n",
+                   double(to) / qwen3asr::kSampleRate, final ? "final" : "update", ms, reused, encoded, kept,
+                   checked, added, stable.c_str(), tentative.c_str());
+        return std::pair{ stable + tentative, ms };
+    };
+    qwen3asr::Utterance utterance(asr, options);
+    auto wholeUpdate = [&](size_t from, size_t to, bool final) {
+        utterance.append(audio.data() + from, to - from);
+        const qwen3asr::Result r = final ? utterance.finish() : utterance.update();
+        return std::pair{ r.text, r.timings.totalMs };
+    };
+    simulate(audio.size(), stepMs, incrementalUpdate);
+    simulate(audio.size(), stepMs, wholeUpdate);
+    quiet = false;
+    const auto incremental = simulate(audio.size(), stepMs, incrementalUpdate);
+    const auto whole = simulate(audio.size(), stepMs, wholeUpdate);
+
+    printf("\n");
+    summarize("re-transcribe", whole, stepMs);
+    summarize("streaming", incremental, stepMs);
+
+    // An update's cost by the segment's length so far
+    printf("\nupdate cost by segment length (streaming | re-transcribe), ms:\n");
+    for (double at : { 1.0, 5.0, 12.0 })
+    {
+        auto nearest = [&](const std::vector<SimRow>& rows) {
+            const SimRow* best = &rows.front();
+            for (const SimRow& r : rows)
+                if (std::abs(r.audioSec - at) < std::abs(best->audioSec - at))
+                    best = &r;
+            return best;
+        };
+        const SimRow* a = nearest(incremental);
+        const SimRow* b = nearest(whole);
+        printf("  ~%4.1f s   %6.1f (at %5.2f s) | %6.1f (at %5.2f s)\n", at, a->costMs, a->audioSec, b->costMs,
+               b->audioSec);
+    }
+}
+
+
+
+// --verify with --stream: the golden's clip in stepMs pieces through a StreamingSession, an
+// update after each. Its final result against the reference, as --verify checks an offline
+// pass (the logits aside: the session only picks), and against vAi's own offline pass.
+int verifyStream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const qwen3asr::Options& options,
+                 uint32_t stepMs, qwen3asr::Verifier& verifier, const std::string& dir, bool recheckStable)
+{
+    printf("\n=== Streamed in %u ms pieces ===\n", stepMs);
+    qwen3asr::Probe probe;
+    qwen3asr::StreamingSession session(
+        asr, { .asr = options, .stepSec = stepMs / 1000.0, .recheckStable = recheckStable }, &probe);
+    const size_t step = size_t(stepMs) * qwen3asr::kSampleRate / 1000;
+    uint32_t revisions = 0, updates = 0, reused = 0;
+    for (size_t at = 0; at + step < audio.size(); at += step)
+    {
+        session.pushAudio(audio.data() + at, step);
+        const qwen3asr::Partial p = session.poll();
+        revisions = p.revisions, updates = p.updates;
+        reused += p.timings.windowsReused;
+        const auto& t = p.timings;
+        printf("[%5.2f s] %6.1f ms (mel %4.1f enc %5.1f prefill %5.1f/%3u decode %5.1f/+%-2u)  %s | %s\n", t.audioSec,
+               t.totalMs, t.melMs, t.encodeMs, t.prefillMs, t.prefillTokens, t.decodeMs, t.newTokens,
+               p.stableText.c_str(), p.tentativeText.c_str());
+    }
+    const size_t fed = (updates ? size_t(updates) * step : 0);
+    session.pushAudio(audio.data() + fed, audio.size() - fed);
+    const qwen3asr::Result streamed = session.finish();
+    {
+        const auto& t = session.last().timings;
+        printf("[%5.2f s] final %6.1f ms (mel %4.1f enc %5.1f prefill %5.1f/%3u decode %5.1f/+%-2u, %u of %u ids kept)\n",
+               t.audioSec, t.totalMs, t.melMs, t.encodeMs, t.prefillMs, t.prefillTokens, t.decodeMs, t.newTokens,
+               t.keptTokens, t.checkedTokens);
+    }
+    revisions = session.last().revisions;
+    printf("%u updates, %u windows reused, stable text revised %u times (%s)\n", updates + 1, reused, revisions,
+           revisions ? "by the final, exact update" : "never");
+
+    printf("\n=== Transcript (%zu tokens) ===\n%s%s\n", streamed.ids.size(),
+           streamed.language.empty() ? "" : ("[" + streamed.language + "] ").c_str(), streamed.text.c_str());
+
+    qwen3asr::Probe offlineProbe;
+    const qwen3asr::Result offline = asr.transcribe(audio.data(), audio.size(), options, {}, &offlineProbe);
+
+    printf("\n=== Comparison with %s ===\n", dir.c_str());
+    verifier.checkMel(probe.mel.values);
+    verifier.checkPrompt(probe.promptIds);
+    verifier.checkEncoderStates(probe.encoderStates);
+    verifier.checkAudioFeatures(probe.audioFeatures);
+    verifier.checkSame("features = offline", probe.audioFeatures, offlineProbe.audioFeatures);
+    verifier.checkSameIds("ids = offline", streamed.ids, offline.ids);
+    return verifier.finishStreamed(streamed.ids) ? 0 : 1;
+}
+
 int run(Options options)
 {
     const bool fp16 = options.dtype == Dtype::Fp16;
@@ -215,7 +403,8 @@ int run(Options options)
         modelCfg.decoder.ropeCfg->base = 10000.0f;
     else if (options.perturb == "no-window")
         modelCfg.windowChunks = 1u << 16;   // one window over the whole clip
-    else if (options.perturb != "" && options.perturb != "no-positions" && options.perturb != "no-window")
+    else if (options.perturb != "" && options.perturb != "no-positions" && options.perturb != "no-window" &&
+             options.perturb != "locked-final")
         throw std::invalid_argument("unknown --perturb " + options.perturb);
     if (!options.perturb.empty())
         printf("Perturbed on purpose: %s\n", options.perturb.c_str());
@@ -277,6 +466,14 @@ int run(Options options)
         live(asr, audio, asrOptions, options.liveStepMs);
         return 0;
     }
+    if (options.streamStepMs && !verifier)
+    {
+        stream(asr, audio, asrOptions, options.streamStepMs);
+        return 0;
+    }
+    if (options.streamStepMs)
+        return verifyStream(asr, audio, asrOptions, options.streamStepMs, *verifier, options.verifyDir,
+                            options.perturb != "locked-final");
 
     // The transcript is printed as it grows, a whole character at a time.
     qwen3asr::Probe probe;

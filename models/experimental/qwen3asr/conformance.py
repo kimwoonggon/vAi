@@ -32,6 +32,12 @@ heldout-jfk's own noise is 3x the calibration clips', and the first parity run f
 1.25e-5 against 1e-5 with the golden itself 1.22e-5 from FP64; heldout-en-tail was added after this
 rule. Generated ids must equal the golden's in both precisions.
 
+Streamed cases (demo-qwen3asr --verify DIR --stream 500) feed the golden's clip to asr.h's
+StreamingSession in 500 ms pieces and check finish() the same way, the logits aside (a session
+only picks ids), and against vAi's own offline pass of the clip: audio features bit-identical,
+ids equal. Its must-fail case keeps the stable ids unchecked at the end, as the official
+streaming does.
+
 Two hooks of the shared checker are VLA-shaped (the corrupted golden edits actions*, the raw-run
 determinism reads an action chunk); this file swaps in Qwen3-ASR's equivalents without changing the
 shared module. The raw run's transcript is compared through its token count and a SHA-256 of its
@@ -113,6 +119,33 @@ CASES = [
 # per-chunk sinusoids left out. On a clip past 8 s: one attention span over the whole clip in
 # place of the 8 s windows (the official package's non-flash-attention path does this).
 MUTATIONS = {"en-short": ["rope-base", "no-positions"], "en-long": ["no-window"]}
+
+
+# Streamed: the golden's clip into a StreamingSession 500 ms at a time, an update after each,
+# then finish(). Its result must be the offline one: the reference's ids and stage limits, and
+# vAi's own offline pass (the same audio features bit for bit, the same ids). Clips over 8 s
+# keep finished windows; en-forced has the language in the prompt; heldout-tiny is shorter
+# than one step. Must fail: finish() keeping the stable ids unchecked, as the official
+# streaming keeps its prefix (en-long's final then reads "Mhm." where offline reads "Hmm.").
+STREAMED = ["en-long", "ko-long", "heldout-ko-12s", "heldout-jfk", "en-forced", "heldout-tiny"]
+STREAMED_FP32 = ["en-short"]
+
+
+def _streamed():
+    out = [
+        {"name": f"{g} streamed 500 ms FP16", "golden": g, "args": ["--fp16", "--stream", "500"]}
+        for g in STREAMED
+    ]
+    out += [{"name": f"{g} streamed 500 ms FP32", "golden": g, "args": ["--stream", "500"]} for g in STREAMED_FP32]
+    out.append(
+        {
+            "name": "en-long streamed, stable ids unchecked at the end, FP16 (must fail)",
+            "golden": "en-long",
+            "args": ["--fp16", "--stream", "500", "--perturb", "locked-final"],
+            "expect": "fail",
+        }
+    )
+    return out
 
 
 def _ref(name):
@@ -208,6 +241,7 @@ CONFIG = {
     "corrupt_args": [],  # FP32; the FP16 one is a case below
     "references": [_ref(name) for name in GOLDENS],
     "cases": sum((_cases(name, MUTATIONS.get(name, ())) for name in CASES), [])
+    + _streamed()
     + [
         {
             # parity() writes this copy before it runs any case

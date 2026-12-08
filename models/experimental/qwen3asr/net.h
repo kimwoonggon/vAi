@@ -296,18 +296,29 @@ struct Net : public vai::NeuralNet
     void prefill(const vai::Tensor& prefixIds, const vai::Tensor& audio, const vai::Tensor& tokenIds,
                  vai::Tensor* nextTokenId, vai::Tensor* logits = nullptr)
     {
-        auto rows = [](const vai::Tensor& t) { return t.validShape() ? t.shape()[0] : 0u; };
-        const uint32_t n = rows(prefixIds) + rows(audio) + rows(tokenIds);
-        if (n == 0)
-            throw std::invalid_argument("qwen3asr::Net::prefill: an empty piece");
-        step(prefixIds, audio, tokenIds, n, nextTokenId, logits);
+        step(prefixIds, audio, tokenIds, rowsOf(prefixIds, audio, tokenIds), nextTokenId, logits, 1);
+    }
+
+    // prefill() with the greedy pick after each of the piece's last `rows` rows: picks
+    // [rows]. With text ids fed after the prompt, pick i says what greedy decoding would
+    // have generated in place of the i-th of them, so a guess at the text is checked in
+    // one forward.
+    void prefillPicks(const vai::Tensor& prefixIds, const vai::Tensor& audio, const vai::Tensor& tokenIds,
+                      uint32_t rows, vai::Tensor* picks)
+    {
+        VAI_ASSERT(picks);
+        const uint32_t n = rowsOf(prefixIds, audio, tokenIds);
+        if (rows == 0 || rows > n)
+            throw std::invalid_argument("qwen3asr::Net::prefillPicks: " + std::to_string(rows) + " of " +
+                                        std::to_string(n) + " rows");
+        step(prefixIds, audio, tokenIds, n, picks, nullptr, rows);
     }
 
     // Input/output: inoutTokenId [1], previous token replaced by the next token.
     void decode(vai::Tensor* inoutTokenId, vai::Tensor* logits = nullptr)
     {
         VAI_ASSERT(inoutTokenId);
-        step({}, {}, *inoutTokenId, 1, inoutTokenId, logits);
+        step({}, {}, *inoutTokenId, 1, inoutTokenId, logits, 1);
     }
 
     void resetCache()
@@ -317,16 +328,47 @@ struct Net : public vai::NeuralNet
         tokensSoFar_ = 0;
     }
 
+    // Keeps the first n positions of the KV cache and forgets the rest; the next piece
+    // goes in at position n.
+    void truncateCache(uint32_t n)
+    {
+        if (n > tokensSoFar_)
+            throw std::invalid_argument("qwen3asr::Net::truncateCache: " + std::to_string(n) + " of " +
+                                        std::to_string(tokensSoFar_) + " positions");
+        sync();
+        for (auto& block : decoder.blocks)
+            *(uint32_t*)block.mhAttn.cacheMgr->endPos().map() = n;
+        tokensSoFar_ = n;
+    }
+
     uint32_t tokensSoFar() const { return tokensSoFar_; }
 
 private:
     uint32_t tokensSoFar_ = 0;   // in the KV cache
+    uint32_t headRows_ = 1;      // the rows the last block carries on to the head
     vai::Tensor positionsTensor_;
+
+    static uint32_t rowsOf(const vai::Tensor& a, const vai::Tensor& b, const vai::Tensor& c)
+    {
+        auto rows = [](const vai::Tensor& t) { return t.validShape() ? t.shape()[0] : 0u; };
+        const uint32_t n = rows(a) + rows(b) + rows(c);
+        if (n == 0)
+            throw std::invalid_argument("qwen3asr::Net::prefill: an empty piece");
+        return n;
+    }
 
     // The caches advance their counts on the GPU, one forward after another.
     void step(const vai::Tensor& prefixIds, const vai::Tensor& audio, const vai::Tensor& tokenIds, uint32_t n,
-              vai::Tensor* nextTokenId, vai::Tensor* logits)
+              vai::Tensor* nextTokenId, vai::Tensor* logits, uint32_t headRows)
     {
+        if (headRows != headRows_)
+        {
+            auto& lastRows = decoder.blocks.back().lastRow->config_;
+            lastRows.start = -int64_t(headRows);
+            lastRows.count = headRows;
+            headRows_ = headRows;
+            invalidateCommandBuffer();
+        }
         // The cache does not check its bound on the GPU: a row past it lands in another head's.
         if (n > maxRuntimeContext - tokensSoFar_)
             throw std::length_error("qwen3asr::Net: " + std::to_string(n) + " more tokens after " +

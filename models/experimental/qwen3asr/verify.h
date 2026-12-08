@@ -165,6 +165,30 @@ public:
         return passed_;
     }
 
+    // Streamed against offline, both vAi's: the same windows from the same input, so the
+    // same values (max |diff| 0 required).
+    void checkSame(const char* name, const std::vector<float>& actual, const std::vector<float>& expected)
+    {
+        double worst = actual.size() == expected.size() ? 0.0 : INFINITY;
+        for (size_t i = 0; i < expected.size() && std::isfinite(worst); ++i)
+            worst = std::max(worst, double(std::abs(actual[i] - expected[i])));
+        report(name, "max |diff|", worst, 0.0);
+    }
+
+    void checkSameIds(const char* name, const std::vector<int>& actual, const std::vector<int>& expected)
+    {
+        reportEqual(name, actual, std::vector<uint32_t>(expected.begin(), expected.end()), true);
+    }
+
+    // finish() for a StreamingSession's result, which has no per-step logits
+    bool finishStreamed(const std::vector<int>& generated)
+    {
+        printf("  [skip] %-18s a session picks greedy ids on the GPU; logits are --verify's\n", "logits");
+        reportEqual("generated ids", generated, tokens, true);
+        printf("Verification %s\n", passed_ ? "PASSED" : "FAILED");
+        return passed_;
+    }
+
 private:
     std::vector<float> load(const char* key)
     {

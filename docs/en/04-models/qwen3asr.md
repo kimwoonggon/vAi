@@ -79,20 +79,44 @@ asr.transcribe(samples, count, { .language = "" }, [](const qwen3asr::Token& t) 
     return true;    // false stops the pass
 });
 
-qwen3asr::Utterance live(asr);   // a growing VAD segment
-live.append(chunk, n);           // as the microphone delivers
-live.update(onToken);            // every 0.5-1 s: a pass over everything so far, replacing the partial text
-live.finish(onToken);            // at the segment's end
+qwen3asr::StreamingSession live(asr, { .asr = { .language = "" }, .stepSec = 0.5 });
+live.pushAudio(chunk, n);                   // as the microphone delivers
+qwen3asr::Partial p = live.poll(onToken);   // an update once 0.5 s of new audio is in
+show(p.stableText, p.tentativeText);        // stable text normal weight, tentative lighter
+qwen3asr::Result r = live.finish(onToken);  // at the segment's end: transcribe()'s result
 ```
 
-Each pass starts from an empty KV cache. `Result::timings` holds the log-mel, encoder, prefill, first token, decode and RTF figures.
+`Result::timings` holds the log-mel, encoder, prefill, first token, decode and RTF figures.
+
+### Streaming
+
+A `StreamingSession` update redoes only what the new audio changed:
+
+- **Encoder.** Its attention never crosses an 8 s window, so a window followed by another is final. Only windows whose
+  input changed run again, which is normally just the last one. The input is compared exactly: a louder sound later raises the log-mel's
+  floor (max - 8), and the windows it changes run again.
+- **Decoder.** The KV cache keeps the prompt's head and the finished windows' audio tokens. The last window's tokens, the prompt's tail and
+  the text so far go in as one prefill. The text attends to the new audio, so it goes in again. That prefill also picks the greedy token
+  after each tentative token, as speculative decoding checks a draft. The text is kept up to the first token the model would no longer
+  generate, and decoding continues from there, at most 32 tokens per update.
+- **Stable text.** This follows the official streaming (`streaming_transcribe`, `unfixed_chunk_num` 2, `unfixed_token_num` 5). From the
+  second update on, the ids this update and the last agree on, minus the last 5, become stable. Partial updates leave stable ids unchanged,
+  so stable text only grows.
+- **`finish()`.** It re-checks every id against the whole segment, stable ids included, and decodes on from the first one that differs.
+  Its result is therefore offline `transcribe()`'s. On 4 of the 9 conformance clips, this final step changed a near-tie inside stable text:
+  "Mhm." became "Hmm.", "안녕하세요" became "안녕하세요.", "," became ";", and one "이" was dropped. `Partial::revisions` counts these
+  changes. The official streaming keeps its prefix to the end instead. With `recheckStable = false`, this session does the same; its final
+  text then differs from the offline one on 3 of the 4 long clips tried.
+
+`Utterance` keeps the older approach of re-transcribing the whole segment every time.
 
 ## Demo
 
 ```bash
 demo-qwen3asr [--fp16] [--language NAME] [audio.wav]       # streams the text, then the timings
 demo-qwen3asr --fp16 --bench [audio.wav]                    # the clip cut to 1, 5 and 12 s
-demo-qwen3asr --fp16 --live 1000 [audio.wav]                # re-transcribed every 1 s of audio, as the app does
+demo-qwen3asr --fp16 --live 1000 [audio.wav]                # re-transcribed every 1 s of audio
+demo-qwen3asr --fp16 --stream 500 [audio.wav]               # real time, simulated: StreamingSession vs re-transcription
 demo-qwen3asr --verify DIR [--fp16]                         # stage-wise comparison with a reference
 ```
 
@@ -104,7 +128,8 @@ then `demo-qwen3asr --verify` in FP16 and FP32 on English and Korean clips, shor
 and three held-out clips. The log-mel, prompt ids, encoder states, audio tokens and logits of every step are compared within
 [`verify.h`](../../../models/experimental/qwen3asr/verify.h)'s limits (2x PyTorch's own error on calibration clips no case uses), and the
 generated ids must be equal in both precisions. Must-fail mutations (RoPE base, the encoder's positions, the 8 s windows) and a corrupted
-golden have to fail.
+golden have to fail. Streamed cases (`--verify DIR --stream 500`) run the clip through a `StreamingSession` and require `finish()` to
+match the golden and vAi's own offline pass: audio features bit-identical, ids equal.
 
 The official `qwen-asr` package's transformers backend attends over the whole clip unless flash-attention is in use, so past 8 s its output
 differs from the windowed attention of Hugging Face's port, which this one follows. Up to 8 s the two agree.

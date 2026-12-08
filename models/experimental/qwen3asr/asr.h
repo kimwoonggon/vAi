@@ -1,9 +1,9 @@
 /*=============================================================================
   Written by   (contributor)
   Brief        Qwen3-ASR for an app: one utterance (a VAD segment) in, its
-               transcript out a token at a time through a callback, and the
-               re-transcription of a buffer that keeps growing while the user
-               talks (each pass replaces the previous partial text).
+               transcript out a token at a time through a callback; and a
+               segment that keeps growing while the user talks, transcribed
+               incrementally (StreamingSession) or over again (Utterance).
 
     qwen3asr::Transcriber asr(net, tokenizer);
     asr.transcribe(samples, count, {}, [](const qwen3asr::Token& t) {
@@ -11,14 +11,21 @@
         return true;             // false stops the pass
     });
 
-    qwen3asr::Utterance live(asr);   // a growing VAD segment
-    live.append(chunk, n);           // as the microphone delivers
-    live.update(onToken);            // every 0.5-1 s: a new partial pass
-    live.finish(onToken);            // at the segment's end: the final pass
+    qwen3asr::StreamingSession live(asr);   // a growing VAD segment, incrementally
+    live.pushAudio(chunk, n);               // as the microphone delivers
+    live.poll(onToken);                     // an update per 0.5 s of new audio: stable
+                                            // and tentative text
+    live.finish(onToken);                   // at the segment's end: offline's result
+
+    qwen3asr::Utterance whole(asr);  // the same, re-transcribed from the start each time
+    whole.append(chunk, n);
+    whole.update(onToken);
+    whole.finish(onToken);
 
   The model answers "language <NAME><asr_text><transcript>"; a forced language
-  goes into the prompt instead and the answer is the transcript alone. Every
-  pass starts from an empty KV cache; nothing carries over between passes.
+  goes into the prompt instead and the answer is the transcript alone. A
+  transcribe() pass starts from an empty KV cache; a StreamingSession keeps what
+  the new audio did not change (see it below).
   One Transcriber per Net, one pass at a time (callbacks run on its thread).
 =============================================================================*/
 
@@ -28,6 +35,7 @@
 #include "net.h"
 #include "processing.h"
 #include "vai/utils/tokenizer.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -58,6 +66,7 @@ struct Token
     const std::string& language;   // as named so far ("English"), or the forced one
     const std::string& text;       // the transcript so far, ending on a whole character
     const std::string& delta;      // what this token added to text (may be empty)
+    size_t stableBytes = 0;        // StreamingSession: text's first bytes that are stable
 };
 
 // Return false to stop the pass early (e.g. newer audio has arrived).
@@ -309,6 +318,8 @@ public:
     }
 
 private:
+    friend class StreamingSession;
+
     Net& net_;
     const vai::utils::Tokenizer& tokenizer_;
     int asrTextId_;
@@ -384,6 +395,430 @@ private:
     Options options_;
     std::vector<float> samples_;
     uint32_t passes_ = 0;
+};
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// StreamingSession - a VAD segment transcribed while it grows, without starting over
+//
+//   qwen3asr::StreamingSession session(asr, { .asr = { .language = "" }, .stepSec = 0.5 });
+//   session.pushAudio(chunk, n);                 // as the microphone delivers
+//   const auto p = session.poll(onToken);        // runs an update once stepSec of new audio is in
+//   show(p.stableText, p.tentativeText);         // normal weight, lighter
+//   const qwen3asr::Result r = session.finish(); // at the segment's end
+//
+// Each update does only what the new audio changed:
+//   Log-mel   over the whole segment on the CPU (~2 ms per second of audio).
+//   Encoder   its attention never crosses an 8 s window, so a window followed by another
+//             is done for good: only windows whose input changed run again, normally the
+//             last one. Input is compared exactly; a louder sound later lifts the mel's
+//             floor (max - 8) and that window runs again.
+//   Decoder   the KV cache keeps the prompt's head and the finished windows' audio
+//             tokens. The last window's tokens, the prompt's tail and the text so far go
+//             in as one prefill (the text attends to the new audio, so it goes in again)
+//             that also picks the greedy token after each tentative token: the text is
+//             kept up to the first one the model would no longer generate (as speculative
+//             decoding checks a draft), and decoding goes on from there, at most
+//             maxNewTokensPerUpdate tokens.
+//
+// Stable text, as the official streaming (qwen-asr's streaming_transcribe) fixes its
+// prefix: from the unfixedUpdates-th update (its unfixed_chunk_num) on, the ids this
+// update and the last agree on, less the last rollbackTokens (its unfixed_token_num),
+// become stable. Partial updates take stable ids as they are, so stable text only grows;
+// what follows it is the greedy continuation of it.
+//
+// finish() checks every id, stable ones too, against the whole segment, and decodes on
+// from the first one the model would no longer generate: its result is transcribe()'s
+// for the segment (up to the order GPU sums run in; equal ids on the conformance clips).
+// Should that take stable text back (a near tie the end of the audio settles otherwise),
+// Partial::revisions counts it. The official streaming keeps its prefix to the end
+// instead, so its final text can differ from its offline one.
+/////////////////////////////////////////////////////////////////////////////////////////
+struct StreamingOptions
+{
+    Options asr;                          // language, context; maxNewTokens caps the transcript
+    double stepSec = 0.5;                 // poll() updates once this much new audio is in
+    uint32_t maxNewTokensPerUpdate = 32;  // a partial update's decoding (finish() decodes to the end)
+    uint32_t rollbackTokens = 5;          // the official unfixed_token_num
+    uint32_t unfixedUpdates = 2;          // the official unfixed_chunk_num
+    bool recheckStable = true;            // false: finish() keeps stable ids as the official
+                                          // streaming does: cheaper, not transcribe()'s result
+};
+
+
+struct UpdateTimings
+{
+    double audioSec = 0.0;      // the segment's length at the update
+    double melMs = 0.0;
+    double encodeMs = 0.0;
+    double prefillMs = 0.0;     // the cut-off prompt and the text so far, checked
+    double decodeMs = 0.0;      // the new tokens
+    double firstTextMs = 0.0;   // update start -> its first new transcript character (0: none)
+    double totalMs = 0.0;
+    uint32_t windowsReused = 0;    // encoder windows and their KV kept from before
+    uint32_t windowsEncoded = 0;
+    uint32_t prefillTokens = 0;
+    uint32_t checkedTokens = 0;    // text ids from the last update, checked again
+    uint32_t keptTokens = 0;       // of those, the ones the model still generates
+    uint32_t newTokens = 0;
+};
+
+
+struct Partial
+{
+    std::string language;
+    std::string stableText;      // not expected to change again
+    std::string tentativeText;   // follows stableText; may still change
+    bool updated = false;        // poll() ran an update
+    bool ended = false;          // the model ended the transcript (more audio may extend it)
+    uint32_t updates = 0;
+    uint32_t revisions = 0;      // stable text taken back, over the segment
+    UpdateTimings timings;       // the last update's
+    std::string text() const { return stableText + tentativeText; }
+};
+
+
+class StreamingSession
+{
+public:
+    // A probe, when given, receives the final update's per-stage outputs (finish()).
+    StreamingSession(Transcriber& asr, StreamingOptions options = {}, Probe* probe = nullptr)
+    : asr_(asr)
+    , net_(asr.net_)
+    , options_(std::move(options))
+    , probe_(probe)
+    , prefix_(asr.tokenizer_.encode(Transcriber::prefixText(options_.asr)))
+    , suffix_(asr.tokenizer_.encode(Transcriber::suffixText(options_.asr)))
+    {
+        if (options_.stepSec <= 0.0)
+            throw std::invalid_argument("qwen3asr::StreamingSession: stepSec must be > 0");
+    }
+
+    void pushAudio(const float* samples, size_t count) { samples_.insert(samples_.end(), samples, samples + count); }
+
+    double seconds() const { return double(samples_.size()) / kSampleRate; }
+    const Partial& last() const { return partial_; }
+
+    // Runs an update when stepSec of audio has come in since the last one; else returns
+    // the last partial with updated false. onToken sees each new token as it is generated.
+    Partial poll(const TokenCallback& onToken = {})
+    {
+        const size_t step = std::max<size_t>(1, size_t(options_.stepSec * kSampleRate));
+        if (samples_.size() < updatedAt_ + step)
+        {
+            Partial p = partial_;
+            p.updated = false;
+            return p;
+        }
+        update(false, onToken);
+        return partial_;
+    }
+
+    // The last update, over the whole segment and decoded to the end; then the session
+    // starts over empty. Same result as transcribe() over the segment.
+    Result finish(const TokenCallback& onToken = {})
+    {
+        Result result;
+        if (!samples_.empty())
+        {
+            update(true, onToken);
+            result.language = partial_.language;
+            result.text = partial_.text();
+            result.ids = hyp_;
+            if (partial_.ended)
+                result.ids.push_back(endId_);
+            result.stopped = stopped_;
+            result.timings.audioSec = partial_.timings.audioSec;
+            result.timings.melMs = partial_.timings.melMs;
+            result.timings.encodeMs = partial_.timings.encodeMs;
+            result.timings.prefillMs = partial_.timings.prefillMs;
+            result.timings.decodeMs = partial_.timings.decodeMs;
+            result.timings.firstTextMs = partial_.timings.firstTextMs;
+            result.timings.totalMs = partial_.timings.totalMs;
+            result.timings.generated = uint32_t(result.ids.size());
+        }
+        const Partial final = partial_;
+        reset();
+        partial_ = final;   // last() still tells how the final update went
+        return result;
+    }
+
+    void reset()
+    {
+        samples_.clear();
+        updatedAt_ = 0;
+        windowInputs_.clear();
+        windowFeatures_.clear();
+        windowStates_.clear();
+        prefixCached_ = false;
+        hyp_.clear();
+        lastHyp_.clear();
+        stableIds_ = 0;
+        stable_.clear();
+        partial_ = {};
+    }
+
+private:
+    Transcriber& asr_;
+    Net& net_;
+    StreamingOptions options_;
+    Probe* probe_;
+    std::vector<int> prefix_, suffix_;
+
+    std::vector<float> samples_;
+    size_t updatedAt_ = 0;   // samples at the last update
+
+    // Finished windows, whose audio tokens sit in the KV cache after the prompt's head
+    std::vector<std::vector<float>> windowInputs_;   // each one's mel chunks, to tell a change
+    std::vector<std::vector<float>> windowFeatures_, windowStates_;   // for the probe only
+    bool prefixCached_ = false;
+
+    std::vector<int> hyp_;       // the generated ids so far, without the end token
+    std::vector<int> lastHyp_;   // the last update's
+    size_t stableIds_ = 0;       // hyp_'s first ids, fixed for partial updates
+    std::string stable_;         // the transcript's start shown as stable
+    bool stopped_ = false;
+    int endId_ = 0;
+    Partial partial_;
+
+    void update(bool final, const TokenCallback& onToken)
+    {
+        using Clock = std::chrono::steady_clock;
+        auto msSince = [](Clock::time_point t0) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        };
+        const auto t0 = Clock::now();
+        UpdateTimings tm;
+        tm.audioSec = double(samples_.size()) / kSampleRate;
+        updatedAt_ = samples_.size();
+        stopped_ = false;
+
+        auto t = Clock::now();
+        Mel mel = logMel(samples_.data(), samples_.size());
+        tm.melMs = msSince(t);
+        const std::vector<Window> wins = windows(mel.frames, net_.modelCfg.windowChunks);
+
+        // The finished windows whose input is as it was keep their audio tokens' KV.
+        std::vector<std::vector<float>> inputs(wins.size());
+        size_t reuse = 0;
+        for (size_t w = 0; w < wins.size(); ++w)
+        {
+            inputs[w] = windowChunks(mel, wins[w]);
+            if (reuse == w && w + 1 < wins.size() && w < windowInputs_.size() && inputs[w] == windowInputs_[w])
+                ++reuse;
+        }
+        windowInputs_.resize(reuse);
+        windowFeatures_.resize(probe_ ? wins.size() : 0);
+        windowStates_.resize(probe_ ? wins.size() : 0);
+        tm.windowsReused = uint32_t(reuse);
+        tm.windowsEncoded = uint32_t(wins.size() - reuse);
+
+        uint32_t keep = prefixCached_ ? uint32_t(prefix_.size()) : 0;
+        for (size_t w = 0; w < reuse; ++w)
+            keep += wins[w].tokens;
+        if (prefixCached_)
+            net_.truncateCache(keep);
+        else
+            net_.resetCache();
+
+        // Encoder: the windows from the first changed one on
+        vai::Tensor audio;
+        std::vector<float> gathered;
+        uint32_t newAudioTokens = 0;
+        t = Clock::now();
+        for (size_t w = reuse; w < wins.size(); ++w)
+        {
+            const Window& win = wins[w];
+            vai::Tensor chunks = vai::Tensor({ win.chunks, 1, kNumMels, kChunkFrames }).setFloats(inputs[w]);
+            vai::Tensor features, states;
+            net_.encode(chunks, win.tokens, &features, probe_ ? &states : nullptr);
+            newAudioTokens += win.tokens;
+            if (wins.size() - reuse == 1)
+                audio = features;
+            else
+                Transcriber::append(gathered, Transcriber::toHost(features));
+            if (probe_)
+            {
+                windowFeatures_[w] = Transcriber::toHost(features);
+                windowStates_[w] = Transcriber::toHost(states);
+            }
+            if (w + 1 < wins.size())
+                windowInputs_.push_back(std::move(inputs[w]));
+        }
+        net_.sync();
+        if (wins.size() - reuse > 1)
+            audio = vai::Tensor({ newAudioTokens, net_.modelCfg.audioDim }, net_.config().oDefaultDtype).setFloats(gathered);
+        tm.encodeMs = msSince(t);
+
+        // Prefill: [the prompt's head] + changed audio + the prompt's tail + the text so far,
+        // with a greedy pick after each text id past the stable ones (all of them, finally)
+        // and after the tail.
+        t = Clock::now();
+        std::vector<int> ids = suffix_;
+        ids.insert(ids.end(), hyp_.begin(), hyp_.end());
+        const size_t from = final && options_.recheckStable ? 0 : std::min(stableIds_, hyp_.size());
+        const uint32_t checked = uint32_t(hyp_.size() - from);
+        vai::Tensor picksTensor;
+        net_.prefillPicks(prefixCached_ ? vai::Tensor{} : vai::Tensor({ uint32_t(prefix_.size()) }).setData(prefix_.data()),
+                          audio,
+                          vai::Tensor({ uint32_t(ids.size()) }).setData(ids.data()),
+                          checked + 1,
+                          &picksTensor);
+        tm.prefillTokens = (prefixCached_ ? 0 : uint32_t(prefix_.size())) + newAudioTokens + uint32_t(ids.size());
+        const uint32_t* picks = picksTensor.getData<uint32_t>();   // waits for it; picks[i] follows hyp_[from + i - 1]
+        prefixCached_ = true;
+
+        size_t kept = from;
+        while (kept < hyp_.size() && int(picks[kept - from]) == hyp_[kept])
+            ++kept;
+        int next = int(picks[kept - from]);
+        if (kept < stableIds_)
+            stableIds_ = kept;   // finish(): the offline transcript leaves the stable text here
+        if (kept < hyp_.size())
+        {
+            net_.truncateCache(net_.tokensSoFar() - uint32_t(hyp_.size() - kept));
+            hyp_.resize(kept);
+        }
+        tm.checkedTokens = checked;
+        tm.keptTokens = uint32_t(kept - from);
+        tm.prefillMs = msSince(t);
+
+        // Decoding from the first token the text so far did not have
+        t = Clock::now();
+        const size_t maxTotal = options_.asr.maxNewTokens;   // as transcribe() counts: the end token too
+        const size_t budget = final ? maxTotal : std::min<size_t>(maxTotal, hyp_.size() + options_.maxNewTokensPerUpdate);
+        bool ended = false;
+        std::string shown = partial_.text();
+        vai::Tensor token;
+        while (hyp_.size() < budget)
+        {
+            if (next == asr_.eosIds_[0] || next == asr_.eosIds_[1])
+            {
+                ended = true;
+                endId_ = next;
+                break;
+            }
+            hyp_.push_back(next);
+            ++tm.newTokens;
+
+            if (onToken)
+            {
+                const Split split = splitText(false);
+                const std::string& text = split.text;
+                const bool grew = text.compare(0, shown.size(), shown) == 0;
+                const std::string delta = grew ? text.substr(shown.size()) : std::string();
+                if (!delta.empty() && tm.firstTextMs == 0.0 && split.inTranscript)
+                    tm.firstTextMs = msSince(t0);
+                const Token tok{ next, uint32_t(hyp_.size() - 1), split.inTranscript, !grew, split.language,
+                                 text, delta, commonPrefix(stable_, text).size() };
+                shown = text;
+                if (!onToken(tok))
+                {
+                    stopped_ = true;
+                    break;
+                }
+            }
+            if (hyp_.size() == budget)
+                break;
+            token = vai::Tensor({ 1 }).setData(&next);
+            net_.decode(&token);
+            next = int(token.getData<uint32_t>()[0]);
+        }
+        tm.decodeMs = msSince(t);
+
+        // Stable: the ids this update and the last agree on, less the last rollbackTokens.
+        // Partial updates keep them as they are; only finish() checks them again, and should
+        // the offline transcript differ there, the final text takes stable text back.
+        ++partial_.updates;
+        if (final)
+            stableIds_ = hyp_.size();
+        else if (partial_.updates >= options_.unfixedUpdates)
+        {
+            size_t same = 0;
+            while (same < hyp_.size() && same < lastHyp_.size() && hyp_[same] == lastHyp_[same])
+                ++same;
+            const size_t cut = hyp_.size() > options_.rollbackTokens ? hyp_.size() - options_.rollbackTokens : 0;
+            stableIds_ = std::max(stableIds_, std::min(same, cut));
+        }
+        lastHyp_ = hyp_;
+
+        const Split split = splitText(final);
+        if (split.text.compare(0, stable_.size(), stable_) != 0)
+            ++partial_.revisions;
+        if (final)
+            stable_ = split.text;
+        else if (stableIds_ > split.textStart)
+            stable_ = commonPrefix(Transcriber::wholeCharacters(asr_.tokenizer_.decode(
+                                       std::vector<int>(hyp_.begin() + split.textStart, hyp_.begin() + stableIds_))),
+                                   split.text);
+        else
+            stable_.clear();
+
+        partial_.language = split.language;
+        partial_.stableText = stable_;
+        partial_.tentativeText = split.text.substr(stable_.size());
+        partial_.ended = ended;
+        partial_.updated = true;
+        tm.totalMs = msSince(t0);
+        partial_.timings = tm;
+
+        if (final && probe_)
+        {
+            probe_->promptIds = prefix_;
+            probe_->promptIds.insert(probe_->promptIds.end(), audioTokens(mel.frames), int(net_.modelCfg.audioTokenId));
+            probe_->promptIds.insert(probe_->promptIds.end(), suffix_.begin(), suffix_.end());
+            probe_->audioFeatures.clear();
+            probe_->encoderStates.clear();
+            for (size_t w = 0; w < wins.size(); ++w)
+            {
+                Transcriber::append(probe_->audioFeatures, windowFeatures_[w]);
+                Transcriber::append(probe_->encoderStates, windowStates_[w]);
+            }
+            probe_->mel = std::move(mel);
+        }
+    }
+
+    struct Split
+    {
+        std::string language, text;
+        bool inTranscript = false;
+        size_t textStart = 0;   // hyp_'s first transcript id
+    };
+
+    // The longest common start of a and b, ending on a whole character
+    static std::string commonPrefix(const std::string& a, const std::string& b)
+    {
+        size_t n = 0;
+        while (n < a.size() && n < b.size() && a[n] == b[n])
+            ++n;
+        return Transcriber::wholeCharacters(a.substr(0, n));
+    }
+
+    // hyp_ as the language and the transcript
+    Split splitText(bool final) const
+    {
+        Split s;
+        const auto& tok = asr_.tokenizer_;
+        size_t start = 0;
+        if (!options_.asr.language.empty())
+        {
+            s.language = options_.asr.language;
+            s.inTranscript = true;
+        }
+        else
+        {
+            const auto at = std::find(hyp_.begin(), hyp_.end(), asr_.asrTextId_);
+            s.language = Transcriber::parseLanguage(tok.decode(std::vector<int>(hyp_.begin(), at)));
+            if (at == hyp_.end())
+                return s;
+            s.inTranscript = true;
+            start = size_t(at - hyp_.begin()) + 1;
+        }
+        s.textStart = start;
+        const std::vector<int> text(hyp_.begin() + start, hyp_.end());
+        s.text = final ? tok.decode(text) : Transcriber::wholeCharacters(tok.decode(text));
+        return s;
+    }
 };
 
 
