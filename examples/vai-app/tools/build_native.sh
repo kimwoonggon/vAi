@@ -15,7 +15,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$HERE/build/native"
-TARGETS=(vai_app vai-app-cli vai-app-load-cycles vai-engine-memory-test)
+TARGETS=(vai_app vai-app-cli vai-app-load-cycles vai-engine-memory-test vai-app-meminfo-test)
 
 fail() { echo "build_native.sh: FAILED: $*" >&2; exit 1; }
 
