@@ -65,6 +65,7 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
     // Decoder
     const std::string text = "thinker.model.";
     net.embedding["weight"] = vai::Tensor(ckpt[text + "embed_tokens.weight"], wDt);
+    net.embedPrefix["weight"] = net.embedding["weight"];
     for (uint32_t i = 0; i < net.modelCfg.decoder.nBlocks; ++i)
     {
         const std::string p = text + "layers." + std::to_string(i) + ".";

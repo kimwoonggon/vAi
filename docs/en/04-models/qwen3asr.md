@@ -65,7 +65,7 @@ loadWeights<"qwen">(net);
 | decoder | Qwen3: 28 blocks, width 1024, 16 Q / 8 KV heads of 128, QK-norm, SwiGLU 3072, RoPE base 1e6, head tied to the embedding |
 
 A full chunk gives 13 audio tokens (10 ms frames, 8x down); attention runs within 8 s windows (`n_window_infer`), so the encoder
-runs once per window and each window's tokens go into the decoder's prefill as soon as they are made. The checkpoint's MRoPE has its three
+runs once per window and the whole prompt (text, every window's audio tokens, text) is one prefill forward. The checkpoint's MRoPE has its three
 positions equal for text and audio tokens, which is the plain 1D RoPE the decoder uses.
 
 ## Use from an app

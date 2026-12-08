@@ -165,21 +165,24 @@ public:
             probe->promptIds.insert(probe->promptIds.end(), suffix.begin(), suffix.end());
         }
 
-        // Prefill: the text ahead of the audio, then each window's audio tokens as the
-        // encoder makes them, the last with the text after the audio.
+        // The encoder runs per window. One window (up to 8 s) goes into the decoder as it is,
+        // on the GPU; several are gathered first, through the host (a lossless copy), so the
+        // prompt is still one prefill forward with the text around the audio.
         net_.resetCache();
         vai::Tensor nextTokenId, logits;
         vai::Tensor* wantedLogits = probe ? &logits : nullptr;
-        net_.prefill({}, vai::Tensor({ uint32_t(prefix.size()) }).setData(prefix.data()), nullptr);
-
-        const vai::Tensor suffixIds = vai::Tensor({ uint32_t(suffix.size()) }).setData(suffix.data());
-        for (size_t w = 0; w < wins.size(); ++w)
+        vai::Tensor audio;
+        std::vector<float> gathered;
+        for (const Window& win : wins)
         {
-            const Window& win = wins[w];
             t = Clock::now();
             vai::Tensor chunks = vai::Tensor({ win.chunks, 1, kNumMels, kChunkFrames }).setFloats(windowChunks(mel, win));
             vai::Tensor features, states;
             net_.encode(chunks, win.tokens, &features, probe ? &states : nullptr);
+            if (wins.size() == 1)
+                audio = features;
+            else
+                append(gathered, toHost(features));   // waits for it
             net_.sync();
             tm.encodeMs += msSince(t);
             if (probe)
@@ -187,15 +190,17 @@ public:
                 append(probe->encoderStates, toHost(states));
                 append(probe->audioFeatures, toHost(features));
             }
-
-            t = Clock::now();
-            const bool last = w + 1 == wins.size();
-            net_.prefill(features, last ? suffixIds : vai::Tensor{}, last ? &nextTokenId : nullptr,
-                         last ? wantedLogits : nullptr);
-            if (!last)
-                net_.sync();   // encode() would wait for it anyway
-            tm.prefillMs += msSince(t);
         }
+        if (wins.size() > 1)
+            audio = vai::Tensor({ tm.audioTokens, net_.modelCfg.audioDim }, net_.config().oDefaultDtype).setFloats(gathered);
+
+        t = Clock::now();
+        net_.prefill(vai::Tensor({ uint32_t(prefix.size()) }).setData(prefix.data()),
+                     audio,
+                     vai::Tensor({ uint32_t(suffix.size()) }).setData(suffix.data()),
+                     &nextTokenId,
+                     wantedLogits);
+        tm.prefillMs += msSince(t);
         if (probe)
             probe->mel = std::move(mel);
 

@@ -183,8 +183,8 @@ struct AudioEncoder : public vai::NodeGroup
 /////////////////////////////////////////////////////////////////////////////////////////
 // Net - the encoder and the decoder as two graphs in one net
 //
-// The encoder runs once per window; its audio tokens go back in as an input of the
-// decoder's prefill, in the order the windows come. A call feeds one side's inputs,
+// The encoder runs once per window; the windows' audio tokens go back in, in order, as an
+// input of the decoder's prefill, between the prompt's text before and after them. A call feeds one side's inputs,
 // so only that side runs.
 /////////////////////////////////////////////////////////////////////////////////////////
 struct Net : public vai::NeuralNet
@@ -195,8 +195,9 @@ struct Net : public vai::NeuralNet
 
     AudioEncoder encoder;
 
-    vai::node::TokenEmbedding embedding;
-    vai::node::Concat catTokens;   // [audio tokens ; text tokens], either optional
+    vai::node::TokenEmbedding embedPrefix;   // the text ahead of the audio; embedding's weights
+    vai::node::TokenEmbedding embedding;     // the text after it, and each generated token
+    vai::node::Concat catTokens;   // [prefix text ; audio tokens ; text], each optional
     DecoderTransformer decoder;
     vai::node::Linear lmHead;   // tied to the embedding
     vai::node::Argmax argmax;
@@ -216,8 +217,9 @@ struct Net : public vai::NeuralNet
           .bins = modelCfg.convBins(),
           .outDim = modelCfg.audioDim,
       })
+    , embedPrefix({ .vocabSize = modelCfg.vocabSize, .embedDim = modelCfg.decoder.embedDim })
     , embedding({ .vocabSize = modelCfg.vocabSize, .embedDim = modelCfg.decoder.embedDim })
-    , catTokens({ .allowPartialInputs = true })
+    , catTokens({ .inputCount = 3, .allowPartialInputs = true })
     , decoder({
           .base = modelCfg.decoder,
           .kvCacheSize = maxRuntimeContext,
@@ -236,8 +238,9 @@ struct Net : public vai::NeuralNet
         input("inPositions") - "positions"/encoder;
         encoder/"states" - output("encoderStates");
 
-        input("inAudio")                 - "in0"/catTokens;
-        input("inTokenIds") - embedding - "in1"/catTokens;
+        input("inPrefixIds") - embedPrefix - "in0"/catTokens;
+        input("inAudio")                   - "in1"/catTokens;
+        input("inTokenIds")  - embedding   - "in2"/catTokens;
         catTokens - decoder - lmHead - argmax - output("nextTokenId");
         lmHead - output("logits");
         // clang-format on
@@ -283,23 +286,28 @@ struct Net : public vai::NeuralNet
         (*this)({ { "inMel", chunks }, { "inPositions", positionsTensor_ } }, std::move(outputs));
     }
 
-    // One prefill piece after the cached ones: audio tokens (or none), then text ids
-    // (or none). Output: nextTokenId [1] when asked for, the greedy pick after the piece,
-    // and the logits [1, vocab] it came from. A piece without nextTokenId runs no head.
-    void prefill(const vai::Tensor& audio, const vai::Tensor& tokenIds, vai::Tensor* nextTokenId,
-                 vai::Tensor* logits = nullptr)
+    // One prefill piece after the cached ones, in one forward: text ids, audio tokens, then
+    // text ids, any of them left out (an invalid tensor). Output: nextTokenId [1] when asked
+    // for, the greedy pick after the piece, and the logits [1, vocab] it came from. A piece
+    // without nextTokenId runs no head.
+    //
+    // One forward rather than one per part: a short run of rows costs about what a long one
+    // does on some GPUs, so the prompt's head going in apart would cost a whole pass.
+    void prefill(const vai::Tensor& prefixIds, const vai::Tensor& audio, const vai::Tensor& tokenIds,
+                 vai::Tensor* nextTokenId, vai::Tensor* logits = nullptr)
     {
-        const uint32_t n = (audio.validShape() ? audio.shape()[0] : 0) + (tokenIds.validShape() ? tokenIds.shape()[0] : 0);
+        auto rows = [](const vai::Tensor& t) { return t.validShape() ? t.shape()[0] : 0u; };
+        const uint32_t n = rows(prefixIds) + rows(audio) + rows(tokenIds);
         if (n == 0)
             throw std::invalid_argument("qwen3asr::Net::prefill: an empty piece");
-        step(audio, tokenIds, n, nextTokenId, logits);
+        step(prefixIds, audio, tokenIds, n, nextTokenId, logits);
     }
 
     // Input/output: inoutTokenId [1], previous token replaced by the next token.
     void decode(vai::Tensor* inoutTokenId, vai::Tensor* logits = nullptr)
     {
         VAI_ASSERT(inoutTokenId);
-        step({}, *inoutTokenId, 1, inoutTokenId, logits);
+        step({}, {}, *inoutTokenId, 1, inoutTokenId, logits);
     }
 
     void resetCache()
@@ -316,8 +324,8 @@ private:
     vai::Tensor positionsTensor_;
 
     // The caches advance their counts on the GPU, one forward after another.
-    void step(const vai::Tensor& audio, const vai::Tensor& tokenIds, uint32_t n, vai::Tensor* nextTokenId,
-              vai::Tensor* logits)
+    void step(const vai::Tensor& prefixIds, const vai::Tensor& audio, const vai::Tensor& tokenIds, uint32_t n,
+              vai::Tensor* nextTokenId, vai::Tensor* logits)
     {
         // The cache does not check its bound on the GPU: a row past it lands in another head's.
         if (n > maxRuntimeContext - tokensSoFar_)
@@ -335,6 +343,8 @@ private:
             outputs.emplace("logits", logits);
 
         vai::TensorDict inputs;
+        if (prefixIds.validShape())
+            inputs.emplace("inPrefixIds", prefixIds);
         if (audio.validShape())
             inputs.emplace("inAudio", audio);
         if (tokenIds.validShape())
