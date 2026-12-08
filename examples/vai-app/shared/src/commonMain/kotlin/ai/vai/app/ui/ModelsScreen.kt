@@ -66,11 +66,15 @@ import kotlin.math.roundToInt
 fun ModelsScreen(vm: ModelsViewModel) {
     LaunchedEffect(Unit) { vm.refresh() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        ScreenTitle(tr("models.title")) {
+        ScreenTitle(tr("models.title"), subtitle = {
             Text(tr("models.used", mib(vm.usedBytes)) + " · " + tr("models.free", mib(vm.freeBytes)),
-                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("models_used"))
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("models_used"))
+        }) {
             IconButton(onClick = { vm.refresh() }) { Icon(Icons.Outlined.Refresh, tr("common.refresh")) }
         }
+        // The models in memory now, with Unload (across the tabs).
+        LocalResidency.current?.let { r -> if (r.residents.isNotEmpty()) ResidencySection(r) }
         Row(Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             CategoryDropdown(vm.category, { vm.selectCategory(it) }, Modifier.weight(1f))
             ModelDropdown(vm.inCategory, vm.selectedId, { vm.selectModel(it) }, tagPrefix = "models_pick",
