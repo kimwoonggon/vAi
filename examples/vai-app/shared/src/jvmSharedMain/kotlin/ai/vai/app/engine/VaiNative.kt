@@ -82,6 +82,12 @@ object VaiNative {
      */
     external fun sam3Segment(handle: Long, prompt: String, floor: Float): FloatArray
 
+    /**
+     * The same with exemplar boxes: boxes x0, y0, x1, y1 per box (image pixels), labels 1
+     * positive / 0 negative; prompt may be empty when boxes are given. Packed as sam3Segment.
+     */
+    external fun sam3SegmentExemplars(handle: Long, prompt: String, boxes: FloatArray, labels: IntArray, floor: Float): FloatArray
+
     /** K, maskSize, objectScore, ms, iou[K], logits[K * maskSize^2]; box / maskInput may be null. */
     external fun sam3Click(handle: Long, points: FloatArray, labels: IntArray, box: FloatArray?,
                            multimask: Boolean, maskInput: FloatArray?): FloatArray

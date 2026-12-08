@@ -22,6 +22,9 @@ import java.io.File
  *   segment     sam3Segment(prompt, FLOOR)       Detector::segment: score = sigmoid(logit) x
  *                                                sigmoid(presence), box = xyxy pixels,
  *                                                mask = sigmoid(logits) at 288 x 288
+ *   segment     sam3SegmentExemplars(prompt, boxes, labels, FLOOR)   the same with
+ *               (exemplars)                      exemplar boxes (the geometry encoder); the
+ *                                                prompt may be blank
  * Every query above FLOOR comes back, so the confidence and mask-threshold sliders keep
  * re-filtering on the host (Detector::results would binarize at full size per call). Calls
  * block: the view-model makes them on the engine thread.
@@ -77,6 +80,20 @@ class NativeSam3Backend(private val modelDir: String, private val fp16Default: B
     override fun segment(prompt: String): SegResult {
         check(handle != 0L && width > 0) { "SAM 3.1: no image set" }
         return Sam3Packed.parse(VaiNative.sam3Segment(handle, prompt, FLOOR), width, height, prompt, name)
+    }
+
+    override val supportsExemplars get() = true
+
+    override fun segment(prompt: String, exemplars: List<Exemplar>): SegResult {
+        if (exemplars.isEmpty()) return segment(prompt)
+        check(handle != 0L && width > 0) { "SAM 3.1: no image set" }
+        val boxes = FloatArray(exemplars.size * 4) {
+            val b = exemplars[it / 4].box
+            when (it % 4) { 0 -> b.x0; 1 -> b.y0; 2 -> b.x1; else -> b.y1 }
+        }
+        val labels = IntArray(exemplars.size) { if (exemplars[it].positive) 1 else 0 }
+        val text = prompt.trim()
+        return Sam3Packed.parse(VaiNative.sam3SegmentExemplars(handle, text, boxes, labels, FLOOR), width, height, text, name)
     }
 
     override val supportsClicks get() = true

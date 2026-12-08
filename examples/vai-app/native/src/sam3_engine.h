@@ -14,6 +14,11 @@
                              filter on the host without running the model again
                              (sam3::postProcess's rule: score > t, bilinear on
                              probabilities, > mask threshold).
+                             With exemplar boxes (positive: "more like this",
+                             negative: "not this"), with the text or alone (an
+                             empty text reads "visual", as Sam3Processor sets it):
+                             the same concept search, conditioned on the boxes
+                             (Sam3Model's geometry encoder).
                  click       points (tap = positive, long-press = negative) and /
                              or a box on the same cached image: the interactive
                              head (Detector::click). K masks (3 multimask, else
@@ -74,6 +79,11 @@ public:
                                 const std::function<void(const std::string&)>& onStage) = 0;
     virtual void setImageFile(const std::string& path) = 0;   // decoded by vAi (tools, tests)
     virtual Sam3Result segment(const std::string& prompt, float floor) = 0;
+    // The concept with exemplar boxes: boxes [x0, y0, x1, y1, ...] image pixels, labels [n]
+    // (1 positive, 0 negative). prompt may be empty when boxes are given; no boxes: segment().
+    virtual Sam3Result segment(const std::string& prompt, const std::vector<float>& boxes,
+                               const std::vector<int>& labels, float floor) = 0;
+    virtual bool hasExemplars() const = 0;   // the checkpoint carries the geometry encoder
     // points [x0, y0, x1, y1, ...] image pixels, labels [n] (1 positive, 0 negative); box
     // x0, y0, x1, y1 or nullptr; maskInput: a previous click's logits (one plane) or nullptr.
     virtual Sam3Click click(const std::vector<float>& points, const std::vector<int>& labels, const float* box,

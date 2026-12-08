@@ -32,6 +32,10 @@
                  sam3Segment(handle, prompt, floor)  float[]: presence, maskSize, n, promptMs, then
                                                      n x (query, score, x0, y0, x1, y1), then
                                                      n x maskSize^2 probabilities; score >= floor
+                 sam3SegmentExemplars(handle, prompt, boxes, labels, floor)
+                                                     the same with exemplar boxes (x0, y0, x1,
+                                                     y1 per box, labels 1 positive / 0
+                                                     negative); prompt may be empty
                  stop(on)                            asks a running load / generation to
                                                      stop at its next token / phase
 
@@ -821,31 +825,62 @@ extern "C"
         }
     }
 
+    // sam3Segment's packing: presence, maskSize, n, promptMs, n x (query, score, box), n masks.
+    static jfloatArray packSam3Result(JNIEnv* env, const Sam3Result& r)
+    {
+        const size_t n = r.instances.size();
+        std::vector<float> packed;
+        packed.reserve(4 + n * 6 + r.masks.size());
+        packed.insert(packed.end(), { r.presence, float(r.maskSize), float(n), float(r.promptMs) });
+        for (const auto& inst : r.instances)
+            packed.insert(packed.end(),
+                          { float(inst.query), inst.score, inst.box[0], inst.box[1], inst.box[2], inst.box[3] });
+        packed.insert(packed.end(), r.masks.begin(), r.masks.end());
+        jfloatArray out = env->NewFloatArray(jsize(packed.size()));
+        env->SetFloatArrayRegion(out, 0, jsize(packed.size()), packed.data());
+        return out;
+    }
+
+    static Sam3Engine* sam3Engine(jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gSam3Engines.find(handle);
+        if (it == gSam3Engines.end())
+            throw std::runtime_error("no SAM 3.1 engine " + std::to_string(handle));
+        return it->second.get();
+    }
+
     JNIEXPORT jfloatArray JNICALL Java_ai_vai_app_engine_VaiNative_sam3Segment(
         JNIEnv* env, jobject, jlong handle, jstring jPrompt, jfloat floor)
     {
         try
         {
-            Sam3Engine* engine = nullptr;
-            {
-                std::lock_guard lock(gEnginesMutex);
-                auto it = gSam3Engines.find(handle);
-                if (it == gSam3Engines.end())
-                    throw std::runtime_error("no SAM 3.1 engine " + std::to_string(handle));
-                engine = it->second.get();
-            }
-            const Sam3Result r = engine->segment(toString(env, jPrompt), floor);
-            const size_t n = r.instances.size();
-            std::vector<float> packed;
-            packed.reserve(4 + n * 6 + r.masks.size());
-            packed.insert(packed.end(), { r.presence, float(r.maskSize), float(n), float(r.promptMs) });
-            for (const auto& inst : r.instances)
-                packed.insert(packed.end(),
-                              { float(inst.query), inst.score, inst.box[0], inst.box[1], inst.box[2], inst.box[3] });
-            packed.insert(packed.end(), r.masks.begin(), r.masks.end());
-            jfloatArray out = env->NewFloatArray(jsize(packed.size()));
-            env->SetFloatArrayRegion(out, 0, jsize(packed.size()), packed.data());
-            return out;
+            return packSam3Result(env, sam3Engine(handle)->segment(toString(env, jPrompt), floor));
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
+    }
+
+    JNIEXPORT jfloatArray JNICALL Java_ai_vai_app_engine_VaiNative_sam3SegmentExemplars(
+        JNIEnv* env, jobject, jlong handle, jstring jPrompt, jfloatArray jBoxes, jintArray jLabels, jfloat floor)
+    {
+        try
+        {
+            Sam3Engine* engine = sam3Engine(handle);
+            std::vector<float> boxes(jBoxes ? size_t(env->GetArrayLength(jBoxes)) : 0);
+            if (jBoxes)
+                env->GetFloatArrayRegion(jBoxes, 0, jsize(boxes.size()), boxes.data());
+            std::vector<int> labels(jLabels ? size_t(env->GetArrayLength(jLabels)) : 0);
+            if (jLabels)
+                env->GetIntArrayRegion(jLabels, 0, jsize(labels.size()), reinterpret_cast<jint*>(labels.data()));
+            if (boxes.size() != labels.size() * 4)
+                throw std::invalid_argument("sam3SegmentExemplars: boxes are x0, y0, x1, y1, one label each");
+            if (!labels.empty() && !engine->hasExemplars())
+                throw std::runtime_error("this SAM 3.1 checkpoint has no geometry encoder: prepare it again");
+            return packSam3Result(env, engine->segment(toString(env, jPrompt), boxes, labels, floor));
         }
         catch (const std::exception& e)
         {

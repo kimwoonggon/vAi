@@ -55,6 +55,11 @@ class InstalledSam3Backend(
 
     override fun segment(prompt: String): SegResult = encodedBackend().segment(prompt)
 
+    override val supportsExemplars get() = current?.supportsExemplars ?: false
+
+    override fun segment(prompt: String, exemplars: List<Exemplar>): SegResult =
+        encodedBackend().segment(prompt, exemplars)
+
     override val supportsClicks get() = current?.supportsClicks ?: false
 
     override fun click(points: List<ClickPoint>, box: Box?, multimask: Boolean, maskInput: FloatArray?): ClickResult =

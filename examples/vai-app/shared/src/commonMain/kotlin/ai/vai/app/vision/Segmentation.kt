@@ -53,6 +53,13 @@ data class SegResult(
     val millis: Double,
 )
 
+/**
+ * An exemplar box for the concept search (SAM 3's PCS): positive "more like this", negative
+ * "not this". Alone or with the text prompt; image pixels. (Points are not a concept prompt:
+ * they go to [SegmentationBackend.click].)
+ */
+data class Exemplar(val box: Box, val positive: Boolean)
+
 /** A click on the image: a tap is positive (the object), a long-press negative (not it). Image pixels. */
 data class ClickPoint(val x: Float, val y: Float, val positive: Boolean)
 
@@ -111,6 +118,16 @@ interface SegmentationBackend {
 
     /** Runs the text concept on the current image. Blocking. */
     fun segment(prompt: String): SegResult
+
+    /** True when [segment] takes [Exemplar] boxes (SAM 3's geometry encoder). */
+    val supportsExemplars: Boolean get() = false
+
+    /**
+     * The concept with exemplar boxes, with the text or alone ([prompt] may be blank when
+     * [exemplars] is not empty). No exemplars: [segment] (prompt). Blocking.
+     */
+    fun segment(prompt: String, exemplars: List<Exemplar>): SegResult =
+        if (exemplars.isEmpty()) segment(prompt) else throw UnsupportedOperationException("$name takes no exemplar boxes")
 
     /** True when [click] works (SAM 3.1's interactive head). */
     val supportsClicks: Boolean get() = false

@@ -76,10 +76,13 @@ public:
         imageMs = msFrom(t0);
     }
 
-    Sam3Result segment(const std::string& prompt, float floor) override
+    Sam3Result segment(const std::string& prompt, float floor) override { return segment(prompt, {}, {}, floor); }
+
+    Sam3Result segment(const std::string& prompt, const std::vector<float>& boxes, const std::vector<int>& labels,
+                       float floor) override
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const sam3::Segmentation seg = detector_.segment(tokenizer_, prompt);
+        const sam3::Segmentation seg = detector_.segment(tokenizer_, prompt, boxes, labels);
         Sam3Result r;
         r.presence = seg.presence;
         r.maskSize = seg.maskSize;
@@ -120,6 +123,7 @@ public:
     }
 
     bool hasClickHead() const override { return detector_.hasClickHead(); }
+    bool hasExemplars() const override { return detector_.hasGeometry(); }
 
 private:
     vai::utils::Tokenizer tokenizer_;
