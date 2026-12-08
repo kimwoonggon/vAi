@@ -3,8 +3,8 @@
   Test         Text mode's example boxes (no GPU: a recording stand-in for
                the backend): a drag adds a box of the chosen polarity
                (normalized, clamped, tiny drags dropped), a tap selects the
-               last-drawn box under it, ✕ / ↶ / Back take one away with a
-               one-level restore, clear, a new photo clears them; Segment hands segment(prompt, exemplars) the boxes in
+               last-drawn box under it, ✕ / ↶ / Back take one away (the
+               photo's history), clear, a new photo clears them; Segment hands segment(prompt, exemplars) the boxes in
                image pixels with their labels, with the text, alone (blank
                prompt) or not at all; without exemplar support nothing goes.
 =============================================================================*/
@@ -40,7 +40,8 @@ class RecordingExemplarBackend(override val supportsExemplars: Boolean = true) :
     override val isReal = false
     override val unavailableReason: String? = null
     override val supportsClicks get() = true
-    override fun setImage(image: RgbImage) = stub.setImage(image)
+    @Volatile var encodes = 0
+    override fun setImage(image: RgbImage) { encodes++; stub.setImage(image) }
     override fun segment(prompt: String): SegResult { calls += prompt to null; return stub.segment(prompt) }
     override fun segment(prompt: String, exemplars: List<Exemplar>): SegResult {
         calls += prompt to exemplars
@@ -108,28 +109,169 @@ class VisionExemplarTest {
             onUi {
                 assertFalse(vm.backUndoes, "nothing drawn: Back leaves the tab")
                 vm.addExemplar(a); vm.addExemplar(b); vm.exemplarPositive = false; vm.addExemplar(c)
-                // ↶ / Back: the last box, one per press; each removal is counted (the snackbar).
+                // ↶ / Back: one step per press; the snackbar is told (its action: the step again).
                 assertTrue(vm.backUndoes)
                 assertTrue(vm.back())
                 assertEquals(listOf(a, b), vm.exemplars.map { it.box })
-                assertEquals(1, vm.exemplarRemovals)
-                // Restore puts it back; only one level.
-                assertTrue(vm.restoreExemplar())
+                assertEquals("boxUndone", vm.notice!!.kind)
+                assertTrue(vm.noticeAction(vm.notice!!))
                 assertEquals(listOf(a, b, c), vm.exemplars.map { it.box })
                 assertFalse(vm.exemplars.last().positive)
-                assertFalse(vm.restoreExemplar())
-                // Its ✕: a box from the middle, restored at its place.
+                // Its ✕: a box from the middle; Undo puts it back at its place.
                 vm.deleteExemplar(0)
                 assertEquals(listOf(b, c), vm.exemplars.map { it.box })
-                vm.restoreExemplar()
+                assertEquals("boxDeleted", vm.notice!!.kind)
+                vm.noticeAction(vm.notice!!)
                 assertEquals(listOf(a, b, c), vm.exemplars.map { it.box })
+                // Clear all is one step, offered back.
+                vm.clearExemplars()
+                assertTrue(vm.exemplars.isEmpty())
+                vm.noticeAction(vm.notice!!)
+                assertEquals(listOf(a, b, c), vm.exemplars.map { it.box })
+                // Back walks every step: three boxes drawn, then nothing.
                 assertTrue(vm.undoExemplar()); assertTrue(vm.undoExemplar()); assertTrue(vm.back())
                 assertTrue(vm.exemplars.isEmpty())
-                assertFalse(vm.back(), "no box left: Back falls through to the tabs")
-                assertFalse(vm.undoExemplar())
-                // Clear all is not offered back.
-                vm.addExemplar(a); vm.clearExemplars()
-                assertFalse(vm.restoreExemplar())
+                assertFalse(vm.back(), "nothing left: Back falls through to the tabs")
+                // ↷ walks forward again; a new step drops what ↷ had.
+                assertTrue(vm.redo()); assertTrue(vm.redo())
+                assertEquals(listOf(a, b), vm.exemplars.map { it.box })
+                vm.addExemplar(c)
+                assertFalse(vm.redo())
+            }
+        }
+    }
+
+    @Test
+    fun historyKeepsThirtyStepsAcrossModes() {
+        withVm(RecordingExemplarBackend()) { vm, onUi ->
+            vm.openImage("/a.png").join()
+            onUi { repeat(40) { vm.addExemplar(Box(it.toFloat(), 0f, it + 50f, 50f)) } }
+            assertEquals(VisionViewModel.HISTORY, vm.undoDepth)
+            assertTrue(VisionViewModel.HISTORY >= 20)
+            onUi {
+                repeat(VisionViewModel.HISTORY) { assertTrue(vm.undo()) }
+                assertFalse(vm.undo())
+                assertEquals(10, vm.exemplars.size, "the oldest steps fell off")
+                // A step in Click mode after one in Text mode: undo switches back to the mode of the step.
+                vm.changeInputMode(ai.vai.app.vision.InputMode.Click)
+                vm.addPoint(50f, 50f, true)
+            }
+            until { !vm.clicking && vm.result != null }
+            onUi {
+                vm.changeInputMode(ai.vai.app.vision.InputMode.Text)
+                vm.addExemplar(Box(5f, 5f, 90f, 90f))
+                assertTrue(vm.undo()); assertEquals(10, vm.exemplars.size)
+                assertTrue(vm.undo())
+                assertEquals(ai.vai.app.vision.InputMode.Click, vm.inputMode)
+                assertTrue(vm.points.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun clickHistoryCoversKeepCandidateAndClear() {
+        val backend = RecordingExemplarBackend()
+        withVm(backend) { vm, onUi ->
+            vm.openImage("/a.png").join()
+            onUi { vm.changeInputMode(ai.vai.app.vision.InputMode.Click); vm.addPoint(50f, 50f, true) }
+            until { !vm.clicking && vm.clickResult != null }
+            val first = vm.clickResult!!
+            onUi {
+                val k = (vm.candidate + 1) % first.iou.size
+                vm.pickCandidate(k)
+                assertEquals(k, vm.candidate)
+                vm.keepObject()
+                assertEquals(1, vm.kept.size)
+                assertTrue(vm.points.isEmpty())
+            }
+            onUi { vm.addPoint(200f, 150f, true) }
+            until { !vm.clicking && vm.clickResult != null }
+            val runs = vm.clickRuns
+            onUi {
+                // ✕: points and kept objects go, as one step; its Undo brings them back without a model call.
+                vm.clearClicks()
+                assertTrue(vm.points.isEmpty() && vm.kept.isEmpty() && vm.result == null)
+                assertEquals("cleared", vm.notice!!.kind)
+                vm.noticeAction(vm.notice!!)
+                assertEquals(1, vm.points.size); assertEquals(1, vm.kept.size)
+                assertTrue(vm.result!!.instances.size == 2)
+                // Back: the second point, the keep (the first object is current again, its candidate too), the candidate, the point.
+                assertTrue(vm.back()); assertTrue(vm.points.isEmpty()); assertEquals(1, vm.kept.size)
+                assertTrue(vm.back()); assertTrue(vm.kept.isEmpty()); assertEquals(1, vm.points.size)
+                assertTrue(vm.clickResult === first)
+                assertTrue(vm.back()); assertEquals(first.best, vm.candidate)
+                assertTrue(vm.back()); assertTrue(vm.points.isEmpty() && vm.result == null)
+                assertFalse(vm.back())
+            }
+            until { !vm.clicking }
+            assertEquals(runs, vm.clickRuns, "every step restored its own mask")
+        }
+    }
+
+    @Test
+    fun closeAndReplaceAreUndoneWithEverything() {
+        val backend = RecordingExemplarBackend()
+        withVm(backend) { vm, onUi ->
+            vm.openImage("/a.png").join()
+            onUi { vm.prompt = "dog"; vm.addExemplar(Box(10f, 10f, 90f, 90f)); vm.run() }
+            until { vm.result != null && !vm.busy }
+            val textResult = vm.result!!
+            onUi { vm.changeInputMode(ai.vai.app.vision.InputMode.Click); vm.addPoint(50f, 50f, true) }
+            until { !vm.clicking && vm.clickResult != null }
+            val clickResult = vm.result!!; val encodes = backend.encodes
+            onUi { vm.closeImage() }
+            assertNull(vm.image)
+            assertEquals("photoClosed", vm.notice!!.kind)
+            onUi { vm.noticeAction(vm.notice!!) }
+            until { vm.image != null && !vm.busy }
+            assertEquals("/a.png", vm.imagePath)
+            assertEquals(ai.vai.app.vision.InputMode.Click, vm.inputMode)
+            assertEquals(clickResult.instances.map { it.score }, vm.result!!.instances.map { it.score })
+            assertEquals(1, vm.points.size); assertEquals(1, vm.exemplars.size); assertEquals("dog", vm.prompt)
+            onUi { vm.changeInputMode(ai.vai.app.vision.InputMode.Text) }
+            assertTrue(vm.result === textResult)
+            onUi { vm.changeInputMode(ai.vai.app.vision.InputMode.Click) }
+            assertEquals(encodes, backend.encodes, "the engine still had it: no encode")
+            assertEquals(2, vm.undoDepth, "its history came back too (the box, the point)")
+            // Replaced by another photo: Undo brings it back, encoded again (the engine has the other one).
+            vm.openImage("/b.png").join()
+            assertEquals("photoReplaced", vm.notice!!.kind)
+            assertTrue(vm.points.isEmpty() && vm.result == null && vm.undoDepth == 0)
+            val afterB = backend.encodes
+            onUi { vm.noticeAction(vm.notice!!) }
+            until { vm.imagePath == "/a.png" && !vm.busy }
+            assertEquals(clickResult.instances.map { it.score }, vm.result!!.instances.map { it.score })
+            assertEquals(afterB + 1, backend.encodes)
+            // A click right after uses the restored photo.
+            onUi { vm.addPoint(100f, 100f, true) }
+            until { !vm.clicking && vm.points.size == 2 && vm.clickResult != null }
+        }
+    }
+
+    @Test
+    fun recentKeepsTheLastFivePhotos() {
+        val backend = RecordingExemplarBackend()
+        val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val uiThread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val ui = CoroutineScope(SupervisorJob() + uiThread)
+        val paths = (1..7).map { "/p$it.png" }
+        val io = MemoryVisionIo(paths.associateWith { MemoryVisionIo.gradient(100 + it.length, 80) })
+        val vm = VisionViewModel(backend, io, ui, worker, previewMax = 64)
+        runBlocking {
+            try {
+                for (p in paths) {
+                    vm.openImage(p).join()
+                    withContext(uiThread) { vm.addExemplar(Box(1f, 1f, 30f, 30f)) }
+                }
+                assertEquals(listOf("/p6.png", "/p5.png", "/p4.png", "/p3.png", "/p2.png"), vm.recent.map { it.path })
+                assertTrue(vm.recent[0].image != null && vm.recent.drop(1).all { it.image == null }, "only the last keeps its pixels")
+                withContext(uiThread) { vm.openRecent(2) }!!.join()
+                assertEquals("/p4.png", vm.imagePath)
+                assertEquals(1, vm.exemplars.size)
+                assertEquals("/p7.png", vm.recent[0].path, "the photo left is first now")
+                assertFalse(vm.recent.any { it.path == "/p4.png" })
+            } finally {
+                worker.close(); uiThread.close()
             }
         }
     }

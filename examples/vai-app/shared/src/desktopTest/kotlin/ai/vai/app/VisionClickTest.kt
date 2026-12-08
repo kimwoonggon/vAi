@@ -102,22 +102,33 @@ class VisionClickTest {
             with(backend.calls[1]) { assertEquals(2, points.size); assertTrue(!multimask && refined) }
             assertEquals(1, vm.clickResult!!.iou.size)
 
-            // Undo: re-runs on the first point alone, not refined by a mask that point no longer made.
+            // Undo: the step before comes back as it was (its mask, its candidate), with no model call.
+            val oneCall = backend.calls.size
             onUi { vm.undoClick() }
             idle()
-            with(backend.calls[2]) { assertEquals(1, points.size); assertTrue(multimask && !refined) }
-            onUi { vm.undoClick() }
+            assertEquals(1, vm.points.size)
+            assertEquals(3, vm.clickResult!!.iou.size)
+            assertEquals(2, vm.candidate)
+            assertEquals(oneCall, backend.calls.size, "a restored step runs nothing")
+            onUi { vm.undoClick() }   // the candidate pick
+            assertEquals(vm.clickResult!!.best, vm.candidate)
+            onUi { vm.undoClick() }   // the first point
             assertNull(vm.result, "nothing placed: nothing shown")
-            assertEquals(3, backend.calls.size)
+            // ↷: the point again, its mask kept with the step.
+            onUi { vm.redo() }
+            idle()
+            assertEquals(oneCall, backend.calls.size, "its mask was kept")
+            onUi { vm.undoClick() }
+            assertNull(vm.result)
 
             // Rapid input while a call runs: one more call with all of it, only its answer shown.
             backend.gate = CountDownLatch(1)
             onUi { vm.addPoint(50f, 50f, true) }
-            assertTrue(backend.entered.tryAcquire(4, 5, TimeUnit.SECONDS))   // the 4 calls so far
+            assertTrue(backend.entered.tryAcquire(3, 5, TimeUnit.SECONDS))   // the 3 calls so far
             onUi { repeat(5) { vm.addPoint(60f + it * 10, 60f, true) } }
             backend.gate.countDown()
             idle()
-            assertEquals(5, backend.calls.size, "6 rapid points: 2 calls")
+            assertEquals(4, backend.calls.size, "6 rapid points: 2 calls")
             assertEquals(6, backend.calls.last().points.size)
             assertEquals(1, vm.clickResult!!.iou.size)
 

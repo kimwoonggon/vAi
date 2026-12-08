@@ -152,6 +152,9 @@ class VisionViewModel(
         private set
     /** The current object's points, in image pixels, in the order placed. */
     val points = mutableStateListOf<ClickPoint>()
+    /** View mode: only the masks on the photo, no markers / boxes / labels, and taps place nothing. */
+    var viewOnly by mutableStateOf(false)
+
     /** The tool the click mode's selector has on (kept across photos). */
     var clickTool by mutableStateOf(ClickTool.Positive)
     var clickBox by mutableStateOf<Box?>(null)
@@ -325,13 +328,18 @@ class VisionViewModel(
 
     fun closeImage() {
         cancel()
+        val had = image != null
+        saveSession()
+        // The engine keeps the photo's features: Undo right after needs no encode (encodedImage stays).
         image = null; preview = null; imagePath = null; overlay = null
-        result = null; stashed = null; timings = null; encodedImage = null
+        result = null; stashed = null; timings = null
         resetClicks(keepObjects = false)
-        clearExemplars()
+        exemplars.clear(); selectedExemplar = null
+        clearHistory()
         hidden.clear()
         recompute()
         status = null; error = null
+        if (had) notify("photoClosed")
     }
 
     fun openImage(path: String): Job = scope.launch {
@@ -340,13 +348,17 @@ class VisionViewModel(
         busy = true
         try {
             val img = withContext(worker) { io.loadImage(path) }
+            val replaced = image != null
+            if (replaced) saveSession()
             imagePath = path
             image = img
             preview = downscale(img, previewMax)
             result = null
             stashed = null
             resetClicks(keepObjects = false)
-            clearExemplars()
+            exemplars.clear(); selectedExemplar = null
+            clearHistory()
+            if (replaced) notify("photoReplaced")
             hidden.clear()
             recompute()
             // Not installed or not loaded: only shown; encoded once the model is loaded (the tab says so).
@@ -383,8 +395,8 @@ class VisionViewModel(
         if (needModel()) return null
         busy = true
         error = null
-        return scope.launch {
-            singleJob = coroutineContext[Job]
+        // Started after singleJob is set: a cancel right after run() finds the job.
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 if (encodedImage !== img) encode(img)
                 stage = "prompt"
@@ -413,6 +425,9 @@ class VisionViewModel(
                 stage = null
             }
         }
+        singleJob = job
+        job.start()
+        return job
     }
 
     fun changeConfidence(v: Float) {
@@ -505,6 +520,7 @@ class VisionViewModel(
         val img = image ?: return false
         val box = PostProcess.clamp(Box(minOf(b.x0, b.x1), minOf(b.y0, b.y1), maxOf(b.x0, b.x1), maxOf(b.y0, b.y1)), img.width, img.height)
         if (box.width < 2f || box.height < 2f) return false
+        record("exemplar")
         exemplars += Exemplar(box, exemplarPositive)
         selectedExemplar = null
         return true
@@ -517,54 +533,217 @@ class VisionViewModel(
         return i
     }
 
-    /** The last box taken away (index, box), for one level of restore; null: none. */
-    private var removedExemplar: Pair<Int, Exemplar>? = null
-
-    /** Counts box removals by undo, Back or ✕: the UI offers "restore" on each. */
-    var exemplarRemovals by mutableStateOf(0)
-        private set
-
-    /** Deletes box [i] (its ✕); it can be restored once. */
+    /** Deletes box [i] (its ✕): a step of the history, offered back at once. */
     fun deleteExemplar(i: Int) {
         if (i !in exemplars.indices) return
-        removedExemplar = i to exemplars.removeAt(i)
+        record("delete")
+        exemplars.removeAt(i)
         selectedExemplar = null
-        exemplarRemovals++
+        notify("boxDeleted")
     }
 
-    /** Takes back the last-drawn box (↶ or Back); false when there is none. */
-    fun undoExemplar(): Boolean {
-        if (exemplars.isEmpty()) return false
-        deleteExemplar(exemplars.lastIndex)
-        return true
-    }
+    /** Takes back the last step (↶): kept for the box row; the same history as [undo]. */
+    fun undoExemplar(): Boolean = undo()
 
-    /** Puts the last removed box back where it was. */
-    fun restoreExemplar(): Boolean {
-        val (i, e) = removedExemplar ?: return false
-        exemplars.add(i.coerceIn(0, exemplars.size), e)
-        removedExemplar = null
-        return true
-    }
-
+    /** ✕ in Text mode: every box, as one step (offered back at once). */
     fun clearExemplars() {
+        if (exemplars.isEmpty()) return
+        record("clear")
         exemplars.clear()
         selectedExemplar = null
-        removedExemplar = null
+        notify("cleared")
     }
 
-    /** True when system Back has something to take back on this photo (a box, a point). */
-    val backUndoes: Boolean
-        get() = mode == VisionMode.Single && image != null && when (inputMode) {
-            InputMode.Text -> exemplars.isNotEmpty()
-            InputMode.Click -> points.isNotEmpty() || clickBox != null
-        }
+    // ---- the photo's input history: ↶ / Back / ↷, and the snackbar ----------------------------
 
-    /** System Back on the photo: the last box (Text) or the last point / box (Click); false: nothing to take back. */
-    fun back(): Boolean {
-        if (!backUndoes) return false
-        if (inputMode == InputMode.Text) undoExemplar() else undoClick()
+    /** The input on the photo at one step: restoring it needs no model call when [clickFor] matches. */
+    data class InputState(
+        val inputMode: InputMode,
+        val points: List<ClickPoint>,
+        val clickBox: Box?,
+        val inputs: List<Char>,
+        val clickResult: ClickResult?,
+        /** The points and box [clickResult] was computed for (null: none / unknown). */
+        val clickFor: Pair<List<ClickPoint>, Box?>?,
+        val candidate: Int,
+        val kept: List<SegInstance>,
+        val exemplars: List<Exemplar>,
+    )
+
+    private class Step(val kind: String, val state: InputState)
+
+    private var undoSteps = ArrayDeque<Step>()
+    private var redoSteps = ArrayDeque<Step>()
+
+    /** Steps that ↶ / Back can take back, and ↷ redo (observable). */
+    var undoDepth by mutableStateOf(0)
+        private set
+    var redoDepth by mutableStateOf(0)
+        private set
+
+    private var clickFor: Pair<List<ClickPoint>, Box?>? = null
+
+    private fun captureInput() = InputState(inputMode, points.toList(), clickBox, inputs.toList(), clickResult, clickFor,
+        candidate, kept.toList(), exemplars.toList())
+
+    private fun syncDepth() { undoDepth = undoSteps.size; redoDepth = redoSteps.size }
+
+    /** Before an input changes: the state as it is, for ↶ (a new step drops ↷). */
+    private fun record(kind: String) {
+        undoSteps.addLast(Step(kind, captureInput()))
+        while (undoSteps.size > HISTORY) undoSteps.removeFirst()
+        redoSteps.clear()
+        syncDepth()
+    }
+
+    private fun applyInput(st: InputState) {
+        if (st.inputMode != inputMode) changeInputMode(st.inputMode)
+        points.clear(); points.addAll(st.points)
+        clickBox = st.clickBox
+        inputs.clear(); inputs.addAll(st.inputs)
+        kept.clear(); kept.addAll(st.kept)
+        exemplars.clear(); exemplars.addAll(st.exemplars)
+        selectedExemplar = null
+        refineNext = false
+        val current = st.points to st.clickBox
+        if (st.clickResult != null && st.clickFor == current) {
+            clickResult = st.clickResult; clickFor = st.clickFor; candidate = st.candidate
+        } else {
+            clickResult = null; clickFor = null; candidate = 0
+        }
+        showClicks()
+        // A step whose mask was still on its way: computed again (no refinement).
+        if (clickResult == null && (points.isNotEmpty() || clickBox != null)) requestClick()
+    }
+
+    /** ↶ / Back: the step before (switching to its input mode when it was the other one). */
+    fun undo(): Boolean = undo(announce = true)
+
+    private fun undo(announce: Boolean): Boolean {
+        val step = undoSteps.removeLastOrNull() ?: return false
+        redoSteps.addLast(Step(step.kind, captureInput()))
+        applyInput(step.state)
+        syncDepth()
+        if (announce) notify(if (step.kind == "exemplar") "boxUndone" else "undone")
         return true
+    }
+
+    /** ↷: the step ↶ took back. */
+    fun redo(): Boolean {
+        val step = redoSteps.removeLastOrNull() ?: return false
+        undoSteps.addLast(Step(step.kind, captureInput()))
+        applyInput(step.state)
+        syncDepth()
+        return true
+    }
+
+    private fun clearHistory() {
+        undoSteps.clear(); redoSteps.clear(); syncDepth()
+    }
+
+    /** True when system Back has a step to take back on this photo. */
+    val backUndoes: Boolean
+        get() = mode == VisionMode.Single && image != null && undoDepth > 0
+
+    /** System Back on the photo: one step back; false: nothing (the tab history goes next). */
+    fun back(): Boolean = backUndoes && undo()
+
+    /** What just happened that can be taken back (the snackbar); [seq] tells repeats apart. */
+    data class Notice(val kind: String, val seq: Int)
+
+    var notice by mutableStateOf<Notice?>(null)
+        private set
+    private var noticeSeq = 0
+
+    private fun notify(kind: String) { notice = Notice(kind, ++noticeSeq) }
+
+    /** The snackbar's action: redo what ↶ took, undo a clear / delete, or bring the photo back. */
+    fun noticeAction(n: Notice): Boolean = when (n.kind) {
+        "undone", "boxUndone" -> redo()
+        "cleared", "boxDeleted" -> undo(announce = false)
+        "photoClosed", "photoReplaced" -> { restorePhoto(); true }
+        else -> false
+    }
+
+    // ---- photos left behind: Undo after close / replace, and the recent list -------------------
+
+    /** A photo with everything on it, kept for this session only (memory; nothing written). */
+    class PhotoSession(
+        val path: String,
+        /** The decoded photo: kept for the last one left (restored without reloading). */
+        val image: RgbImage?,
+        val preview: RgbImage,
+        val prompt: String,
+        val input: InputState,
+        val result: SegResult?,
+        val stashed: SegResult?,
+        val timings: VisionTimings?,
+        internal val undo: List<Any>,
+        internal val redo: List<Any>,
+    ) {
+        fun withoutImage() = PhotoSession(path, null, preview, prompt, input, result, stashed, timings, undo, redo)
+    }
+
+    /** The last photos left (most recent first, at most [RECENT]); not the one shown. */
+    val recent = mutableStateListOf<PhotoSession>()
+
+    private var closed: PhotoSession? = null
+
+    private fun saveSession() {
+        val img = image ?: return
+        val path = imagePath ?: return
+        val p = preview ?: return
+        val sess = PhotoSession(path, img, p, prompt, captureInput(), result, stashed, timings, undoSteps.toList(), redoSteps.toList())
+        closed = sess
+        recent.removeAll { it.path == path }
+        for (i in recent.indices) if (recent[i].image != null) recent[i] = recent[i].withoutImage()
+        recent.add(0, sess)
+        while (recent.size > RECENT) recent.removeAt(recent.lastIndex)
+    }
+
+    /** Undo of a close / replace: the photo left last, as it was. */
+    fun restorePhoto(): Job? = closed?.let { restoreSession(it) }
+
+    /** A photo from the recent list, with its results (encoded again if the engine has another photo). */
+    fun openRecent(index: Int): Job? = recent.getOrNull(index)?.let { restoreSession(it) }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun restoreSession(sess: PhotoSession): Job = scope.launch {
+        singleJob = coroutineContext[Job]
+        error = null
+        busy = true
+        try {
+            val img = sess.image ?: withContext(worker) { io.loadImage(sess.path) }
+            if (image != null && imagePath != sess.path) saveSession()
+            recent.removeAll { it.path == sess.path }
+            if (closed?.path == sess.path) closed = null
+            mode = VisionMode.Single
+            imagePath = sess.path
+            image = img
+            preview = sess.preview
+            prompt = sess.prompt
+            resetClicks(keepObjects = false)
+            exemplars.clear(); selectedExemplar = null
+            inputMode = sess.input.inputMode
+            result = sess.result
+            stashed = sess.stashed
+            timings = sess.timings
+            hidden.clear()
+            undoSteps = ArrayDeque(sess.undo as List<Step>)
+            redoSteps = ArrayDeque(sess.redo as List<Step>)
+            syncDepth()
+            applyInput(sess.input)
+            recompute()
+            status = null
+            if (backend.unavailableReason == null && modelLoaded && encodedImage !== img) encode(img)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            error = e.message ?: e.toString()
+        } finally {
+            busy = false
+            stage = null
+        }
     }
 
     // ---- click mode -----------------------------------------------------------------------
@@ -583,6 +762,7 @@ class VisionViewModel(
     /** A tap (positive) or a long-press (negative) at image pixels. */
     fun addPoint(x: Float, y: Float, positive: Boolean) {
         if (image == null) return
+        record("point")
         points += ClickPoint(x.coerceIn(0f, (image!!.width - 1).toFloat()), y.coerceIn(0f, (image!!.height - 1).toFloat()), positive)
         inputs += 'p'
         refineNext = clickResult != null
@@ -610,36 +790,30 @@ class VisionViewModel(
         val img = image ?: return
         val box = PostProcess.clamp(Box(minOf(b.x0, b.x1), minOf(b.y0, b.y1), maxOf(b.x0, b.x1), maxOf(b.y0, b.y1)), img.width, img.height)
         if (box.width < 2f || box.height < 2f) return
+        record("box")
         if (clickBox == null) inputs += 'b'
         clickBox = box
         refineNext = false   // a box changes the object's extent: start from it
         requestClick()
     }
 
-    /** Takes back the last point (or the box), then re-runs on what is left. */
-    fun undoClick() {
-        when (inputs.removeLastOrNull()) {
-            'p' -> points.removeAt(points.lastIndex)
-            'b' -> clickBox = null
-            else -> return
-        }
-        refineNext = false   // the shown mask came from the input just taken back
-        if (points.isEmpty() && clickBox == null) {
-            clickResult = null
-            showClicks()
-        } else requestClick()
-    }
+    /** ↶ in Click mode: the step before (the same history as [undo]). */
+    fun undoClick(): Boolean = undo()
 
-    /** Clears the current object's inputs and every kept object. */
+    /** ✕ in Click mode: the current object's inputs and every kept object, as one step (offered back). */
     fun clearClicks() {
+        if (points.isEmpty() && clickBox == null && kept.isEmpty()) return
+        record("clear")
         resetClicks(keepObjects = false)
         showClicks()
+        notify("cleared")
     }
 
     /** Another of the K candidates (one point only): no model call. */
     fun pickCandidate(k: Int) {
         val r = clickResult ?: return
-        if (k !in r.iou.indices) return
+        if (k !in r.iou.indices || k == candidate) return
+        record("candidate")
         candidate = k
         showClicks()
     }
@@ -647,6 +821,7 @@ class VisionViewModel(
     /** Adds the shown mask to the objects; the next input starts a new object. */
     fun keepObject() {
         val cur = currentObject() ?: return
+        record("keep")
         kept += cur
         resetClicks(keepObjects = true)
         showClicks()
@@ -657,6 +832,7 @@ class VisionViewModel(
         clickBox = null
         inputs.clear()
         clickResult = null
+        clickFor = null
         candidate = 0
         refineNext = false
         clickDirty = false
@@ -706,6 +882,7 @@ class VisionViewModel(
                     if (points.isEmpty() && clickBox == null) break
                     val pts = points.toList()
                     val box = clickBox
+                    if (clickResult != null && clickFor == (pts to box)) break   // a restored step: shown already
                     val multi = pts.size == 1 && box == null
                     val prev = clickResult?.takeIf { refineNext }?.let { it.logits[candidate.coerceIn(0, it.logits.size - 1)] }
                     val t0 = TimeSource.Monotonic.markNow()
@@ -713,8 +890,10 @@ class VisionViewModel(
                     val wall = msSince(t0)
                     clickRuns++
                     if (image !== img0) break   // another photo opened meanwhile: drop it
-                    if (clickDirty) continue   // input arrived meanwhile: run again with it
+                    // Input arrived (or ↶ went back) meanwhile: run again with what is there now.
+                    if (clickDirty || points.toList() != pts || clickBox != box) { clickDirty = true; continue }
                     clickResult = r
+                    clickFor = pts to box
                     timings = takeTimings(clickMs = r.millis, wallMs = wall)
                     candidate = r.best
                     showClicks()
@@ -820,12 +999,15 @@ class VisionViewModel(
         return scope.launch {
             try {
                 val img = withContext(worker) { io.loadImage(item.path) }
+                if (image != null) saveSession()
                 imagePath = item.path
                 image = img
                 preview = downscale(img, previewMax)
                 result = r
                 timings = item.timings
-                clearExemplars()
+                resetClicks(keepObjects = false)
+                exemplars.clear(); selectedExemplar = null
+                clearHistory()
                 hidden.clear()
                 recompute()
                 mode = VisionMode.Single
@@ -841,6 +1023,10 @@ class VisionViewModel(
     companion object {
         /** A click-made object has no concept name; the UI shows "Selection n · IoU x%" for it. */
         const val CLICK_LABEL = "(click)"
+        /** Steps ↶ / Back can take back per photo. */
+        const val HISTORY = 30
+        /** Photos in the recent list. */
+        const val RECENT = 5
         /** Found from example boxes alone (no text): the UI shows its word for "example" instead. */
         const val EXEMPLAR_LABEL = "(exemplar)"
         fun label(i: SegInstance) = "${i.label} ${(i.score * 100).roundToInt()}%"

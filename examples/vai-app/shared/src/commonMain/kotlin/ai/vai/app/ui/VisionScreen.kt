@@ -81,6 +81,9 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -163,15 +166,16 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     androidx.compose.ui.backhandler.BackHandler(enabled = vm.backUndoes || vm.selectedExemplar != null) {
         if (!vm.back()) vm.selectedExemplar = null
     }
-    // A box taken away (↶, Back, its ✕): "removed · Undo" for a moment, one level.
+    // What can be taken back (↶ / Back, a clear, a delete, a photo closed or replaced): a moment of "… · Undo".
     val snackbar = remember { SnackbarHostState() }
-    val removedText = tr("vision.exemplar.removed")
-    val restoreText = tr("vision.exemplar.restore")
-    LaunchedEffect(vm.exemplarRemovals) {
-        if (vm.exemplarRemovals == 0) return@LaunchedEffect
+    val notice = vm.notice
+    val message = notice?.let { tr("vision.notice.${it.kind}") }
+    val action = notice?.let { tr(if (it.kind == "undone" || it.kind == "boxUndone") "vision.notice.redo" else "vision.exemplar.restore") }
+    LaunchedEffect(notice) {
+        if (notice == null || message == null) return@LaunchedEffect
         snackbar.currentSnackbarData?.dismiss()
-        if (snackbar.showSnackbar(removedText, restoreText, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed)
-            vm.restoreExemplar()
+        if (snackbar.showSnackbar(message, action, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed)
+            vm.noticeAction(notice)
     }
     Box(Modifier.fillMaxSize()) {
         VisionContent(vm, onOpenModels, onPhotoSheet = { photoSheet = true }, onModelSheet = { modelSheet = true })
@@ -441,13 +445,15 @@ private fun ClickToolRow(vm: VisionViewModel) {
     val group = tr("vision.tool.group")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SingleChoiceSegmentedButtonRow(Modifier.weight(1f).semantics { contentDescription = group }) {
-            ClickTool.entries.forEachIndexed { i, t ->
+            // Points only: boxes are drawn in Text mode.
+            val tools = listOf(ClickTool.Positive, ClickTool.Negative)
+            tools.forEachIndexed { i, t ->
                 val on = vm.clickTool == t
                 val desc = tr("vision.tool.desc.${t.name}")
                 SegmentedButton(
                     selected = on,
                     onClick = { vm.clickTool = t },
-                    shape = SegmentedButtonDefaults.itemShape(i, ClickTool.entries.size),
+                    shape = SegmentedButtonDefaults.itemShape(i, tools.size),
                     icon = {},
                     contentPadding = PaddingValues(horizontal = 4.dp),
                     modifier = Modifier.height(44.dp).semantics { contentDescription = desc }.testTag("vision_tool_${t.name}"),
@@ -457,13 +463,14 @@ private fun ClickToolRow(vm: VisionViewModel) {
                 }
             }
         }
-        FilledTonalIconButton(onClick = { vm.undoClick() }, enabled = any, modifier = Modifier.size(44.dp).testTag("vision_click_undo")) {
+        FilledTonalIconButton(onClick = { vm.undo() }, enabled = vm.undoDepth > 0, modifier = Modifier.size(44.dp).testTag("vision_click_undo")) {
             Icon(Icons.AutoMirrored.Outlined.Undo, tr("vision.click.undo.desc"))
         }
         FilledTonalIconButton(onClick = { vm.clearClicks() }, enabled = any || vm.kept.isNotEmpty(),
             modifier = Modifier.size(44.dp).testTag("vision_click_clear")) {
             Icon(Icons.Outlined.Close, tr("vision.click.clear.desc"))
         }
+        ViewToggle(vm)
     }
 }
 
@@ -519,6 +526,12 @@ private fun ExemplarRow(vm: VisionViewModel) {
                     onClick = { vm.exemplarPositive = pos },
                     enabled = ready,
                     shape = SegmentedButtonDefaults.itemShape(i, 2),
+                    // − box: orange like its marker, so which box a drag draws is plain.
+                    colors = if (pos) SegmentedButtonDefaults.colors() else SegmentedButtonDefaults.colors(
+                        activeContainerColor = NegativeMarker.copy(alpha = 0.16f), activeContentColor = NegativeMarker),
+                    // No check mark: the fill says which is on, and the label keeps its room at 360 dp.
+                    icon = {},
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                     modifier = Modifier.height(44.dp).testTag(if (pos) "vision_exemplar_pos" else "vision_exemplar_neg"),
                 ) {
                     Text(tr(if (pos) "vision.exemplar.Positive" else "vision.exemplar.Negative"), maxLines = 1,
@@ -526,7 +539,7 @@ private fun ExemplarRow(vm: VisionViewModel) {
                 }
             }
         }
-        FilledTonalIconButton(onClick = { vm.undoExemplar() }, enabled = ready && vm.exemplars.isNotEmpty(),
+        FilledTonalIconButton(onClick = { vm.undo() }, enabled = ready && vm.undoDepth > 0,
             modifier = Modifier.size(44.dp).testTag("vision_exemplar_undo")) {
             Icon(Icons.AutoMirrored.Outlined.Undo, tr("vision.exemplar.undo"))
         }
@@ -534,6 +547,17 @@ private fun ExemplarRow(vm: VisionViewModel) {
             modifier = Modifier.size(44.dp).testTag("vision_exemplar_clear")) {
             Icon(Icons.Outlined.Close, tr("vision.exemplar.clear"))
         }
+        ViewToggle(vm)
+    }
+}
+
+/** 보기: only the masks on the photo (markers, boxes, labels hidden; taps place nothing). */
+@Composable
+private fun ViewToggle(vm: VisionViewModel) {
+    val desc = tr(if (vm.viewOnly) "vision.view.off" else "vision.view.toggle")
+    androidx.compose.material3.FilledTonalIconToggleButton(checked = vm.viewOnly, onCheckedChange = { vm.viewOnly = it },
+        modifier = Modifier.size(44.dp).testTag("vision_view_toggle")) {
+        Icon(if (vm.viewOnly) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, desc)
     }
 }
 
@@ -581,6 +605,20 @@ private fun OverlayView(vm: VisionViewModel) {
         val encoding = vm.stage == "image" || vm.stage == "load"
         // Text mode with exemplars: a drag draws a box of the chosen polarity, a tap selects one.
         val boxMode = vm.inputMode == InputMode.Text && vm.supportsExemplars
+        val view = vm.viewOnly
+        var peek by remember { mutableStateOf(false) }
+        // View mode: no input; holding a finger on the photo shows it without the masks.
+        val peekInput = Modifier.testTag("vision_view_canvas").pointerInput("peek", img) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false).consume()
+                peek = true
+                do {
+                    val ev = awaitPointerEvent()
+                    ev.changes.forEach { it.consume() }
+                } while (ev.changes.any { it.pressed })
+                peek = false
+            }
+        }
         val pos = vm.points.count { it.positive }
         val posBoxes = vm.exemplars.count { it.positive }
         val canvasDesc = if (boxMode) tr("vision.canvas.boxes", posBoxes, vm.exemplars.size - posBoxes)
@@ -621,13 +659,12 @@ private fun OverlayView(vm: VisionViewModel) {
                 }
             }
         }
-        val input = if (img == null || encoding) Modifier else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput("click", img) {
+        val input = if (img == null || encoding) Modifier else if (view) peekInput else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput("click", img) {
             val slop = viewConfiguration.touchSlop
             val longMs = viewConfiguration.longPressTimeoutMillis
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val secondary = currentEvent.buttons.isSecondaryPressed
-                val boxTool = vm.clickTool == ClickTool.Box
                 var last = down.position
                 var dragging = false
                 var up = false
@@ -636,23 +673,13 @@ private fun OverlayView(vm: VisionViewModel) {
                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                     last = ch.position
                     if (!dragging && (last - down.position).getDistance() > slop) dragging = true
-                    if (dragging && !boxTool) break   // a point tool: a drag places nothing
-                    if (dragging) { drag = down.position to last; ch.consume() }
+                    if (dragging) break   // points only: a drag places nothing (boxes are Text mode's)
                     if (!ch.pressed) { up = true; break }
                 }
-                drag = null
                 val held = (currentEvent.changes.firstOrNull()?.uptimeMillis ?: down.uptimeMillis) - down.uptimeMillis
-                when {
-                    !up -> {}
-                    dragging -> {
-                        val a = toImage(down.position, size)
-                        val b = toImage(last, size)
-                        vm.setBox(ImgBox(a.x, a.y, b.x, b.y))
-                    }
-                    else -> {
-                        val p = toImage(down.position, size)
-                        vm.tap(p.x, p.y, negative = secondary || held >= longMs)
-                    }
+                if (up && !dragging) {
+                    val p = toImage(down.position, size)
+                    vm.tap(p.x, p.y, negative = secondary || held >= longMs)
                 }
             }
         }
@@ -660,7 +687,8 @@ private fun OverlayView(vm: VisionViewModel) {
             val fit = Fit.of(preview.width, preview.height, size.width, size.height)
             val dst = IntSize((preview.width * fit.scale).toInt(), (preview.height * fit.scale).toInt())
             val at = IntOffset(fit.offsetX.toInt(), fit.offsetY.toInt())
-            drawImage(overBitmap ?: base, dstOffset = at, dstSize = dst)
+            drawImage(if (view && peek) base else overBitmap ?: base, dstOffset = at, dstSize = dst)
+            if (view) return@Canvas   // only the masks
             for (s in shown) {
                 val b = fit.toView(s.instance.box)
                 val c = Color(s.color)
@@ -715,7 +743,7 @@ private fun OverlayView(vm: VisionViewModel) {
         }
         // The tapped box: a ✕ on its top-right corner (24 dp to see, 44 dp to hit) deletes it.
         val sel = vm.selectedExemplar?.let { vm.exemplars.getOrNull(it) }
-        if (boxMode && img != null && sel != null && viewSize.width > 0) {
+        if (!view && boxMode && img != null && sel != null && viewSize.width > 0) {
             val fit = Fit.of(preview.width, preview.height, viewSize.width.toFloat(), viewSize.height.toFloat())
             val s = preview.width.toFloat() / img.width
             val v = fit.toView(ImgBox(sel.box.x0 * s, sel.box.y0 * s, sel.box.x1 * s, sel.box.y1 * s))
@@ -734,13 +762,23 @@ private fun OverlayView(vm: VisionViewModel) {
             }
         }
         // On the photo: which box a drag draws while none is there yet (top-left), the timings (bottom-left).
-        if (boxMode && img != null && !encoding && vm.exemplars.isEmpty()) {
+        if (view) {
+            val offDesc = tr("vision.view.off")
+            Row(Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xB3191C20), RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = offDesc) { vm.viewOnly = false }.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                .testTag("vision_view_chip"), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("vision.view.on"), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.Outlined.Close, offDesc, Modifier.size(14.dp), tint = Color.White)
+            }
+        }
+        if (!view && boxMode && img != null && !encoding && vm.exemplars.isEmpty()) {
             Text(tr("vision.exemplar.hint", tr(if (vm.exemplarPositive) "vision.exemplar.Positive" else "vision.exemplar.Negative")),
                 color = Color.White, style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xB3191C20), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 4.dp).testTag("vision_exemplar_hint"))
         }
-        vm.timings?.let { t ->
+        vm.timings?.takeIf { !view }?.let { t ->
             val parts = listOfNotNull(
                 t.imageMs?.let { tr("vision.chip.encode", secs(it)) },
                 // Only this mode's own step: no click time under the text prompt before it runs, and back.
@@ -822,12 +860,57 @@ private fun PhotoSheet(vm: VisionViewModel, onDismiss: () -> Unit) {
             SheetItem(Icons.Outlined.FolderOpen, tr("vision.sheet.batch"), "vision_sheet_batch") {
                 onDismiss(); platform.pickFolderAsync { it?.let { f -> vm.openFolder(f) } }
             }
+            if (vm.recent.isNotEmpty()) RecentRow(vm, onDismiss)
             if (has) {
                 HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
                 SheetItem(Icons.Outlined.DeleteOutline, tr("vision.close"), "vision_close_image", MaterialTheme.colorScheme.error) {
                     onDismiss(); vm.closeImage()
                 }
             }
+        }
+    }
+}
+
+/** 최근: the photos left this session (memory only), each with what was on it; a tap brings it back. */
+@Composable
+private fun RecentRow(vm: VisionViewModel, onDismiss: () -> Unit) {
+    HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
+    Row(Modifier.padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.History, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(8.dp))
+        Text(tr("vision.recent.title"), style = MaterialTheme.typography.titleSmall)
+    }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        vm.recent.forEachIndexed { i, sess ->
+            val thumb = remember(sess.preview) { sess.preview.toImageBitmap() }
+            val label = recentLabel(sess)
+            Column(Modifier.width(84.dp).clip(RoundedCornerShape(12.dp)).clickable { onDismiss(); vm.openRecent(i) }
+                .padding(4.dp).testTag("vision_recent_$i"), horizontalAlignment = Alignment.CenterHorizontally) {
+                androidx.compose.foundation.Image(thumb, label, Modifier.size(76.dp).clip(RoundedCornerShape(10.dp)),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                Spacer(Modifier.height(4.dp))
+                Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** "dog · 2개" (Text: the prompt and the instances) or "클릭 3개" (Click: the points). */
+@Composable
+private fun recentLabel(sess: VisionViewModel.PhotoSession): String {
+    val inp = sess.input
+    return if (inp.inputMode == InputMode.Click) {
+        val n = inp.points.size + inp.kept.size
+        if (n == 0) tr("vision.recent.none") else tr("vision.recent.clicks", n)
+    } else {
+        val r = if (sess.input.inputMode == InputMode.Text) sess.result else sess.stashed
+        val what = sess.prompt.ifBlank { if (inp.exemplars.isNotEmpty()) tr("vision.recent.boxes") else "" }
+        when {
+            what.isBlank() -> tr("vision.recent.none")
+            r == null -> what
+            else -> tr("vision.recent.found", what, r.instances.size)
         }
     }
 }

@@ -118,13 +118,9 @@ class Sam3ClickUiTest {
                     val before = vm.clickRuns
                     var expected = 0
                     c.box?.let { b ->
-                        onNodeWithTag("vision_tool_Box").performClick()
-                        waitForIdle()
-                        canvas.performMouseInput {
-                            moveTo(view(b[0], b[1])); press(MouseButton.Primary)
-                            moveTo(view((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)); moveTo(view(b[2], b[3]))
-                            release(MouseButton.Primary)
-                        }
+                        // Click mode has no box in the UI (boxes are drawn in Text mode); the
+                        // view model and the engine still take one, checked here directly.
+                        runOnIdle { vm.setBox(ai.vai.app.vision.Box(b[0], b[1], b[2], b[3])) }
                         expected++
                         waitFor(120_000, "${c.name}: box") { vm.clickRuns >= before + expected && !vm.clicking }
                     }

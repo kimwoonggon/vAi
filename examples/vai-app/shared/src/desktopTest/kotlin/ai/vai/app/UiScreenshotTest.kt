@@ -54,6 +54,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -229,14 +230,39 @@ class UiScreenshotTest {
         onNodeWithTag("vision_click_undo").performClick()
         waitFor(what = "undo") { vm.points.size == 3 && !vm.clicking }
 
-        // Box: the box tool, then a drag.
-        onNodeWithTag("vision_tool_Box").performClick()
-        waitForIdle()
+        // Click mode is points only: no box tool, and a drag places nothing.
+        onNodeWithTag("vision_tool_Box").assertDoesNotExist()
         canvas.performTouchInput { swipe(Offset(width * 0.25f, height * 0.10f), Offset(width * 0.75f, height * 0.90f), 300) }
-        waitFor(what = "box") { vm.clickBox != null && !vm.clicking }
-        assertEquals(3, vm.points.size, "a drag with the box tool places no point")
         waitForIdle()
-        shot("17_vision_phone_box")
+        assertEquals(3, vm.points.size); assertNull(vm.clickBox)
+        shot("17_vision_phone_click_tools")
+
+        // ✕ clears, as one step: the snackbar brings everything back.
+        mainClock.autoAdvance = false
+        onNodeWithTag("vision_click_clear").performClick()
+        mainClock.advanceTimeBy(500)
+        assertTrue(vm.points.isEmpty())
+        onNodeWithText("지웠어요").assertIsDisplayed()
+        shot("17b_vision_phone_cleared")
+        onNodeWithText("되돌리기").performClick()
+        mainClock.advanceTimeBy(500)
+        mainClock.autoAdvance = true
+        waitForIdle()
+        assertEquals(3, vm.points.size)
+
+        // 보기: the masks only (no markers, labels, timing); a tap places nothing; the chip leaves it.
+        onNodeWithTag("vision_view_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_view_chip").assertIsDisplayed()
+        onNodeWithTag("vision_timings").assertDoesNotExist()
+        onNodeWithTag("vision_view_canvas").performTouchInput { click(Offset(width * 0.5f, height * 0.5f)) }
+        waitForIdle()
+        assertEquals(3, vm.points.size, "view mode: a tap places nothing")
+        shot("17c_vision_phone_click_view")
+        onNodeWithTag("vision_view_chip").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_click_canvas").assertExists()
+        onNodeWithTag("vision_timings").assertIsDisplayed()
 
         // Thresholds: folded; open, +0.05.
         onNodeWithTag("vision_thresholds_toggle").performScrollTo().performClick()
@@ -251,8 +277,32 @@ class UiScreenshotTest {
         waitForIdle()
         onNodeWithTag("vision_close_image").assertExists()
         shot("19_vision_phone_change_sheet")
+        mainClock.autoAdvance = false
+        onNodeWithTag("vision_close_image").performClick()
+        mainClock.advanceTimeBy(800)
+        assertNull(vm.preview)
+        onNodeWithText("사진을 닫았어요").assertIsDisplayed()
+        shot("19b_vision_phone_closed")
+        onNodeWithText("되돌리기").performClick()
+        mainClock.advanceTimeBy(500)
+        mainClock.autoAdvance = true
+        waitFor(what = "restored") { vm.preview != null && !vm.busy }
+        assertEquals(3, vm.points.size, "the photo came back with its points")
+
+        // Closed again: 최근 in the add sheet brings it back with its results.
+        onNodeWithTag("vision_change_photo").performClick()
+        waitForIdle()
         onNodeWithTag("vision_close_image").performClick()
         waitFor(what = "closed") { vm.preview == null }
+        waitForIdle()
+        onNodeWithTag("vision_empty").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_recent_0").assertExists()
+        onNodeWithText("클릭 3개").assertExists()
+        shot("19c_vision_phone_recent")
+        onNodeWithTag("vision_recent_0").performClick()
+        waitFor(what = "recent") { vm.preview != null && !vm.busy }
+        assertEquals(3, vm.points.size)
     }
 
     /** Text mode with example boxes on a phone: a + and a − box by drag, select and delete, boxes alone, then with text. */
@@ -318,6 +368,21 @@ class UiScreenshotTest {
         assertEquals("" to vm.exemplars.toList(), exemplars.calls.last())
         waitForIdle()
         shot("22_vision_phone_exemplars_result")
+        // 보기 in Text mode: the masks only; a drag draws nothing; holding shows the photo alone.
+        onNodeWithTag("vision_view_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_exemplar_delete").assertDoesNotExist()
+        onNodeWithTag("vision_view_canvas").performTouchInput { swipe(Offset(width * 0.1f, height * 0.1f), Offset(width * 0.6f, height * 0.6f), 300) }
+        waitForIdle()
+        assertEquals(2, vm.exemplars.size, "view mode: a drag draws nothing")
+        shot("22b_vision_phone_text_view")
+        onNodeWithTag("vision_view_canvas").performTouchInput { down(center) }
+        waitForIdle()
+        shot("22c_vision_phone_text_view_peek")
+        onNodeWithTag("vision_view_canvas").performTouchInput { up() }
+        onNodeWithTag("vision_view_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_box_canvas").assertExists()
         onNodeWithTag("vision_prompt").performTextInput("dog")
         onNodeWithTag("vision_run").performClick()
         waitFor(what = "text + boxes") { exemplars.calls.size == 2 && !vm.busy }
