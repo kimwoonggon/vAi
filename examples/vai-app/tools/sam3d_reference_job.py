@@ -22,7 +22,10 @@ Progress (stdout, one per line; the app parses them, see Sam3dLogParser.kt):
 Usage:
     python sam3d_reference_job.py --input rgba.png --out DIR --reference REF_DIR \
         --ckpt CKPT_DIR --dinov2 DINOV2_DIR [--official REPO] [--workspace DIR] \
-        [--ss-steps 25] [--slat-steps 25] [--seed 42] [--threads 10]
+        [--ss-steps 25] [--ss-shortcut] [--slat-steps 25] [--seed 42] [--threads 10]
+
+    --ss-shortcut runs the geometry flow in the checkpoint's distilled shortcut
+    mode (no CFG, one evaluation a step) instead of the official CFG schedule.
 """
 
 from __future__ import annotations
@@ -49,6 +52,8 @@ def main():
     ap.add_argument("--official", default=None)
     ap.add_argument("--workspace", default=None, help="configs folder (default OUT/../workspace)")
     ap.add_argument("--ss-steps", type=int, default=25)
+    ap.add_argument("--ss-shortcut", action="store_true",
+                    help="geometry flow in shortcut (distilled) mode, e.g. 4 steps")
     ap.add_argument("--slat-steps", type=int, default=25)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--threads", type=int, default=10)
@@ -107,7 +112,7 @@ def main():
     t["condition"] = time.perf_counter() - t1
 
     t1 = time.perf_counter()
-    ret = pipe.sample_sparse_structure(ss_input, inference_steps=args.ss_steps, use_distillation=False)
+    ret = pipe.sample_sparse_structure(ss_input, inference_steps=args.ss_steps, use_distillation=args.ss_shortcut)
     pose = pipe.pose_decoder(ret, scene_scale=ss_input.get("pointmap_scale"), scene_shift=ss_input.get("pointmap_shift"))
     pose = {k: v for k, v in pose.items() if isinstance(v, torch.Tensor)}
     if "scale" in pose:
@@ -131,6 +136,7 @@ def main():
         "gaussians": int(gs.get_xyz.shape[0]),
         "voxels": int(ret["coords"].shape[0]),
         "ss_steps": args.ss_steps,
+        "ss_shortcut": bool(args.ss_shortcut),
         "slat_steps": args.slat_steps,
         "seed": args.seed,
         "seconds": {k: round(v, 2) for k, v in t.items()},

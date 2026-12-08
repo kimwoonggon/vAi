@@ -7,6 +7,13 @@
                at 25 + 25 steps); it is replaced by the vAi port when that is
                ready (the UI labels it as interim).
 
+  Quality      fast (default): geometry in the checkpoint's shortcut mode,
+               4 steps, then 12 texture steps; about 4x faster than official
+               (shoe sweep: texture 12 vs 25 = 39.9 dB PSNR; the shortcut
+               geometry is a different but plausible shape).
+               official: 25 CFG geometry steps + 25 texture steps.
+               vai.sam3d.steps, when set, forces official mode with N + N.
+
   Settings     the first found of: system property, environment variable,
                <VAI_APP_HOME>/sam3d.properties (key = the property's suffix),
                then the default:
@@ -17,7 +24,8 @@
                  vai.sam3d.official   VAI_SAM3D_OFFICIAL   (required) the official repo root
                  vai.sam3d.job        VAI_SAM3D_JOB        tools/sam3d_reference_job.py found from the
                                                            working folder upwards
-                 vai.sam3d.steps      VAI_SAM3D_STEPS      25 (both flows)
+                 vai.sam3d.quality    VAI_SAM3D_QUALITY    fast | official   (fast)
+                 vai.sam3d.steps      VAI_SAM3D_STEPS      unset (official mode, N both flows)
                  vai.sam3d.threads    VAI_SAM3D_THREADS    cores - 2
 =============================================================================*/
 
@@ -49,7 +57,14 @@ class ReferenceHarnessBackend(private val home: File, private val env: (String) 
     val dinov2: File? get() = setting("dinov2")?.let(::File)
     val official: File? get() = setting("official")?.let(::File)
     val jobScript: File? get() = setting("job")?.let(::File) ?: findUp("tools/sam3d_reference_job.py")
-    val steps: Int get() = setting("steps")?.toIntOrNull()?.coerceIn(1, 50) ?: 25
+    /** Geometry steps, whether they run in shortcut mode, texture steps. */
+    data class Schedule(val ssSteps: Int, val shortcut: Boolean, val slatSteps: Int)
+
+    val schedule: Schedule get() {
+        setting("steps")?.toIntOrNull()?.coerceIn(1, 50)?.let { return Schedule(it, false, it) }
+        return if (setting("quality")?.trim()?.lowercase() == "official") Schedule(25, false, 25)
+        else Schedule(FAST_SS_STEPS, true, FAST_SLAT_STEPS)
+    }
     val threads: Int get() = setting("threads")?.toIntOrNull() ?: (Runtime.getRuntime().availableProcessors() - 2).coerceAtLeast(2)
 
     private fun findUp(rel: String): File? {
@@ -82,14 +97,15 @@ class ReferenceHarnessBackend(private val home: File, private val env: (String) 
         unavailableReason?.let { throw IllegalStateException(it) }
         cancelled = false
         val out = File(workDir)
+        val sched = schedule
         val cmd = listOf(
             python.path, "-u", jobScript!!.path,
             "--input", rgbaPng, "--out", out.path,
             "--reference", reference.path, "--ckpt", ckpt!!.path,
             "--dinov2", dinov2!!.path, "--official", official!!.path,
             "--workspace", File(home, "sam3d-workspace").path,
-            "--ss-steps", "$steps", "--slat-steps", "$steps", "--threads", "$threads",
-        )
+            "--ss-steps", "${sched.ssSteps}", "--slat-steps", "${sched.slatSteps}", "--threads", "$threads",
+        ) + (if (sched.shortcut) listOf("--ss-shortcut") else emptyList())
         val pb = ProcessBuilder(cmd).redirectErrorStream(true).directory(out)
         pb.environment()["PYTHONUNBUFFERED"] = "1"
         pb.environment().remove("PYTHONPATH")
@@ -133,5 +149,10 @@ class ReferenceHarnessBackend(private val home: File, private val env: (String) 
         p.descendants().forEach { it.destroyForcibly() }
         p.destroy()
         if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+    }
+
+    companion object {
+        const val FAST_SS_STEPS = 4
+        const val FAST_SLAT_STEPS = 12
     }
 }

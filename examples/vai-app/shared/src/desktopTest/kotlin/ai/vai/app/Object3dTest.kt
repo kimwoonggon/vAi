@@ -19,6 +19,7 @@ import ai.vai.app.object3d.Object3dIo
 import ai.vai.app.object3d.Object3dViewModel
 import ai.vai.app.object3d.ObjectTo3d
 import ai.vai.app.object3d.OrbitCamera
+import ai.vai.app.object3d.ReferenceHarnessBackend
 import ai.vai.app.object3d.Sam3dLog
 import ai.vai.app.object3d.SplatBackground
 import ai.vai.app.object3d.SplatBounds
@@ -253,5 +254,17 @@ class Object3dTest {
             until { renderer.closed == 1 }
             assertNull(vm.frame)
         }
+    }
+
+    @Test fun referenceScheduleDefaultsToFastAndHonoursSettings() {
+        val home = java.io.File(System.getProperty("java.io.tmpdir"), "vai-sched-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            fun backend(vararg kv: Pair<String, String>) = ReferenceHarnessBackend(home) { k -> kv.toMap()[k] }
+            assertEquals(ReferenceHarnessBackend.Schedule(4, true, 12), backend().schedule)
+            assertEquals(ReferenceHarnessBackend.Schedule(25, false, 25), backend("VAI_SAM3D_QUALITY" to "official").schedule)
+            assertEquals(ReferenceHarnessBackend.Schedule(8, false, 8), backend("VAI_SAM3D_STEPS" to "8").schedule)
+            java.io.File(home, "sam3d.properties").writeText("quality=official\n")
+            assertEquals(ReferenceHarnessBackend.Schedule(25, false, 25), backend().schedule)
+        } finally { home.deleteRecursively() }
     }
 }
