@@ -151,6 +151,22 @@ NeuralNet::~NeuralNet()
         timeline_.wait(submitCount_);
 }
 
+// One pool for every net of the process: a shader specialized the same way is compiled
+// once, not again with each model load, and the pipelines do not pile up per net.
+static std::shared_ptr<PipelinePool> sharedPipelinePool(eva::Device device)
+{
+    static std::mutex mutex;
+    static std::shared_ptr<PipelinePool> pool;
+    std::lock_guard lock(mutex);
+    if (!pool || !(pool->device() == device))
+    {
+        if (!(device == getVaiDevice()))
+            return std::make_shared<PipelinePool>(device);   // a net on its own device: its own pool
+        pool = std::make_shared<PipelinePool>(device);
+    }
+    return pool;
+}
+
 NeuralNet::NeuralNet(const NeuralNetConfig& config)
 : device_(config.device ? config.device : getVaiDevice())
 , config_(config)
@@ -183,7 +199,7 @@ NeuralNet::NeuralNet(const NeuralNetConfig& config)
     if (config.pipelinePool)
         pipelinePool_ = config.pipelinePool;
     else
-        pipelinePool_ = std::make_shared<vai::PipelinePool>(device_);
+        pipelinePool_ = sharedPipelinePool(device_);
 
     cmdBuffer_ = device_.newCommandBuffer(
         eva::queue_compute,
