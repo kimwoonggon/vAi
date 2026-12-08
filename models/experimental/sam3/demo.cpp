@@ -8,9 +8,15 @@
                            [--threshold t] [--mask-threshold t] [--out out.png]
                            [--verify dir] [--variant sam3|tiny] [--ckpt dir]
                            [--tokenizer tokenizer.json] [--repeats n]
-                           [--perturb rope|rpb|swap-queries] [--profile]
+                           [--perturb rope|rpb|swap-queries|flip-label] [--profile]
+                           [--exemplar x1,y1,x2,y2[,label] ...]
                  demo-sam3 --point x,y[,label] [--point ...] [--box x1,y1,x2,y2]
                            [--multimask] [--image path] [--out out.png] [--fp32]
+               --exemplar   an exemplar box for the concept prompt (PCS, the
+                            geometry encoder): image pixels, label 1 positive
+                            (default: "more like this") or 0 negative ("not
+                            this"); repeatable, with --prompt or alone (--prompt
+                            "": the box-only prompt, read as "visual")
                --point      a click (the interactive head): image pixels, label 1
                             positive (default; an app's tap) or 0 negative (a
                             long-press); repeatable. --box: a drag. Prints the
@@ -41,7 +47,8 @@
                             pairs left in HF's order, the decoder's BoxRPB zeroed,
                             or (swap-queries) the outputs of the two best-scored
                             distinct objects swapped between their queries (a
-                            reordering the duplicate-query matching must not hide)
+                            reordering the duplicate-query matching must not hide),
+                            or (flip-label) every exemplar box's label flipped
   Assets       data/ckpts/sam3/facebook-sam3.1/model.safetensors (gated, SAM
                License: accept the terms at huggingface.co/facebook/sam3.1,
                then prepare-assets.py, which remaps sam3.1_multiplex.pt's
@@ -102,6 +109,8 @@ struct Options
     std::vector<float> points;   // --point: x, y
     std::vector<int> labels;
     std::vector<float> box;      // --box
+    std::vector<float> exemplars;        // --exemplar: x1, y1, x2, y2
+    std::vector<int> exemplarLabels;
     bool multimask = false;
 };
 
@@ -176,6 +185,14 @@ Options parseOptions(int argc, char** argv)
             if (o.box.size() != 4)
                 throw std::invalid_argument("--box x1,y1,x2,y2");
         }
+        else if (arg == "--exemplar")
+        {
+            const std::vector<float> v = parseFloats(value());
+            if (v.size() != 4 && v.size() != 5)
+                throw std::invalid_argument("--exemplar x1,y1,x2,y2[,label]");
+            o.exemplars.insert(o.exemplars.end(), v.begin(), v.begin() + 4);
+            o.exemplarLabels.push_back(v.size() == 5 ? int(v[4]) : 1);
+        }
         else if (arg == "--multimask")
             o.multimask = true;
         else
@@ -183,8 +200,8 @@ Options parseOptions(int argc, char** argv)
     }
     if (o.variant != "sam3" && o.variant != "tiny")
         throw std::invalid_argument("--variant sam3 or tiny");
-    static const char* faults[] = { "",        "rope",     "rpb",      "swap-queries",
-                                    "swap-xy", "pe-scale", "image-pe", "add-no-memory" };
+    static const char* faults[] = { "",        "rope",     "rpb",      "swap-queries",  "swap-xy",
+                                    "pe-scale", "image-pe", "add-no-memory", "flip-label" };
     if (std::find(std::begin(faults), std::end(faults), o.perturb) == std::end(faults))
         throw std::invalid_argument("unknown --perturb " + o.perturb);
     if (o.imagePath.empty())
@@ -385,6 +402,12 @@ void verifyStages(s3::Verifier& v, s3::Detector& det, const s3::Outputs& o, cons
     v.check("FPN 1x (72)", f(st.fpn2), "fpn_2", L.fpn);
     v.check("CLIP last_hidden_state", f(st.textHidden), "text_hidden", L.text);
     v.check("text features (256)", f(st.text), "text_feats", L.text);
+    if (v.has("geo_feats"))
+    {
+        v.check("exemplar roi_align (7 x 7)", f(st.geoRoi), "geo_roi", L.geometry);
+        v.check("geometry encoder output", f(st.geoFeats), "geo_feats", L.geometry);
+        v.check("prompt (text + geometry)", f(st.prompt), "prompt_feats", L.geometry);
+    }
     v.check("DETR encoder layer 0", f(st.enc0), "enc_layer_0", L.encoder);
     v.check("DETR encoder output", f(st.memory), "enc_layer_" + std::to_string(m.encoderLayers - 1), L.encoder);
     v.check("mask decoder prompt attn", f(st.maskEnc), "mask_enc", L.encoder);
@@ -618,6 +641,14 @@ int run(Options o)
         }
         o.imagePath = o.verifyDir + "/image.png";
         o.prompt = readText(o.verifyDir + "/prompt.txt");
+        o.exemplars.clear();
+        o.exemplarLabels.clear();
+        if (verifier->has("exemplar_boxes"))
+        {
+            o.exemplars = verifier->load("exemplar_boxes");
+            for (float l : verifier->load("input_boxes_labels"))
+                o.exemplarLabels.push_back(int(l));
+        }
         const std::vector<float> t = verifier->load("post_threshold");
         o.threshold = t[0];
         o.maskThreshold = t[1];
@@ -627,6 +658,15 @@ int run(Options o)
     const s3::hf::Faults faults = { .ropePairs = o.perturb == "rope", .noRpb = o.perturb == "rpb" };
     if (!o.perturb.empty())
         printf("Deliberate fault: %s\n", o.perturb.c_str());
+    if (o.prompt.empty() && o.exemplarLabels.empty())
+        throw std::invalid_argument("--prompt \"\" needs --exemplar boxes");
+    if (o.perturb == "flip-label")
+    {
+        if (o.exemplarLabels.empty())
+            throw std::invalid_argument("--perturb flip-label needs exemplar boxes");
+        for (int& l : o.exemplarLabels)
+            l = 1 - l;
+    }
 
     std::vector<uint32_t> debugBlocks;
     if (verifier)
@@ -648,8 +688,14 @@ int run(Options o)
     utils::ImageProcessor image(o.imagePath);
     const uint32_t W = image.outputWidth(), H = image.outputHeight();
     const std::vector<float> pixels = s3::imagePixels(image, cfg.imageSize);
-    const std::vector<uint32_t> ids = s3::promptIds(tokenizer, o.prompt, cfg.maxTokens);
-    printf("Image: %s (%u x %u)\nPrompt: \"%s\" (%zu tokens)\n", o.imagePath.c_str(), W, H, o.prompt.c_str(), ids.size());
+    // A box-only prompt reads "visual", as Sam3Processor sets it (Detector::segment does the same).
+    const std::string text = o.prompt.empty() ? s3::Detector::kVisualPrompt : o.prompt;
+    const std::vector<uint32_t> ids = s3::promptIds(tokenizer, text, cfg.maxTokens);
+    printf("Image: %s (%u x %u)\nPrompt: \"%s\" (%zu tokens)\n", o.imagePath.c_str(), W, H, text.c_str(), ids.size());
+    det.setExemplars(o.exemplars, o.exemplarLabels);
+    for (size_t k = 0; k < o.exemplarLabels.size(); ++k)
+        printf("Exemplar %zu: [%.1f, %.1f, %.1f, %.1f] %s\n", k, o.exemplars[k * 4], o.exemplars[k * 4 + 1],
+               o.exemplars[k * 4 + 2], o.exemplars[k * 4 + 3], o.exemplarLabels[k] ? "positive" : "negative");
 
     if (verifier)
     {
@@ -659,6 +705,22 @@ int run(Options o)
         verifier->checkMax(
             "FPN sine encoding", det.stages.posHwc, s3::transpose(verifier->load("fpn_pos_2"), cfg.fpnDim, cfg.tokens()),
             1e-5);
+        if (verifier->has("input_boxes"))
+        {
+            // Labels: what the run reads (flip-label changes them; the outputs must then fail).
+            std::vector<float> labels;
+            for (int l : o.exemplarLabels)
+                labels.push_back(float(l));
+            verifier->checkMax("exemplar boxes (cxcywh)", s3::exemplarCxcywh(o.exemplars, W, H),
+                               verifier->load("input_boxes"), 1e-6);
+            printf("  (exemplar labels: ours");
+            for (float l : labels)
+                printf(" %.0f", l);
+            printf(", reference");
+            for (float l : verifier->load("input_boxes_labels"))
+                printf(" %.0f", l);
+            printf(")\n");
+        }
     }
 
     // Warm-up, then the timed runs (image -> prompt -> detections)
@@ -695,14 +757,14 @@ int run(Options o)
         }
         total += ms;
         sum.vision += det.timings.vision, sum.text += det.timings.text, sum.encoder += det.timings.encoder;
-        sum.decoder += det.timings.decoder, sum.masks += det.timings.masks;
+        sum.decoder += det.timings.decoder, sum.masks += det.timings.masks, sum.geometry += det.timings.geometry;
     }
     const double n = o.repeats;
     printf(
         "\nForward (image + prompt -> %u queries, masks %u x %u): %.1f ms (mean of %d)\n"
-        "  ViT + FPN %.1f  CLIP %.1f  encoder + pixel decoder %.1f  decoder (%u layers) %.1f  masks %.1f ms\n",
+        "  ViT + FPN %.1f  CLIP %.1f  geometry %.1f  encoder + pixel decoder %.1f  decoder (%u layers) %.1f  masks %.1f ms\n",
         cfg.queries, cfg.maskSize(), cfg.maskSize(), total / n, o.repeats, sum.vision / n, sum.text / n,
-        sum.encoder / n, cfg.decoderLayers, sum.decoder / n, sum.masks / n);
+        sum.geometry / n, sum.encoder / n, cfg.decoderLayers, sum.decoder / n, sum.masks / n);
     // Another prompt on the same image: the ViT + FPN stay cached, CLIP onwards reruns.
     {
         double promptTotal = 0;

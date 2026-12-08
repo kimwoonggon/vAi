@@ -102,6 +102,16 @@ inline std::vector<float> transpose(const std::vector<float>& t, size_t R, size_
 // IoU >= 0.994 (25 and 12 small instances). The all-query logits and boxes are moved by
 // queries far under any threshold, so what FP16 is judged on first is the post-processed
 // kept count, scores, pixel boxes and mask IoU, which users see.
+//
+// Exemplar boxes (the geometry encoder) are set the same way, on three calibration cases that no
+// conformance case shares (sam3-reference.py --exemplar, fp32 / fp16 on MPS / fp64 each):
+// cam_right_wrist.jpg, no text, a positive box on the blue bar; the seeded small-object scene
+// (seed 5), "red circles" + a positive and a negative disc; cam_left_wrist.jpg, "black object" +
+// a negative box on the gripper. Floor (roi_align samples, geometry encoder output, the joined
+// prompt): FP16 rel L2 1.5e-2, FP32 against FP64 6.4e-6. Every other stage keeps its limit from
+// the text cases. On those exemplar cases PyTorch's own FP16 sits above some of them (all-query
+// pred_masks 0.10, logits 1.5, boxes 0.38; scores 2.6e-3, 0.69 px): the port is held to the
+// text cases' tighter limits there, and passes them on every exemplar conformance case.
 struct Limit
 {
     double fp32, fp16;
@@ -112,6 +122,7 @@ struct Limits
     Limit fpn = { 5e-5, 5e-2 };
     Limit text = { 1e-5, 5e-3 };      // CLIP hidden, text features
     Limit encoder = { 5e-5, 5e-2 };   // DETR encoder, mask decoder, pixel / instance embeds
+    Limit geometry = { 2e-5, 5e-2 };  // exemplar boxes: roi_align, geometry encoder, joined prompt
     Limit decoder = { 5e-4, 2e-1 };   // decoder hidden states, query pos
     Limit masks = { 2e-4, 1e-1 };     // pred_masks, semantic_seg (rel L2)
     Limit logits = { 2e-2, 2.0 };     // pred_logits, presence (max |diff|, all queries)
