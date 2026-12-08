@@ -517,15 +517,54 @@ class VisionViewModel(
         return i
     }
 
-    fun deleteSelectedExemplar() {
-        val i = selectedExemplar ?: return
-        if (i in exemplars.indices) exemplars.removeAt(i)
+    /** The last box taken away (index, box), for one level of restore; null: none. */
+    private var removedExemplar: Pair<Int, Exemplar>? = null
+
+    /** Counts box removals by undo, Back or ✕: the UI offers "restore" on each. */
+    var exemplarRemovals by mutableStateOf(0)
+        private set
+
+    /** Deletes box [i] (its ✕); it can be restored once. */
+    fun deleteExemplar(i: Int) {
+        if (i !in exemplars.indices) return
+        removedExemplar = i to exemplars.removeAt(i)
         selectedExemplar = null
+        exemplarRemovals++
+    }
+
+    /** Takes back the last-drawn box (↶ or Back); false when there is none. */
+    fun undoExemplar(): Boolean {
+        if (exemplars.isEmpty()) return false
+        deleteExemplar(exemplars.lastIndex)
+        return true
+    }
+
+    /** Puts the last removed box back where it was. */
+    fun restoreExemplar(): Boolean {
+        val (i, e) = removedExemplar ?: return false
+        exemplars.add(i.coerceIn(0, exemplars.size), e)
+        removedExemplar = null
+        return true
     }
 
     fun clearExemplars() {
         exemplars.clear()
         selectedExemplar = null
+        removedExemplar = null
+    }
+
+    /** True when system Back has something to take back on this photo (a box, a point). */
+    val backUndoes: Boolean
+        get() = mode == VisionMode.Single && image != null && when (inputMode) {
+            InputMode.Text -> exemplars.isNotEmpty()
+            InputMode.Click -> points.isNotEmpty() || clickBox != null
+        }
+
+    /** System Back on the photo: the last box (Text) or the last point / box (Click); false: nothing to take back. */
+    fun back(): Boolean {
+        if (!backUndoes) return false
+        if (inputMode == InputMode.Text) undoExemplar() else undoClick()
+        return true
     }
 
     // ---- click mode -----------------------------------------------------------------------

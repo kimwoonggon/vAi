@@ -3,8 +3,8 @@
   Test         Text mode's example boxes (no GPU: a recording stand-in for
                the backend): a drag adds a box of the chosen polarity
                (normalized, clamped, tiny drags dropped), a tap selects the
-               last-drawn box under it, delete / clear, a new photo clears
-               them; Segment hands segment(prompt, exemplars) the boxes in
+               last-drawn box under it, ✕ / ↶ / Back take one away with a
+               one-level restore, clear, a new photo clears them; Segment hands segment(prompt, exemplars) the boxes in
                image pixels with their labels, with the text, alone (blank
                prompt) or not at all; without exemplar support nothing goes.
 =============================================================================*/
@@ -87,7 +87,7 @@ class VisionExemplarTest {
                 assertEquals(0, vm.selectExemplarAt(50f, 20f))
                 assertNull(vm.selectExemplarAt(10f, 220f))
                 vm.selectExemplarAt(250f, 200f)
-                vm.deleteSelectedExemplar()
+                vm.deleteExemplar(vm.selectedExemplar!!)
             }
             assertEquals(listOf(true), vm.exemplars.map { it.positive })
             assertNull(vm.selectedExemplar)
@@ -97,6 +97,59 @@ class VisionExemplarTest {
             onUi { vm.addExemplar(Box(10f, 10f, 60f, 60f)) }
             vm.openImage("/b.png").join()
             assertTrue(vm.exemplars.isEmpty())
+        }
+    }
+
+    @Test
+    fun undoBackAndRestore() {
+        withVm(RecordingExemplarBackend()) { vm, onUi ->
+            vm.openImage("/a.png").join()
+            val a = Box(10f, 10f, 60f, 60f); val b = Box(100f, 100f, 200f, 200f); val c = Box(220f, 20f, 300f, 90f)
+            onUi {
+                assertFalse(vm.backUndoes, "nothing drawn: Back leaves the tab")
+                vm.addExemplar(a); vm.addExemplar(b); vm.exemplarPositive = false; vm.addExemplar(c)
+                // ↶ / Back: the last box, one per press; each removal is counted (the snackbar).
+                assertTrue(vm.backUndoes)
+                assertTrue(vm.back())
+                assertEquals(listOf(a, b), vm.exemplars.map { it.box })
+                assertEquals(1, vm.exemplarRemovals)
+                // Restore puts it back; only one level.
+                assertTrue(vm.restoreExemplar())
+                assertEquals(listOf(a, b, c), vm.exemplars.map { it.box })
+                assertFalse(vm.exemplars.last().positive)
+                assertFalse(vm.restoreExemplar())
+                // Its ✕: a box from the middle, restored at its place.
+                vm.deleteExemplar(0)
+                assertEquals(listOf(b, c), vm.exemplars.map { it.box })
+                vm.restoreExemplar()
+                assertEquals(listOf(a, b, c), vm.exemplars.map { it.box })
+                assertTrue(vm.undoExemplar()); assertTrue(vm.undoExemplar()); assertTrue(vm.back())
+                assertTrue(vm.exemplars.isEmpty())
+                assertFalse(vm.back(), "no box left: Back falls through to the tabs")
+                assertFalse(vm.undoExemplar())
+                // Clear all is not offered back.
+                vm.addExemplar(a); vm.clearExemplars()
+                assertFalse(vm.restoreExemplar())
+            }
+        }
+    }
+
+    @Test
+    fun backInClickModeUndoesTheLastInput() {
+        withVm(RecordingExemplarBackend()) { vm, onUi ->
+            vm.openImage("/a.png").join()
+            onUi {
+                vm.changeInputMode(ai.vai.app.vision.InputMode.Click)
+                assertFalse(vm.backUndoes)
+                vm.addPoint(50f, 50f, true); vm.addPoint(80f, 90f, false)
+            }
+            until { !vm.clicking }
+            onUi { assertTrue(vm.back()) }
+            assertEquals(1, vm.points.size)
+            until { !vm.clicking }
+            onUi { assertTrue(vm.back()) }
+            onUi { assertFalse(vm.back()) }
+            assertTrue(vm.points.isEmpty())
         }
     }
 

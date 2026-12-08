@@ -15,7 +15,7 @@
                On a wide window the photo and tools sit left, the panel right.
                On the photo a tap places a point of the chosen tool, a
                long-press (or a right-click) is always a − point, and with the
-               box tool a drag is a box. Back lets a selected box go first.
+               box tool a drag is a box. Back takes back the last box / point.
 =============================================================================*/
 
 package ai.vai.app.ui
@@ -100,6 +100,12 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -151,9 +157,32 @@ private val NegativeMarker = Color(0xFFA63C00)
 fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     var photoSheet by remember { mutableStateOf(false) }
     var modelSheet by remember { mutableStateOf(false) }
-    // System Back: a selected box is let go first (a sheet closes itself), then the app's tab history.
+    // System Back (a sheet and the keyboard close themselves first): the last box (Text) or the
+    // last point / box (Click), one per press; with none, a selection goes; then the tab history.
     @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-    androidx.compose.ui.backhandler.BackHandler(enabled = vm.selectedExemplar != null) { vm.selectedExemplar = null }
+    androidx.compose.ui.backhandler.BackHandler(enabled = vm.backUndoes || vm.selectedExemplar != null) {
+        if (!vm.back()) vm.selectedExemplar = null
+    }
+    // A box taken away (↶, Back, its ✕): "removed · Undo" for a moment, one level.
+    val snackbar = remember { SnackbarHostState() }
+    val removedText = tr("vision.exemplar.removed")
+    val restoreText = tr("vision.exemplar.restore")
+    LaunchedEffect(vm.exemplarRemovals) {
+        if (vm.exemplarRemovals == 0) return@LaunchedEffect
+        snackbar.currentSnackbarData?.dismiss()
+        if (snackbar.showSnackbar(removedText, restoreText, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed)
+            vm.restoreExemplar()
+    }
+    Box(Modifier.fillMaxSize()) {
+        VisionContent(vm, onOpenModels, onPhotoSheet = { photoSheet = true }, onModelSheet = { modelSheet = true })
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp).testTag("vision_snackbar"))
+    }
+    if (photoSheet) PhotoSheet(vm) { photoSheet = false }
+    if (modelSheet) ModelSheet(vm, onOpenModels) { modelSheet = false }
+}
+
+@Composable
+private fun VisionContent(vm: VisionViewModel, onOpenModels: (() -> Unit)?, onPhotoSheet: () -> Unit, onModelSheet: () -> Unit) {
     if (LocalCompact.current) {
         // A phone: the header (bar, selectors, photo, tools) stays put; only the panel below scrolls.
         // The photo takes what the rest leaves (at most 260 dp), so a large font or the keyboard
@@ -162,11 +191,11 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
         PhoneLayout(
             top = {
                 Column {
-                    VisionTopBar(vm) { modelSheet = true }
-                    Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) { ModeSelectors(vm, compact = true) { photoSheet = true } }
+                    VisionTopBar(vm) { onModelSheet() }
+                    Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) { ModeSelectors(vm, compact = true) { onPhotoSheet() } }
                 }
             },
-            photo = { PhotoArea(vm, Modifier.fillMaxSize().padding(horizontal = 16.dp)) { photoSheet = true } },
+            photo = { PhotoArea(vm, Modifier.fillMaxSize().padding(horizontal = 16.dp)) { onPhotoSheet() } },
             tools = {
                 Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ToolRow(vm, compact = true)
@@ -187,11 +216,11 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     } else {
         Row(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                VisionTopBar(vm) { modelSheet = true }
+                VisionTopBar(vm) { onModelSheet() }
                 Column(Modifier.weight(1f).padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ModeSelectors(vm, compact = false) { photoSheet = true }
-                    PhotoArea(vm, Modifier.fillMaxWidth().weight(1f)) { photoSheet = true }
+                    ModeSelectors(vm, compact = false) { onPhotoSheet() }
+                    PhotoArea(vm, Modifier.fillMaxWidth().weight(1f)) { onPhotoSheet() }
                     ToolRow(vm, compact = false)
                 }
             }
@@ -202,8 +231,6 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
             }
         }
     }
-    if (photoSheet) PhotoSheet(vm) { photoSheet = false }
-    if (modelSheet) ModelSheet(vm, onOpenModels) { modelSheet = false }
 }
 
 /**
@@ -478,7 +505,7 @@ private fun PromptRow(vm: VisionViewModel, batch: Boolean) {
     }
 }
 
-/** ＋ 박스 / − 박스 for Text mode in one 44 dp row, with Delete (the tapped box) and Clear; disabled where unsupported. */
+/** ＋ 박스 / − 박스 for Text mode in one 44 dp row, then ↶ (the last box) and ✕ (all); disabled where unsupported. */
 @Composable
 private fun ExemplarRow(vm: VisionViewModel) {
     val ready = vm.supportsExemplars
@@ -499,9 +526,9 @@ private fun ExemplarRow(vm: VisionViewModel) {
                 }
             }
         }
-        if (ready && vm.selectedExemplar != null) FilledTonalIconButton(onClick = { vm.deleteSelectedExemplar() },
-            modifier = Modifier.size(44.dp).testTag("vision_exemplar_delete")) {
-            Icon(Icons.Outlined.DeleteOutline, tr("vision.exemplar.delete"), tint = MaterialTheme.colorScheme.error)
+        FilledTonalIconButton(onClick = { vm.undoExemplar() }, enabled = ready && vm.exemplars.isNotEmpty(),
+            modifier = Modifier.size(44.dp).testTag("vision_exemplar_undo")) {
+            Icon(Icons.AutoMirrored.Outlined.Undo, tr("vision.exemplar.undo"))
         }
         FilledTonalIconButton(onClick = { vm.clearExemplars() }, enabled = ready && vm.exemplars.isNotEmpty(),
             modifier = Modifier.size(44.dp).testTag("vision_exemplar_clear")) {
@@ -531,8 +558,9 @@ private fun ExemplarHelp(vm: VisionViewModel) {
 private fun OverlayView(vm: VisionViewModel) {
     val preview = vm.preview ?: return
     val shape = RoundedCornerShape(16.dp)
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
     Box(Modifier.fillMaxSize().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest, shape)
-        .testTag("vision_canvas"), contentAlignment = Alignment.Center) {
+        .onSizeChanged { viewSize = it }.testTag("vision_canvas"), contentAlignment = Alignment.Center) {
         val base = remember(preview) { preview.toImageBitmap() }
         val over = vm.overlay
         val overBitmap = remember(over) { over?.let { argbToImageBitmap(it, preview.width, preview.height) } }
@@ -685,6 +713,26 @@ private fun OverlayView(vm: VisionViewModel) {
                 }
             }
         }
+        // The tapped box: a ✕ on its top-right corner (24 dp to see, 44 dp to hit) deletes it.
+        val sel = vm.selectedExemplar?.let { vm.exemplars.getOrNull(it) }
+        if (boxMode && img != null && sel != null && viewSize.width > 0) {
+            val fit = Fit.of(preview.width, preview.height, viewSize.width.toFloat(), viewSize.height.toFloat())
+            val s = preview.width.toFloat() / img.width
+            val v = fit.toView(ImgBox(sel.box.x0 * s, sel.box.y0 * s, sel.box.x1 * s, sel.box.y1 * s))
+            val half = with(LocalDensity.current) { 22.dp.toPx() }
+            val x = (v.x1 - half).coerceIn(0f, (viewSize.width - 2 * half).coerceAtLeast(0f))
+            val y = (v.y0 - half).coerceIn(0f, (viewSize.height - 2 * half).coerceAtLeast(0f))
+            val i = vm.selectedExemplar!!
+            Box(Modifier.align(Alignment.TopStart).offset { IntOffset(x.toInt(), y.toInt()) }.size(44.dp)
+                .clickable(onClickLabel = tr("vision.exemplar.delete")) { vm.deleteExemplar(i) }
+                .testTag("vision_exemplar_delete"),
+                contentAlignment = Alignment.Center) {
+                Box(Modifier.size(24.dp).background(MaterialTheme.colorScheme.inverseSurface, CircleShape)
+                    .border(1.5.dp, Color.White, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Close, tr("vision.exemplar.delete"), Modifier.size(16.dp), tint = MaterialTheme.colorScheme.inverseOnSurface)
+                }
+            }
+        }
         // On the photo: which box a drag draws while none is there yet (top-left), the timings (bottom-left).
         if (boxMode && img != null && !encoding && vm.exemplars.isEmpty()) {
             Text(tr("vision.exemplar.hint", tr(if (vm.exemplarPositive) "vision.exemplar.Positive" else "vision.exemplar.Negative")),
@@ -695,7 +743,8 @@ private fun OverlayView(vm: VisionViewModel) {
         vm.timings?.let { t ->
             val parts = listOfNotNull(
                 t.imageMs?.let { tr("vision.chip.encode", secs(it)) },
-                t.clickMs?.let { tr("vision.chip.click", secs(it)) } ?: t.promptMs?.let { tr("vision.chip.segment", secs(it)) },
+                // Only this mode's own step: no click time under the text prompt before it runs, and back.
+                if (clickMode) t.clickMs?.let { tr("vision.chip.click", secs(it)) } else t.promptMs?.let { tr("vision.chip.segment", secs(it)) },
             )
             val full = visionTimingLine(LocalLang.current, t)
             if (parts.isNotEmpty()) Text(parts.joinToString(" · "), color = Color.White, style = MaterialTheme.typography.labelMedium,

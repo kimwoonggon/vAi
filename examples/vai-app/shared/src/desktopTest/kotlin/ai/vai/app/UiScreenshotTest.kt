@@ -285,7 +285,7 @@ class UiScreenshotTest {
         for (e in vm.exemplars) assertTrue(e.box.x0 >= 0f && e.box.x1 <= img.width && e.box.y0 >= 0f && e.box.y1 <= img.height, "image pixels: ${e.box}")
         shot("20_vision_phone_exemplars")
 
-        // Tap the − box: selected, with Delete; a third box is deleted again.
+        // Tap a box: its ✕ shows on the corner; the ✕ deletes it, the snackbar brings it back.
         canvas.performTouchInput { swipe(Offset(width * 0.75f, height * 0.10f), Offset(width * 0.95f, height * 0.30f), 300) }
         waitForIdle()
         assertEquals(3, vm.exemplars.size)
@@ -293,9 +293,24 @@ class UiScreenshotTest {
         waitForIdle()
         assertEquals(2, vm.selectedExemplar)
         shot("21_vision_phone_exemplar_selected")
+        mainClock.autoAdvance = false
         onNodeWithTag("vision_exemplar_delete").performClick()
+        mainClock.advanceTimeBy(500)
+        assertEquals(2, vm.exemplars.size)
+        onNodeWithText("박스를 지웠어요").assertIsDisplayed()
+        shot("21b_vision_phone_exemplar_removed")
+        onNodeWithText("되돌리기").performClick()
+        mainClock.advanceTimeBy(500)
+        mainClock.autoAdvance = true
+        waitForIdle()
+        assertEquals(3, vm.exemplars.size, "restored")
+        // ↶: the last box goes again; Back logic: the next one.
+        onNodeWithTag("vision_exemplar_undo").performClick()
         waitForIdle()
         assertEquals(2, vm.exemplars.size)
+        // A tap off every box lets the selection go.
+        canvas.performTouchInput { click(Offset(width * 0.50f, height * 0.04f)) }
+        waitForIdle()
 
         // Boxes alone run (no text), then text + boxes.
         onNodeWithTag("vision_run").performClick()
