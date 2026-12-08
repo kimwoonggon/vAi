@@ -19,7 +19,11 @@
                cos / exp are not libm's. FP32 limits are therefore rel L2 ~1e-5 ..
                1e-4 per stage; FP16 limits reflect FP16 storage through 32 ViT
                blocks. An instance whose reference score lies within 0.02 of the
-               threshold may flip; it is reported, not failed.
+               threshold may flip; it is reported, not failed. Duplicate queries
+               (two queries the reference puts on one object, boxes within the box
+               limit) may trade places: which of them the decoder keeps is a near
+               tie that rounding can break either way, so outputs are compared
+               through the best one-to-one matching within each such group.
 =============================================================================*/
 
 #ifndef EXPERIMENTAL_SAM3_VERIFY_H
@@ -155,6 +159,7 @@ class Verifier
     std::optional<vai::Checkpoint> fp64_;   // dir/fp64: the same case in float64, if dumped
     bool fp16_;
     bool passed_ = true;
+    std::vector<size_t> match_;   // our query -> the reference query it is compared with (matchDuplicates)
 
     std::vector<float> load64(const std::string& key) const
     {
@@ -225,9 +230,12 @@ public:
     {
         report(name, actual, expected, fp16_ ? limit.fp16 : limit.fp32);
     }
-    void check(const char* name, const std::vector<float>& actual, const std::string& key, const Limit& limit)
+    // per > 0: key holds per-query rows of per values, compared through matchDuplicates' matching.
+    void check(const char* name, const std::vector<float>& actual, const std::string& key, const Limit& limit,
+               size_t per = 0)
     {
-        report(name, actual, load(key), std::max(fp16_ ? limit.fp16 : limit.fp32, noise(key, false)));
+        const std::vector<float> expected = per ? matched(load(key), per) : load(key);
+        report(name, actual, expected, std::max(fp16_ ? limit.fp16 : limit.fp32, noise(key, false)));
     }
     // floorKey [from, from + count): the golden values expected comes from, for the FP32 noise.
     void checkMaxAbs(const char* name, const std::vector<float>& actual, const std::vector<float>& expected,
@@ -237,12 +245,116 @@ public:
         reportMax(name, actual, expected, std::max(fp16_ ? limit.fp16 : limit.fp32, n));
     }
 
+    // Duplicate queries -----------------------------------------------------------------
+    // The decoder sometimes puts two queries on one object, keeps one and suppresses the other
+    // (heldout-c: queries 84 and 171, boxes within 0.8 px, scores 0.837 and 0.056). Which one
+    // wins is a near tie that FP16 rounding can break the other way; the detection is the same.
+    // Two queries are duplicates when the reference puts them on one object, their reference
+    // boxes within the post-processed pixel limit, and either side keeps one of them (score within
+    // eps of the threshold or above). Only the golden's boxes decide who is a duplicate, so our
+    // output cannot make two objects interchangeable. Within each group of duplicates, our queries
+    // are matched one to one with the reference's by the least sum of |logit diff| (the identity
+    // on a tie), and every later check (the all-query outputs, the kept instances, scores, boxes, masks)
+    // compares through that matching, on the usual limits. Queries that are not duplicates are
+    // never re-matched: a swap of two distinct objects fails however close their scores are
+    // (--perturb swap-queries).
+    void matchDuplicates(const std::vector<float>& logits, float presenceLogit, uint32_t width, uint32_t height,
+                         float threshold)
+    {
+        const std::vector<float> refLogits = load("pred_logits"), refBoxes = load("pred_boxes");
+        const size_t Q = refLogits.size();
+        match_.resize(Q);
+        for (size_t q = 0; q < Q; ++q)
+            match_[q] = q;
+        if (logits.size() != Q)
+            return;   // the all-query checks report the size mismatch
+        const float presence = sigmoid(presenceLogit), refPresence = sigmoid(load("presence_logits")[0]);
+        const double eps = 0.02, limit = fp16_ ? kLimits.boxPx16 : kLimits.boxPx32;
+        const double scale[4] = { double(width), double(height), double(width), double(height) };
+        auto px = [&](const std::vector<float>& b, size_t i, size_t j) {
+            double d = 0;
+            for (int k = 0; k < 4; ++k)
+                d = std::max(d, std::abs(double(b[i * 4 + k]) - double(b[j * 4 + k])) * scale[k]);
+            return d;
+        };
+        auto kept = [&](size_t q) {
+            return sigmoid(logits[q]) * presence > threshold - eps ||
+                   sigmoid(refLogits[q]) * refPresence > threshold - eps;
+        };
+        std::vector<size_t> group(Q);   // union-find over the duplicate pairs
+        for (size_t q = 0; q < Q; ++q)
+            group[q] = q;
+        auto root = [&](size_t q) {
+            while (group[q] != q)
+                q = group[q] = group[group[q]];
+            return q;
+        };
+        for (size_t a = 0; a < Q; ++a)
+            for (size_t b = a + 1; b < Q; ++b)
+                if ((kept(a) || kept(b)) && px(refBoxes, a, b) <= limit)
+                    group[root(b)] = root(a);
+
+        size_t groups = 0, moved = 0;
+        for (size_t r = 0; r < Q; ++r)
+        {
+            if (root(r) != r)
+                continue;
+            std::vector<size_t> g;   // ascending: the identity is the first order tried
+            for (size_t q = 0; q < Q; ++q)
+                if (root(q) == r)
+                    g.push_back(q);
+            if (g.size() < 2)
+                continue;
+            ++groups;
+            printf("         duplicate queries");
+            for (size_t q : g)
+                printf(" %zu", q);
+            if (g.size() > 8)   // 8! orders at most; the identity past that
+            {
+                printf(": %zu, too many to match, compared by query\n", g.size());
+                continue;
+            }
+            auto cost = [&](const std::vector<size_t>& to) {
+                double c = 0;
+                for (size_t i = 0; i < g.size(); ++i)
+                    c += std::abs(double(logits[g[i]]) - double(refLogits[to[i]]));
+                return c;
+            };
+            std::vector<size_t> to = g, best = g;
+            double bestCost = cost(g);
+            while (std::next_permutation(to.begin(), to.end()))
+                if (const double c = cost(to); c < bestCost)
+                    bestCost = c, best = to;
+            for (size_t i = 0; i < g.size(); ++i)
+            {
+                match_[g[i]] = best[i];
+                moved += best[i] != g[i];
+                if (best[i] != g[i])
+                    printf(", ours %zu -> reference %zu", g[i], best[i]);
+            }
+            printf("%s\n", best == g ? ": matched by query" : "");
+        }
+        if (groups)
+            printf("         %zu duplicate group(s), %zu queries matched across a duplicate\n", groups, moved);
+    }
+
+    // The reference's per-query rows [Q, per] in our query order (the identity without matchDuplicates).
+    std::vector<float> matched(const std::vector<float>& ref, size_t per) const
+    {
+        if (match_.empty() || ref.size() != match_.size() * per)
+            return ref;
+        std::vector<float> out(ref.size());
+        for (size_t q = 0; q < match_.size(); ++q)
+            std::copy_n(ref.begin() + match_[q] * per, per, out.begin() + q * per);
+        return out;
+    }
+
     // POST ---------------------------------------------------------------------------
     // Our detections against the reference's post_process_instance_segmentation, paired by
-    // query: the reference keeps, in query order, the queries whose sigmoid(logit) x
-    // sigmoid(presence) passes the threshold, so its kept queries follow from its own
-    // pred_logits. An instance only one side keeps must lie within eps of the threshold
-    // (a near-threshold flip, reported); the paired ones are compared.
+    // query (through matchDuplicates' matching): the reference keeps, in query order, the
+    // queries whose sigmoid(logit) x sigmoid(presence) passes the threshold, so its kept
+    // queries follow from its own pred_logits. An instance only one side keeps must lie within
+    // eps of the threshold (a near-threshold flip, reported); the paired ones are compared.
     void checkDetections(const Detections& det, float threshold)
     {
         const std::vector<float> scores = load("post_scores"), boxes = load("post_boxes"), masks = load("post_masks");
@@ -259,11 +371,13 @@ public:
         if (refQuery.size() != K)
             throw std::runtime_error("reference post_scores do not follow from its pred_logits");
 
-        size_t paired = 0, flips = 0, misses = 0;
+        auto ref = [&](uint32_t q) { return q < match_.size() ? match_[q] : size_t(q); };
+        size_t paired = 0, flips = 0, misses = 0, across = 0;
         std::vector<std::pair<size_t, size_t>> pairs;   // (ours, reference)
         for (size_t i = 0; i < det.instances.size(); ++i)
         {
-            const auto at = std::find(refQuery.begin(), refQuery.end(), size_t(det.instances[i].query));
+            const auto at = std::find(refQuery.begin(), refQuery.end(), ref(det.instances[i].query));
+            across += at != refQuery.end() && *at != det.instances[i].query;
             if (at != refQuery.end())
                 pairs.emplace_back(i, size_t(at - refQuery.begin())), ++paired;
             else if (std::abs(det.instances[i].score - threshold) < eps)
@@ -274,13 +388,14 @@ public:
         for (size_t k = 0; k < K; ++k)
         {
             const bool ours = std::any_of(det.instances.begin(), det.instances.end(),
-                                          [&](const Instance& in) { return in.query == refQuery[k]; });
+                                          [&](const Instance& in) { return ref(in.query) == refQuery[k]; });
             if (!ours)
                 (std::abs(scores[k] - threshold) < eps ? flips : misses)++;
         }
         verdict(misses == 0, "kept instances");
-        printf("%zu (reference %zu): %zu paired by query, %zu near-threshold flips (within %.2f), %zu other\n",
-               det.instances.size(), K, paired, flips, eps, misses);
+        printf("%zu (reference %zu): %zu paired by query (%zu across duplicates), %zu near-threshold flips "
+               "(within %.2f), %zu other\n",
+               det.instances.size(), K, paired, across, flips, eps, misses);
 
         double maxScore = 0, maxPx = 0, minIou = 1.0;
         for (auto [i, k] : pairs)

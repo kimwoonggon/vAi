@@ -143,9 +143,15 @@ def _cases(golden, base_args, mutations=(), mixed=False, fp16=True):
 
 
 # --mixed (FP16 weights, FP32 activations) is an experiment, not a gate: SAM3_CONFORMANCE_MIXED=1
-# adds its cases. On heldout-c it detects one circle through another decoder query than the
-# reference (a duplicate-query swap: the same box within 0.2 px, score 0.827 vs 0.837), which the
-# query-paired check counts as a miss.
+# adds its cases.
+#
+# Duplicate queries: on heldout-c the decoder puts queries 84 and 171 on one circle (reference
+# boxes within 0.8 px) and keeps 171 (0.837; 84 scores 0.056). Which of the two wins is a near tie:
+# FP16 (with the tiled attention) and --mixed keep 84 instead, the same box and score. verify.h
+# matches such duplicate groups one to one (decided by the golden's boxes alone), then applies the
+# usual per-query limits. The must-fail swap-queries trades the outputs of the two best-scored
+# DISTINCT objects (heldout-c: 0.860 / 0.857, within the FP16 score limit of each other): the
+# matching must not hide that.
 MIXED = os.environ.get("SAM3_CONFORMANCE_MIXED") == "1"
 
 TINY_ARGS = ["--variant", "tiny"]
@@ -203,7 +209,7 @@ CONFIG = {
     + _cases("heldout-a", [], mixed=True)
     + _cases("heldout-b", [], mixed=True)
     + _cases("heldout-absent", [], mixed=True)
-    + _cases("heldout-c", [], mixed=True)
+    + _cases("heldout-c", [], ["swap-queries"], mixed=True)
     + _cases("heldout-d", [], mixed=True)
     + _cases("sam30-sample", SAM30_ARGS)
     + _cases("sam30-heldout-a", SAM30_ARGS)

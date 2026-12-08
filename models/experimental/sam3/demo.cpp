@@ -8,7 +8,7 @@
                            [--threshold t] [--mask-threshold t] [--out out.png]
                            [--verify dir] [--variant sam3|tiny] [--ckpt dir]
                            [--tokenizer tokenizer.json] [--repeats n]
-                           [--perturb rope|rpb] [--profile]
+                           [--perturb rope|rpb|swap-queries] [--profile]
                  demo-sam3 --point x,y[,label] [--point ...] [--box x1,y1,x2,y2]
                            [--multimask] [--image path] [--out out.png] [--fp32]
                --point      a click (the interactive head): image pixels, label 1
@@ -38,7 +38,10 @@
                             records no query and is unaffected. There, set
                             VAI_NODE_TIMING=1: host time per node instead.
                --perturb    a deliberate fault --verify must catch: the ViT's RoPE
-                            pairs left in HF's order, the decoder's BoxRPB zeroed
+                            pairs left in HF's order, the decoder's BoxRPB zeroed,
+                            or (swap-queries) the outputs of the two best-scored
+                            distinct objects swapped between their queries (a
+                            reordering the duplicate-query matching must not hide)
   Assets       data/ckpts/sam3/facebook-sam3.1/model.safetensors (gated, SAM
                License: accept the terms at huggingface.co/facebook/sam3.1,
                then prepare-assets.py, which remaps sam3.1_multiplex.pt's
@@ -180,7 +183,8 @@ Options parseOptions(int argc, char** argv)
     }
     if (o.variant != "sam3" && o.variant != "tiny")
         throw std::invalid_argument("--variant sam3 or tiny");
-    static const char* faults[] = { "", "rope", "rpb", "swap-xy", "pe-scale", "image-pe", "add-no-memory" };
+    static const char* faults[] = { "",        "rope",     "rpb",      "swap-queries",
+                                    "swap-xy", "pe-scale", "image-pe", "add-no-memory" };
     if (std::find(std::begin(faults), std::end(faults), o.perturb) == std::end(faults))
         throw std::invalid_argument("unknown --perturb " + o.perturb);
     if (o.imagePath.empty())
@@ -328,7 +332,36 @@ void writeOverlay(const std::string& path, const std::string& imagePath, const s
 }
 
 
-void verifyStages(s3::Verifier& v, s3::Detector& det, const s3::Outputs& o)
+// --perturb swap-queries: the top-scored query's outputs (logit, box, mask) traded with those of
+// the best-scored query on another object (a box edge more than 10 px away; not a duplicate
+// query). Their scores may be within the FP16 limit of each other (heldout-c: 0.860 / 0.857):
+// only the query pairing can tell.
+void swapDistinctQueries(s3::Outputs& o, uint32_t W, uint32_t H)
+{
+    const size_t Q = o.logits.size(), plane = size_t(o.maskSize) * o.maskSize;
+    const float scale[4] = { float(W), float(H), float(W), float(H) };
+    auto far = [&](size_t a, size_t b) {
+        for (int k = 0; k < 4; ++k)
+            if (std::abs(o.boxes[a * 4 + k] - o.boxes[b * 4 + k]) * scale[k] > 10.0f)
+                return true;
+        return false;
+    };
+    const size_t a = size_t(std::max_element(o.logits.begin(), o.logits.end()) - o.logits.begin());
+    size_t b = Q;
+    for (size_t q = 0; q < Q; ++q)
+        if (q != a && far(a, q) && (b == Q || o.logits[q] > o.logits[b]))
+            b = q;
+    if (b == Q)
+        throw std::runtime_error("--perturb swap-queries: no second object");
+    printf("Deliberate fault: queries %zu and %zu swapped (sigmoid(logit) %.4f, %.4f)\n", a, b,
+           s3::sigmoid(o.logits[a]), s3::sigmoid(o.logits[b]));
+    std::swap(o.logits[a], o.logits[b]);
+    std::swap_ranges(o.boxes.begin() + a * 4, o.boxes.begin() + a * 4 + 4, o.boxes.begin() + b * 4);
+    std::swap_ranges(o.masks.begin() + a * plane, o.masks.begin() + (a + 1) * plane, o.masks.begin() + b * plane);
+}
+
+
+void verifyStages(s3::Verifier& v, s3::Detector& det, const s3::Outputs& o, const s3::Detections& dets, float threshold)
 {
     const auto& m = det.cfg;
     const auto& L = s3::kLimits;
@@ -377,9 +410,12 @@ void verifyStages(s3::Verifier& v, s3::Detector& det, const s3::Outputs& o)
     v.check("decoder queries (normed)", f(st.normed), "dec_queries", L.decoder);
 
     printf("\n=== Comparison (%s), outputs ===\n", v.fp16() ? "FP16" : "FP32");
-    v.checkMaxAbs("pred_logits", o.logits, v.load("pred_logits"), L.logits, "pred_logits");
+    // Per query from here on, through the duplicate-query matching (verify.h).
+    v.matchDuplicates(o.logits, o.presence, dets.width, dets.height, threshold);
+    const std::vector<float> refLogits = v.matched(v.load("pred_logits"), 1);
+    const std::vector<float> refOutBoxes = v.matched(v.load("pred_boxes"), 4);
+    v.checkMaxAbs("pred_logits", o.logits, refLogits, L.logits, "pred_logits");
     v.checkMaxAbs("presence_logits", { o.presence }, v.load("presence_logits"), L.logits, "presence_logits");
-    const std::vector<float> refLogits = v.load("pred_logits"), refOutBoxes = v.load("pred_boxes");
     v.checkMaxAbs("pred_boxes (xyxy)", o.boxes, refOutBoxes, L.boxes, "pred_boxes");
     {
         // Where the worst box and logit sit: a query far under the threshold moves the
@@ -397,7 +433,7 @@ void verifyStages(s3::Verifier& v, s3::Detector& det, const s3::Outputs& o)
         worst("logit", o.logits, refLogits, 1);
         worst("box", o.boxes, refOutBoxes, 4);
     }
-    v.check("pred_masks", o.masks, "pred_masks", L.masks);
+    v.check("pred_masks", o.masks, "pred_masks", L.masks, size_t(o.maskSize) * o.maskSize);
     v.check("semantic_seg", f(det.semantic()), "semantic_seg", L.masks);
 }
 
@@ -687,7 +723,11 @@ int run(Options o)
         det.visionNet().printProfile();
     }
 
-    const s3::Detections dets = det.results(o.threshold, o.maskThreshold);
+    s3::Outputs outs = det.outputs();
+    if (o.perturb == "swap-queries")
+        swapDistinctQueries(outs, W, H);
+    const s3::Detections dets = s3::postProcess(outs.logits, outs.presence, outs.boxes, outs.masks, outs.maskSize,
+                                                outs.maskSize, W, H, o.threshold, o.maskThreshold);
     printf("\n=== Detections (threshold %.2f, presence %.4f) ===\n", o.threshold, dets.presence);
     for (size_t k = 0; k < dets.instances.size(); ++k)
     {
@@ -720,7 +760,7 @@ int run(Options o)
     if (!verifier)
         return 0;
 
-    verifyStages(*verifier, det, det.outputs());
+    verifyStages(*verifier, det, outs, dets, o.threshold);
     printf("\n=== Comparison (%s), post-processing ===\n", fp16 ? "FP16" : "FP32");
     verifier->checkDetections(dets, o.threshold);
     verifier->checkFinite("finite (logits, boxes, masks)", last);
