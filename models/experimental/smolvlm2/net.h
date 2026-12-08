@@ -52,8 +52,8 @@ struct ModelConfig
         return patchesPerSide() * patchesPerSide() / (downsample * downsample);
     }
 
-    static constexpr ModelConfig _256M() { return { .variant = "256M", .language = llama(30, 576, 3, 1536) }; }
-    static constexpr ModelConfig _500M() { return { .variant = "500M", .language = llama(32, 960, 5, 2560) }; }
+    static constexpr ModelConfig _256M() { return { .variant = "256M", .language = llamaDecoder(30, 576, 3, 1536) }; }
+    static constexpr ModelConfig _500M() { return { .variant = "500M", .language = llamaDecoder(32, 960, 5, 2560) }; }
 
     // A preset by its checkpoint folder's name (the demo's --size).
     static constexpr ModelConfig get(std::string_view variant)
@@ -78,7 +78,7 @@ private:
         };
     }
 
-    static constexpr vai::TransformerConfig llama(
+    static constexpr vai::TransformerConfig llamaDecoder(
         uint32_t nBlocks, uint32_t embedDim, uint32_t numKVHeads, uint32_t ffnHiddenDim)
     {
         return {
