@@ -64,7 +64,13 @@ interface TextEngineProvider {
 
     /** Asks a running load / generation to stop at its next token or phase (any thread). */
     fun requestStop()
+
+    /** The model's files on disk; null: not tracked here (always loadable, e.g. a stub). */
+    fun installState(spec: ModelSpec): ai.vai.app.model.InstallState? = null
 }
+
+/** Whether a model's files are there: the picker marks the rest and Load is off for them. */
+enum class Installed { Yes, Missing, Partial }
 
 /**
  * Bytes -> text for a token stream: a token may end in the middle of a UTF-8 character, so the

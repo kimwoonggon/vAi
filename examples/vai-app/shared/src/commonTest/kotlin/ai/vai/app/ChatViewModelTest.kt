@@ -27,17 +27,28 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModelTest {
-    private fun TestScope.vm(task: Task = Task.LLM, provider: ScriptedProvider = ScriptedProvider()) =
+    private fun TestScope.unloadedVm(task: Task = Task.LLM, provider: ScriptedProvider = ScriptedProvider()) =
         ChatViewModel(task, provider, this, StandardTestDispatcher(testScheduler))
 
+    /** A view-model with its model loaded (the Load button), as a user has it before sending. */
+    private fun TestScope.vm(task: Task = Task.LLM, provider: ScriptedProvider = ScriptedProvider()) =
+        unloadedVm(task, provider).also { it.load(); advanceUntilIdle() }
+
     @Test
-    fun firstMessageLoadsThenStreamsTheReply() = runTest {
+    fun nothingLoadsUntilLoadThenTheReplyStreams() = runTest {
         val p = ScriptedProvider(reply = "Paris is the capital of France.", pieces = 5)
-        val vm = vm(provider = p)
+        val vm = unloadedVm(provider = p)
         assertEquals(EngineState.NotLoaded, vm.engineState)
         val seen = mutableListOf<String>()
         p.betweenPieces = { seen += "x" }
         vm.input = "  Capital of France?  "
+        // No silent load: the message stays in the field and the screen asks for Load.
+        assertNull(vm.send()); advanceUntilIdle()
+        assertTrue(p.loads.isEmpty() && vm.messages.isEmpty())
+        assertEquals("load_first", vm.notice)
+        assertEquals("  Capital of France?  ", vm.input)
+        vm.load(); advanceUntilIdle()
+        assertNull(vm.notice)
         vm.send(); advanceUntilIdle()
         assertEquals(listOf("gemma3-1b" to true), p.loads)
         assertIs<EngineState.Ready>(vm.engineState)
@@ -102,7 +113,10 @@ class ChatViewModelTest {
         assertEquals(EngineState.NotLoaded, vm.engineState)
         assertTrue(vm.messages.isEmpty())
         vm.changeFp16(false)
-        vm.input = "b"; vm.send(); advanceUntilIdle()
+        vm.input = "b"
+        assertNull(vm.send(), "a switch unloads: Load again first")
+        vm.load(); advanceUntilIdle()
+        vm.send(); advanceUntilIdle()
         assertEquals(listOf("gemma3-1b" to true, "llama3-1b" to false), p.loads)
         assertEquals(EngineState.Ready(12.0, false), vm.engineState)
     }
@@ -114,7 +128,7 @@ class ChatViewModelTest {
         assertTrue(llm.attachments.isEmpty())
 
         val p = ScriptedProvider()
-        val vlm = vm(Task.VLM, p)
+        val vlm = unloadedVm(Task.VLM, p)
         assertEquals("smolvlm2-500m", vlm.selectedId, "SmolVLM2 500M is the VLM default")
         vlm.select("qwen3vl-2b")
         assertEquals(4, vlm.selected.maxImagesPerTurn)
@@ -127,6 +141,7 @@ class ChatViewModelTest {
         assertEquals(listOf("/1.png", "/3.png", "/4.png"), vlm.attachments.toList())
         assertNull(vlm.notice)
         vlm.input = "what is this?"
+        vlm.load(); advanceUntilIdle()
         vlm.send(); advanceUntilIdle()
         assertEquals(listOf("/1.png", "/3.png", "/4.png"), p.engines.single().turns.single().second, "sent in order")
         assertEquals(listOf("/1.png", "/3.png", "/4.png"), vlm.messages[0].images)
@@ -135,6 +150,7 @@ class ChatViewModelTest {
         vlm.attach(listOf("/x.png", "/y.png"))
         assertEquals(listOf("/x.png", "/y.png"), vlm.attachments.toList())
         // images alone are a turn
+        vlm.load(); advanceUntilIdle()
         vlm.send(); advanceUntilIdle()
         assertEquals(2, vlm.messages.size)
         // switching to a model with a lower limit trims the attachments
@@ -166,13 +182,37 @@ class ChatViewModelTest {
     }
 
     @Test
-    fun loadFailureShowsOnTheReplyAndState() = runTest {
+    fun loadFailureShowsInTheStateAndNothingIsSent() = runTest {
         val p = ScriptedProvider(failLoad = "no weights")
         val vm = vm(provider = p)
-        vm.input = "hi"; vm.send(); advanceUntilIdle()
         assertEquals(EngineState.Failed("no weights"), vm.engineState)
-        assertEquals("no weights", vm.messages[1].error)
+        vm.input = "hi"
+        assertNull(vm.send()); advanceUntilIdle()
+        assertTrue(vm.messages.isEmpty())
         assertFalse(vm.generating)
+    }
+
+    @Test
+    fun loadingAMissingModelEndsInAnErrorStateNotACrash() = runTest {
+        // As the native provider does for files not there: load throws IllegalStateException.
+        val p = ScriptedProvider(failLoad = "model files not downloaded (Models tab): /m/llama3-1b")
+        p.install["llama3-1b"] = ai.vai.app.model.InstallState(bytesPresent = 0, complete = false)
+        p.install["gemma3-1b"] = ai.vai.app.model.InstallState(bytesPresent = 1234, complete = false)
+        val vm = unloadedVm(provider = p)
+        assertEquals(ai.vai.app.chat.Installed.Partial, vm.installed(vm.selected))
+        vm.select("llama3-1b")
+        assertEquals(ai.vai.app.chat.Installed.Missing, vm.installed(vm.selected))
+        vm.load(); advanceUntilIdle()   // an uncaught throw here would fail runTest
+        assertEquals(EngineState.Failed("model files not downloaded (Models tab): /m/llama3-1b"), vm.engineState)
+        assertFalse(vm.isLoaded)
+        vm.input = "hi"
+        assertNull(vm.send())
+        assertTrue(vm.messages.isEmpty())
+        // Installed later: the state reads again and Load works.
+        p.install.remove("llama3-1b"); p.failLoad = null; vm.refreshInstall()
+        assertEquals(ai.vai.app.chat.Installed.Yes, vm.installed(vm.selected))
+        vm.load(); advanceUntilIdle()
+        assertTrue(vm.isLoaded)
     }
 
     @Test

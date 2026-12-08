@@ -26,6 +26,7 @@ class ChatStreamingTest {
         p.betweenPieces = { i -> if (i == 1) gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }
         val worker = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         val vm = ChatViewModel(Task.LLM, p, this, worker)
+        vm.load().join()
         vm.input = "hi"
         vm.send()
         val deadline = System.currentTimeMillis() + 10_000

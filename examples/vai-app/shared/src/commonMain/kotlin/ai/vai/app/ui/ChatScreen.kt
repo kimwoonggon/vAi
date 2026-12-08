@@ -1,46 +1,59 @@
 /*=============================================================================
   Written by   (contributor)
   UI           The VLM and LLM tabs (one screen, the view-model's task picks
-               the title and whether images can be attached): model, precision
-               and sampling on the left, the conversation on the right with
-               the streaming reply, its statistics, and the composer (images,
-               text, send / stop).
+               the title and whether images can be attached). The conversation
+               takes the screen: a slim bar on top (model, status, settings),
+               the bubbles, and the composer pinned at the bottom (images,
+               text, send / stop). Model, precision, load and sampling live in
+               a bottom sheet on a phone and a side panel on a wide window.
 =============================================================================*/
 
 package ai.vai.app.ui
 
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.material3.TextButton
-import androidx.compose.foundation.layout.heightIn
+import ai.vai.app.chat.Installed
+
 import ai.vai.app.chat.ChatMessage
 import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.chat.EngineState
 import ai.vai.app.chat.Role
-import ai.vai.app.i18n.tr
 import ai.vai.app.i18n.LocalLang
+import ai.vai.app.i18n.tr
 import ai.vai.app.model.MemoryBudget
 import ai.vai.app.model.Task
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -48,37 +61,53 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.PhotoCamera
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -87,41 +116,100 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(vm: ChatViewModel) {
-    if (LocalCompact.current) {
-        // A phone: the model and sampling settings fold away above the conversation.
-        var open by remember { mutableStateOf(vm.engineState !is EngineState.Ready) }
-        Column(Modifier.fillMaxSize()) {
-            ScreenTitle(tr(if (vm.task == Task.VLM) "chat.vlm.title" else "chat.llm.title")) {
-                TextButton(onClick = { open = !open }, modifier = Modifier.testTag("chat_settings_toggle")) {
-                    Text(tr(if (open) "chat.settings.hide" else "chat.settings.show"))
-                }
-            }
-            if (open) Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+fun ChatScreen(vm: ChatViewModel, onOpenModels: ((modelId: String) -> Unit)? = null) {
+    LaunchedEffect(vm) { vm.refreshInstall() }   // a download in the Models tab may have finished
+    androidx.compose.runtime.CompositionLocalProvider(LocalOpenModels provides onOpenModels) { ChatBody(vm) }
+}
+
+/** Opens the Models tab on a model (to download it, or download it again). */
+private val LocalOpenModels = androidx.compose.runtime.staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatBody(vm: ChatViewModel) {
+    val compact = LocalCompact.current
+    Row(Modifier.fillMaxSize()) {
+        if (!compact && vm.settingsOpen) {
+            // A wide window: the settings stay beside the chat while open.
+            Column(Modifier.width(340.dp).fillMaxHeight().verticalScroll(rememberScrollState()).testTag("chat_settings_panel")) {
+                Spacer(Modifier.height(8.dp))
                 ModelPanel(vm)
                 SamplingPanel(vm)
             }
+            VerticalDivider()
+        }
+        Column(Modifier.weight(1f).fillMaxHeight().imePadding()) {
+            ChatTopBar(vm, onSettings = { vm.settingsOpen = !vm.settingsOpen })
+            HorizontalDivider()
+            vm.unavailableReason?.let {
+                Text(tr("chat.unavailable", it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("chat_unavailable"))
+            }
             Conversation(vm, Modifier.weight(1f))
             Composer(vm)
         }
-        return
     }
-    Row(Modifier.fillMaxSize()) {
-        Column(Modifier.width(340.dp).fillMaxHeight().verticalScroll(rememberScrollState())) {
-            ScreenTitle(tr(if (vm.task == Task.VLM) "chat.vlm.title" else "chat.llm.title"))
-            ModelPanel(vm)
-            SamplingPanel(vm)
+    if (compact && vm.settingsOpen) {
+        // A phone: the settings open as a bottom sheet over the chat.
+        ModalBottomSheet(onDismissRequest = { vm.settingsOpen = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            modifier = Modifier.testTag("chat_settings_sheet")) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
+                ModelPanel(vm)
+                SamplingPanel(vm)
+            }
         }
-        VerticalDivider()
-        Column(Modifier.weight(1f).fillMaxHeight()) {
-            Conversation(vm, Modifier.weight(1f))
-            Composer(vm)
+    }
+}
+
+/** One slim row: which model, whether it is loaded, the settings. */
+@Composable
+private fun ChatTopBar(vm: ChatViewModel, onSettings: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 12.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (!LocalCompact.current) Text(if (vm.task == Task.VLM) "VLM" else "LLM", style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(end = 8.dp))   // on a phone the tab bar already says which
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            AssistChip(
+                onClick = onSettings,
+                label = { Text(vm.selected.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Outlined.Memory, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                modifier = Modifier.weight(1f, fill = false).testTag("chat_model_chip"),
+            )
+            Spacer(Modifier.width(8.dp))
+            StatusDot(vm.engineState)
         }
+        MonitorChip()
+        LocalLangToggle.current?.let { toggle ->
+            IconButton(onClick = toggle, modifier = Modifier.testTag("lang_toggle")) { Icon(Icons.Outlined.Language, tr("lang.toggle")) }
+        }
+        IconButton(onClick = onSettings, modifier = Modifier.testTag("chat_settings_toggle")) {
+            Icon(Icons.Outlined.Settings, tr(if (vm.settingsOpen) "chat.settings.hide" else "chat.settings.show"))
+        }
+    }
+    if (vm.engineState is EngineState.Loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun StatusDot(s: EngineState) {
+    val (color, text) = when (s) {
+        EngineState.NotLoaded -> MaterialTheme.colorScheme.outline to tr("chat.status.notLoaded")
+        is EngineState.Loading -> MaterialTheme.colorScheme.tertiary to tr("chat.status.loading")
+        is EngineState.Ready -> Color(0xFF2E9E5B) to tr("chat.status.ready", if (s.fp16) "FP16" else "FP32")
+        is EngineState.Failed -> MaterialTheme.colorScheme.error to tr("chat.status.failed")
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("chat_status")) {
+        Box(Modifier.size(8.dp).background(color, CircleShape))
+        Spacer(Modifier.width(6.dp))
+        Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }
 
@@ -132,7 +220,12 @@ private fun ModelPanel(vm: ChatViewModel) {
         val sel = vm.selected
         ModelDropdown(vm.models, vm.selectedId, { vm.select(it) }, tagPrefix = "chat_model",
             modifier = Modifier.fillMaxWidth(), enabled = !vm.generating,
-            supporting = "${sel.licence.name} · ${mib(MemoryBudget.total(sel, true))} FP16 · vAi")
+            supporting = "${sel.licence.name} · ${mib(MemoryBudget.total(sel, true))} FP16 · vAi",
+            installNote = { installNote(vm.installed(it)) })
+        if (vm.installed(sel) != Installed.Yes) {
+            Spacer(Modifier.height(8.dp))
+            NotInstalledHint(vm)
+        }
         Spacer(Modifier.height(8.dp))
         Text(tr("chat.precision"), style = MaterialTheme.typography.labelLarge)
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 4.dp)) {
@@ -145,7 +238,7 @@ private fun ModelPanel(vm: ChatViewModel) {
         when (val s = vm.engineState) {
             EngineState.NotLoaded -> Text(tr("chat.notLoaded"), style = MaterialTheme.typography.bodySmall)
             is EngineState.Loading -> {
-                Text(tr("chat.loading", s.stage), style = MaterialTheme.typography.bodySmall)
+                Text(tr("chat.loading", tr("chat.stage.${s.stage}")), style = MaterialTheme.typography.bodySmall)
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
             }
             is EngineState.Ready -> Badge(tr("chat.ready", s.loadMillis.roundToInt(), if (s.fp16) "FP16" else "FP32"), good = true,
@@ -153,15 +246,18 @@ private fun ModelPanel(vm: ChatViewModel) {
             is EngineState.Failed -> Text(tr("chat.failed", s.message), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall)
         }
-        vm.unavailableReason?.let {
-            Spacer(Modifier.height(4.dp))
-            Text(tr("chat.unavailable", it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.testTag("chat_unavailable"))
-        }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { vm.load() }, enabled = vm.engineState !is EngineState.Loading && !vm.generating,
-                modifier = Modifier.testTag("chat_load")) { Text(tr("chat.load")) }
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (vm.engineState is EngineState.Ready) {
+                OutlinedButton(onClick = { vm.unload() }, enabled = !vm.generating, modifier = Modifier.testTag("chat_unload")) {
+                    Text(tr("chat.unload"))
+                }
+            } else {
+                OutlinedButton(onClick = { vm.load() },
+                    enabled = vm.engineState !is EngineState.Loading && !vm.generating && vm.installed(vm.selected) == Installed.Yes,
+                    modifier = Modifier.testTag("chat_load")) { Text(tr("chat.load")) }
+            }
             OutlinedButton(onClick = { vm.newChat() }, enabled = !vm.generating, modifier = Modifier.testTag("chat_new")) {
                 Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.newChat"))
             }
@@ -188,22 +284,108 @@ private fun SamplingPanel(vm: ChatViewModel) {
 
 @Composable
 private fun Conversation(vm: ChatViewModel, modifier: Modifier) {
-    val list = rememberLazyListState()
-    val last = vm.messages.lastOrNull()
-    LaunchedEffect(vm.messages.size, last?.text?.length) {
-        if (vm.messages.isNotEmpty()) list.scrollToItem(vm.messages.lastIndex)
-    }
     if (vm.messages.isEmpty()) {
-        Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text(tr(if (vm.task == Task.VLM) "chat.empty.vlm" else "chat.empty"), style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        EmptyChat(vm, modifier)
         return
     }
-    LazyColumn(modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("chat_messages"), state = list) {
-        itemsIndexed(vm.messages) { i, m -> Bubble(m, Modifier.testTag("chat_msg_$i")) }
-        if (vm.notice == "context_full") item {
-            Text(tr("chat.contextFull"), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp))
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    // Follow the reply while it streams, until the reader scrolls up; scrolling back down follows again.
+    var follow by remember { mutableStateOf(true) }
+    val atBottom by remember { derivedStateOf { !list.canScrollForward } }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress }.collect { scrolling -> if (!scrolling) follow = !list.canScrollForward }
+    }
+    val last = vm.messages.lastOrNull()
+    LaunchedEffect(vm.messages.size) { follow = true }   // a new turn: back to the bottom
+    LaunchedEffect(vm.messages.size, last?.text?.length, last?.stats, follow) {
+        if (follow && vm.messages.isNotEmpty()) {
+            list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+            list.scrollBy(100_000f)
+        }
+    }
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(Modifier.fillMaxSize().testTag("chat_messages"), state = list,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+            itemsIndexed(vm.messages) { i, m -> Bubble(m, Modifier.testTag("chat_msg_$i")) }
+            if (vm.notice == "context_full") item {
+                Text(tr("chat.contextFull"), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp))
+            }
+        }
+        if (!follow && !atBottom) SmallFloatingActionButton(
+            onClick = { follow = true; scope.launch { list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)); list.scrollBy(100_000f) } },
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).testTag("chat_jump"),
+        ) { Icon(Icons.Outlined.KeyboardArrowDown, tr("chat.jump")) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmptyChat(vm: ChatViewModel, modifier: Modifier) {
+    val vlm = vm.task == Task.VLM
+    Column(modifier.fillMaxWidth().padding(24.dp).testTag("chat_empty"), verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        if (!vm.isLoaded) {
+            // Nothing loads by itself: say so, with the load one tap away.
+            LoadFirst(vm)
+            Spacer(Modifier.height(16.dp))
+        }
+        Text(tr(if (vlm) "chat.empty.vlm" else "chat.empty"), style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(12.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+            for (k in 1..3) {
+                val text = tr("chat.example.${if (vlm) "vlm" else "llm"}.$k")
+                SuggestionChip(onClick = { vm.input = text }, label = { Text(text) }, modifier = Modifier.testTag("chat_example_$k"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun installNote(i: Installed): String? = when (i) {
+    Installed.Yes -> null
+    Installed.Missing -> tr("chat.notInstalled.short")
+    Installed.Partial -> tr("chat.partial.short")
+}
+
+/** The selected model's files are not (all) there: say so, with the way to the Models tab. */
+@Composable
+private fun NotInstalledHint(vm: ChatViewModel) {
+    val partial = vm.installed(vm.selected) == Installed.Partial
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.testTag("chat_not_installed")) {
+        Text(tr(if (partial) "chat.partial" else "chat.notInstalled", vm.selected.displayName),
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        LocalOpenModels.current?.let { open ->
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { open(vm.selectedId) }, modifier = Modifier.testTag("chat_open_models")) {
+                Text(tr(if (partial) "chat.redownload" else "chat.openModels"))
+            }
+        }
+    }
+}
+
+/** "Load the model first" with a one-tap Load (or the load's progress / failure). */
+@Composable
+private fun LoadFirst(vm: ChatViewModel) {
+    if (vm.installed(vm.selected) != Installed.Yes) { NotInstalledHint(vm); return }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.testTag("chat_load_first")) {
+        Text(tr("chat.loadFirst", vm.selected.displayName), style = MaterialTheme.typography.bodyMedium,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        when (val s = vm.engineState) {
+            is EngineState.Loading -> {
+                Text(tr("chat.loading", tr("chat.stage.${s.stage}")), style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(Modifier.width(200.dp).padding(top = 4.dp))
+            }
+            else -> {
+                if (s is EngineState.Failed) Text(tr("chat.failed", s.message), color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { vm.load() }, enabled = !vm.generating, modifier = Modifier.testTag("chat_load_now")) {
+                    Text(tr("chat.loadNow", if (vm.fp16) "FP16" else "FP32"))
+                }
+            }
         }
     }
 }
@@ -211,111 +393,158 @@ private fun Conversation(vm: ChatViewModel, modifier: Modifier) {
 @Composable
 private fun Bubble(m: ChatMessage, modifier: Modifier) {
     val user = m.role == Role.User
-    Row(modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Surface(
-            color = if (user) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.widthIn(max = 720.dp),
-        ) {
-            Column(Modifier.padding(12.dp)) {
-                Text(tr(if (user) "chat.you" else "chat.model.reply"), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (m.images.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState())) {
-                    for (path in m.images) Thumb(path, if (m.images.size > 2) 88 else 120)
+    var viewing by remember { mutableStateOf<Int?>(null) }
+    Column(modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+        // At most 86 % of the width; a short message shrinks to its text.
+        Box(Modifier.fillMaxWidth(0.86f), contentAlignment = if (user) Alignment.TopEnd else Alignment.TopStart) {
+            Surface(
+                color = if (user) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(18.dp, 18.dp, if (user) 4.dp else 18.dp, if (user) 18.dp else 4.dp),
+                modifier = Modifier.widthIn(min = 48.dp),
+            ) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    if (m.images.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(bottom = 6.dp).horizontalScroll(rememberScrollState())) {
+                            m.images.forEachIndexed { i, path ->
+                                NumberedThumb(path, if (m.images.size > 2) 72 else 112, i + 1,
+                                    Modifier.clickable { viewing = i }.testTag("chat_thumb_$i"))
+                            }
+                        }
+                    }
+                    when {
+                        m.streaming && m.text.isEmpty() -> TypingDots()
+                        m.text.isNotEmpty() -> SelectionContainer {
+                            Text(m.text + if (m.streaming) " ▍" else "", style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                    m.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 }
-                SelectionContainer {
-                    Text(m.text + if (m.streaming) " ▍" else "", style = MaterialTheme.typography.bodyLarge)
-                }
-                m.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                m.stats?.let { s ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        chatTimingLine(LocalLang.current, s),
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.testTag("chat_stats"),
-                    )
-                }
+            }
+        }
+        m.stats?.let { s ->
+            Text(chatTimingLine(LocalLang.current, s), style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 2.dp).testTag("chat_stats"))
+        }
+    }
+    viewing?.let { i -> ImageViewer(m.images, i) { viewing = null } }
+}
+
+@Composable
+private fun TypingDots() {
+    val t = rememberInfiniteTransition()
+    Row(Modifier.padding(vertical = 6.dp).testTag("chat_typing"), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        for (k in 0 until 3) {
+            val a by t.animateFloat(0.25f, 1f, infiniteRepeatable(tween(600, delayMillis = k * 150), RepeatMode.Reverse))
+            Box(Modifier.size(8.dp).alpha(a).background(MaterialTheme.colorScheme.onSurfaceVariant, CircleShape))
+        }
+    }
+}
+
+@Composable
+private fun ImageViewer(paths: List<String>, index: Int, onClose: () -> Unit) {
+    val platform = LocalPlatform.current
+    val path = paths[index]
+    val bitmap = remember(path) { platform.thumbnail(path, 1600) }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.92f)).clickable(onClick = onClose).testTag("chat_image_viewer")) {
+            if (bitmap != null) Image(bitmap, path, Modifier.fillMaxSize().padding(16.dp), contentScale = ContentScale.Fit)
+            Text(tr("chat.imageN", index + 1, paths.size), color = Color.White, style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.align(Alignment.TopStart).padding(20.dp))
+            IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).testTag("chat_image_close")) {
+                Icon(Icons.Outlined.Close, tr("common.close"), tint = Color.White)
             }
         }
     }
 }
 
 @Composable
-private fun Thumb(path: String, side: Int) {
+private fun Thumb(path: String, side: Int, modifier: Modifier = Modifier) {
     val platform = LocalPlatform.current
-    val bitmap = remember(path, side) { platform.thumbnail(path, side) }
-    if (bitmap != null) Image(bitmap, path, Modifier.size(side.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
-    else Box(Modifier.size(side.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+    val bitmap = remember(path, side) { platform.thumbnail(path, side * 2) }
+    if (bitmap != null) Image(bitmap, path, modifier.size(side.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
+    else Box(modifier.size(side.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp)),
         contentAlignment = Alignment.Center) { Text(path.substringAfterLast('/'), style = MaterialTheme.typography.labelSmall) }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NumberedThumb(path: String, side: Int, n: Int, modifier: Modifier = Modifier) {
+    Box(modifier) {
+        Thumb(path, side)
+        Text("$n", style = MaterialTheme.typography.labelSmall, color = Color.White,
+            modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)
+                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp)).padding(horizontal = 5.dp, vertical = 1.dp))
+    }
+}
+
 @Composable
 private fun Composer(vm: ChatViewModel) {
     val platform = LocalPlatform.current
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            if (vm.task == Task.VLM) {
-                val max = vm.selected.maxImagesPerTurn
-                if (vm.attachments.isNotEmpty()) {
-                    // In the order they will be sent; each with its own remove button.
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()).testTag("chat_attachments")) {
+    val vlm = vm.task == Task.VLM
+    val max = vm.selected.maxImagesPerTurn
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 2.dp) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
+            if (vlm && vm.attachments.isNotEmpty()) {
+                // In the order they will be sent; each with its own remove button.
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()).testTag("chat_attachments")) {
                         vm.attachments.forEachIndexed { i, path ->
                             Box {
-                                Thumb(path, 72)
-                                IconButton(onClick = { vm.removeAttachment(i) }, enabled = !vm.generating,
-                                    modifier = Modifier.size(28.dp).align(Alignment.TopEnd)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
-                                        .testTag("chat_remove_$i")) {
-                                    Icon(Icons.Outlined.Close, tr("chat.removeImage", i + 1), Modifier.size(16.dp))
+                                NumberedThumb(path, 56, i + 1)
+                                Box(Modifier.align(Alignment.TopEnd).size(22.dp).clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.6f))
+                                    .clickable(enabled = !vm.generating) { vm.removeAttachment(i) }.testTag("chat_remove_$i"),
+                                    contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Outlined.Close, tr("chat.removeImage", i + 1), Modifier.size(14.dp), tint = Color.White)
                                 }
-                                Text("${i + 1}", style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.align(Alignment.BottomStart)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 4.dp))
                             }
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Text(tr("chat.attachCount", vm.attachments.size, max), style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp, end = 4.dp))
                 }
-                FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = { platform.pickImagesAsync(max - vm.attachments.size > 1) { vm.attach(it) } },
-                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_attach")) {
-                        Icon(Icons.Outlined.AddPhotoAlternate, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.attach"))
-                    }
-                    if (platform.canCapture) FilledTonalButton(onClick = { platform.capturePhotos { paths, _ -> vm.attach(paths) } },
-                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_camera")) {
-                        Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.camera"))
-                    }
-                    Text(tr("chat.attachCount", vm.attachments.size, max), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
-                }
-                if (vm.notice == "attach_limit") Text(tr("chat.attachLimitHit", max), color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(8.dp))
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
+            if (vm.messages.isNotEmpty() && !vm.isLoaded) Box(Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                contentAlignment = Alignment.Center) { LoadFirst(vm) }
+            if (vlm && vm.notice == "attach_limit") Text(tr("chat.attachLimitHit", max), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp, bottom = 4.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                if (vlm) {
+                    IconButton(onClick = { platform.pickImagesAsync(max - vm.attachments.size > 1) { vm.attach(it) } },
+                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_attach")) {
+                        Icon(Icons.Outlined.AddPhotoAlternate, tr("chat.attach"))
+                    }
+                    if (platform.canCapture) IconButton(onClick = { platform.capturePhotos { paths, _ -> vm.attach(paths) } },
+                        enabled = !vm.generating && vm.canAttachMore, modifier = Modifier.testTag("chat_camera")) {
+                        Icon(Icons.Outlined.PhotoCamera, tr("chat.camera"))
+                    }
+                }
+                TextField(
                     value = vm.input,
                     onValueChange = { vm.input = it },
                     placeholder = { Text(tr("chat.input.hint")) },
-                    modifier = Modifier.weight(1f).testTag("chat_input").onPreviewKeyEvent {
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp).testTag("chat_input").onPreviewKeyEvent {
                         if (it.type == KeyEventType.KeyDown && it.key == Key.Enter && !it.isShiftPressed) { vm.send(); true } else false
                     },
-                    maxLines = 6,
+                    minLines = 1,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(24.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                    ),
                 )
-                Spacer(Modifier.width(8.dp))
                 if (vm.generating) {
-                    Button(onClick = { vm.stop() }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        modifier = Modifier.testTag("chat_stop")) {
-                        Icon(Icons.Outlined.Stop, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.stop"))
+                    FilledIconButton(onClick = { vm.stop() }, modifier = Modifier.size(52.dp).testTag("chat_stop"),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                        Icon(Icons.Outlined.Stop, tr("chat.stop"))
                     }
                 } else {
-                    Button(onClick = { vm.send() }, enabled = vm.input.isNotBlank() || vm.attachments.isNotEmpty(),
-                        modifier = Modifier.testTag("chat_send")) {
-                        Icon(Icons.AutoMirrored.Outlined.Send, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("chat.send"))
+                    FilledIconButton(onClick = { vm.send() }, enabled = vm.input.isNotBlank() || vm.attachments.isNotEmpty(),
+                        modifier = Modifier.size(52.dp).testTag("chat_send")) {
+                        Icon(Icons.AutoMirrored.Outlined.Send, tr("chat.send"))
                     }
                 }
             }

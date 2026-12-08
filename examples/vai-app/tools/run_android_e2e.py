@@ -415,7 +415,7 @@ def open_by_intent(local_png, concept):
     adb("logcat", "-c")
     sh(f"am force-stop {APP_ID}")
     t0 = time.time()
-    sh(f"am start -n {ACTIVITY} --es openImage /data/user/0/{APP_ID}/files/e2e/{local_png.name} --es prompt {concept}")
+    sh(f"am start -n {ACTIVITY} --ez loadModel true --es openImage /data/user/0/{APP_ID}/files/e2e/{local_png.name} --es prompt {concept}")
     line = None
     while time.time() - t0 < 600:
         out = adb("logcat", "-d", "-s", "vai-app").stdout
@@ -503,7 +503,10 @@ def step_vision(opts, res):
     time.sleep(4)
     screenshot("15_camera_preview")
     tap("camera_capture")
-    wait(lambda x: node_attr("camera_done", "enabled", x) == "true", 30, "a shot")
+    wait(lambda x: find("camera_keep", x) is not None, 30, "the shot's review")
+    screenshot("15b_camera_review")
+    tap("camera_keep")
+    wait(lambda x: node_attr("camera_done", "enabled", x) == "true", 30, "a kept shot")
     tap("camera_done")
     t0 = time.time()
     wait(lambda x: find("vision_stage", x) is None and find("camera_panel", x) is None, 300, "camera image encoded")
@@ -536,12 +539,19 @@ def step_vision(opts, res):
     log(f"vision: {rows}")
 
 
+def load_chat_model():
+    """Nothing loads by itself: the empty chat's one-tap Load, then wait until it is ready."""
+    tap("chat_load_now")
+    wait(lambda x: find("chat_load_first", x) is None, 600, "chat model loaded", every=2)
+
+
 def step_chat(opts, res):
     rows = {}
     launch()
     tap("tab_Vlm")
     time.sleep(1.5)
     chat_model("lfm2vl-450m")
+    load_chat_model()
     tap("chat_attach")
     picker_select(count=1)
     type_into("chat_input", "Describe this image in one sentence.")
@@ -556,6 +566,7 @@ def step_chat(opts, res):
     tap("tab_Llm")
     time.sleep(1.5)
     chat_model("gemma3-1b")
+    load_chat_model()
     type_into("chat_input", "What is the capital of France? Answer in one short sentence.")
     t0 = time.time()
     tap("chat_send")

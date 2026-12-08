@@ -91,6 +91,8 @@ fun ModelDropdown(
     valueSuffix: String = "",
     supporting: String? = null,
     selectablePending: Boolean = false,
+    /** A note per option beside "coming soon", e.g. "not installed" (the option stays selectable). */
+    installNote: (@Composable (ModelSpec) -> String?)? = null,
 ) {
     val selected = models.firstOrNull { it.id == selectedId }
     Dropdown(
@@ -104,7 +106,7 @@ fun ModelDropdown(
         itemTag = { "${tagPrefix}_${it.id}" },
         enabled = enabled,
         optionEnabled = { selectablePending || it.pendingReason == null },
-        optionNote = { if (it.pendingReason != null) tr("models.comingSoon") else null },
+        optionNote = { if (it.pendingReason != null) tr("models.comingSoon") else installNote?.invoke(it) },
         supporting = supporting,
     )
 }

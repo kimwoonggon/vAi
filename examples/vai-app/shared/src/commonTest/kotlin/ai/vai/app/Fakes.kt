@@ -56,6 +56,10 @@ class ScriptedProvider(
     var betweenPieces: (Int) -> Unit = {}
 
     override fun unavailableReason(spec: ModelSpec) = unavailable
+
+    /** The files on disk per model id (absent: not tracked, loadable). */
+    val install = mutableMapOf<String, ai.vai.app.model.InstallState>()
+    override fun installState(spec: ModelSpec) = install[spec.id]
     override fun load(spec: ModelSpec, fp16: Boolean, maxContext: Int, onProgress: (String) -> Unit): TextEngine {
         stopRequested = false
         onProgress("weights")

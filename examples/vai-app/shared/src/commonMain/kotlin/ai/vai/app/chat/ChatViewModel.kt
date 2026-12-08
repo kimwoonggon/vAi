@@ -74,6 +74,8 @@ class ChatViewModel(
     var generating by mutableStateOf(false)
         private set
     var notice by mutableStateOf<String?>(null)
+    /** The settings (model, precision, sampling) are folded away by default; the choice stays for this tab. */
+    var settingsOpen by mutableStateOf(false)
 
     private var engine: TextEngine? = null
     private var loadJob: Job? = null
@@ -121,9 +123,43 @@ class ChatViewModel(
         if (notice == "attach_limit") notice = null
     }
 
+    /** Bumped to re-read the files' state (the tab shown again, a download finished). */
+    var installTick by mutableStateOf(0)
+        private set
+    fun refreshInstall() { installTick++ }
+
+    /** Whether [spec]'s files are all there, partly (an interrupted or failed download) or not at all. */
+    fun installed(spec: ModelSpec): Installed {
+        check(installTick >= 0)   // read: a refresh recomposes the readers
+        val s = provider.installState(spec) ?: return Installed.Yes
+        return when {
+            s.complete && s.verified != false -> Installed.Yes
+            s.bytesPresent > 0 -> Installed.Partial
+            else -> Installed.Missing
+        }
+    }
+
+    /**
+     * Loads the selected model. Every failure (files missing, a native error) ends in
+     * [EngineState.Failed] with its message: never thrown out of here (a throw on the UI
+     * dispatcher would end the app).
+     */
+    /** Asked before a load (the app's memory registry); false: the user cancelled it. */
+    var beforeLoad: (suspend (ModelSpec, Boolean) -> Boolean)? = null
+
     fun load(): Job {
         loadJob?.let { if (it.isActive) return it }
-        val job = scope.launch { ensureLoaded() }
+        notice = null
+        val job = scope.launch {
+            try {
+                if (!isLoaded && beforeLoad?.invoke(selected, fp16) == false) return@launch
+                ensureLoaded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // engineState says Failed with the reason
+            }
+        }
         loadJob = job
         return job
     }
@@ -153,6 +189,9 @@ class ChatViewModel(
         }
     }
 
+    /** The selected model at the selected precision is in memory: a message can be sent. */
+    val isLoaded: Boolean get() = engineState is EngineState.Ready && engine?.let { it.spec.id == selectedId && it.fp16 == fp16 } == true
+
     fun unload() {
         val e = engine ?: return
         engine = null
@@ -164,12 +203,12 @@ class ChatViewModel(
      * Unloads [modelId]'s engine if it is the loaded one (its files are about to be deleted),
      * and waits until it is closed. False while that model is generating or loading.
      */
-    suspend fun releaseModel(modelId: String): Boolean {
+    suspend fun releaseModel(modelId: String, clearChat: Boolean = true): Boolean {
         if (selectedId == modelId && (generating || engineState is EngineState.Loading)) return false
         val e = engine?.takeIf { it.spec.id == modelId } ?: return true
         engine = null
         engineState = EngineState.NotLoaded
-        messages.clear()
+        if (clearChat) messages.clear()
         withContext(worker) { e.close() }
         return true
     }
@@ -178,6 +217,8 @@ class ChatViewModel(
     fun send(): Job? {
         val text = input.trim()
         if (generating || (text.isEmpty() && attachments.isEmpty())) return null
+        // Nothing loads implicitly: the model is loaded with the Load button first.
+        if (!isLoaded) { notice = "load_first"; return null }
         val images = attachments.toList()
         val turnParams = params
         input = ""

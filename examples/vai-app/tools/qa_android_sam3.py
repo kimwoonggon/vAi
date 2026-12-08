@@ -83,7 +83,7 @@ def intent(extra):
 
 def open_photo(device_path):
     n = set(log_lines())
-    intent(f"--es openImage {device_path}")
+    intent(f"--ez loadModel true --es openImage {device_path}")
     j = wait_line(lambda j: "decoded" in j and Path(j["decoded"]).stem == Path(device_path).stem, 60, n)
     if not j:
         raise RuntimeError(f"{device_path}: not opened")
@@ -152,7 +152,9 @@ def camera_shot(idx):
     e.screenshot(f"qa_cam{idx}_preview")
     n = set(log_lines())
     e.tap_now("camera_capture")
-    e.wait(lambda x: e.node_attr("camera_done", "enabled", x) == "true", 30, "a shot")
+    e.wait(lambda x: e.find("camera_keep", x) is not None, 30, "the shot's review")
+    e.tap_now("camera_keep")
+    e.wait(lambda x: e.node_attr("camera_done", "enabled", x) == "true", 30, "a kept shot")
     e.tap_now("camera_done")
     j = wait_line(lambda j: "decoded" in j, 60, n)
     e.wait(lambda x: e.find("vision_stage", x) is None and e.find("camera_panel", x) is None, 600, "camera encode")

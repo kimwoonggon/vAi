@@ -43,6 +43,8 @@ class NativeTextEngineProvider(private val store: ModelStore) : TextEngineProvid
     }
 
     override fun requestStop() = VaiNative.stop(true)
+
+    override fun installState(spec: ModelSpec) = store.state(spec)
 }
 
 class NativeTextEngine(
@@ -62,8 +64,8 @@ class NativeTextEngine(
                     if (piece.isNotEmpty()) onToken(piece)
                 }
             })
-        val tail = decoder.flush()
-        if (tail.isNotEmpty()) onToken(tail)
+        // A tail still held is a character the token limit (or Stop) cut in half: dropped, not shown as U+FFFD.
+        decoder.flush()
         return parseStats(json)
     }
 

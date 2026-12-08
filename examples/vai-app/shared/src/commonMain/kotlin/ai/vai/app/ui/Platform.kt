@@ -44,6 +44,17 @@ interface PlatformUi {
 
     /** Opens the camera; one or more shots come back with the folder they were saved in. */
     fun capturePhotos(onCaptured: (paths: List<String>, folder: String) -> Unit) {}
+
+    /** An audio file the user picks (a local copy on Android), or null. */
+    fun pickAudioAsync(onPicked: (String?) -> Unit) = onPicked(null)
+
+    /** Whether [share] hands text to other apps (Android's share sheet). */
+    val canShare: Boolean get() = false
+
+    /** Writes the monitor's session CSV into the export folder; its path, or null where there is none. */
+    fun saveMonitorCsv(csv: String): String? = null
+
+    fun share(text: String) {}
 }
 
 object NoPlatformUi : PlatformUi {

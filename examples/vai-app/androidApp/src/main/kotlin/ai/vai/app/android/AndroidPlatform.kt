@@ -44,7 +44,38 @@ class AndroidPlatform(private val activity: ComponentActivity, private val env: 
     /** Non-null while the camera panel is open: where its shots go. */
     var cameraRequest by mutableStateOf<((List<String>, String) -> Unit)?>(null)
 
+    /** Debug builds only (am start ... --ez stillCapture true): photos through ImageCapture, for comparison. */
+    var debugStillCapture = false
+    /** Debug builds only (--el captureTimeoutMs N): a shorter watchdog, to exercise the timeout path. */
+    var debugCaptureTimeoutMs = 0L
+
     private val images = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+
+    private var pendingAudio: ((String?) -> Unit)? = null
+    private val pickAudio = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val done = pendingAudio ?: return@registerForActivityResult
+        pendingAudio = null
+        if (uri == null) { done(null); return@registerForActivityResult }
+        activity.lifecycleScope.launch {
+            done(withContext(Dispatchers.IO) { copy(uri, freshDir("audio"), 0) })
+        }
+    }
+
+    /** An audio file through the system's document picker, copied into the app's cache. */
+    override fun pickAudioAsync(onPicked: (String?) -> Unit) {
+        pendingAudio = onPicked
+        pickAudio.launch(arrayOf("audio/*"))
+    }
+
+    override val canShare: Boolean get() = true
+
+    override fun saveMonitorCsv(csv: String): String? = ai.vai.app.monitor.writeMonitorCsv(java.io.File(exportDir()), csv)
+
+    override fun share(text: String) {
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(android.content.Intent.EXTRA_TEXT, text)
+        activity.startActivity(android.content.Intent.createChooser(send, null))
+    }
 
     private fun freshDir(kind: String): File =
         File(activity.cacheDir, "$kind/${System.currentTimeMillis()}").apply { mkdirs() }
@@ -64,7 +95,13 @@ class AndroidPlatform(private val activity: ComponentActivity, private val env: 
         var name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
         } ?: "photo-$index.jpg"
-        if (!name.contains('.')) name += when (resolver.getType(uri)) { "image/png" -> ".png"; "image/webp" -> ".webp"; else -> ".jpg" }
+        // A photo still being written (or in the trash) is named ".pending-<time>-x.jpg": never show that.
+        name = name.replace(Regex("^\\.(pending|trashed)-\\d+-"), "").trimStart('.').ifEmpty { "photo-$index.jpg" }
+        if (!name.contains('.')) name += when (val type = resolver.getType(uri)) {
+            "image/png" -> ".png"; "image/webp" -> ".webp"
+            else -> if (type?.startsWith("audio/") == true)
+                "." + (android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(type) ?: "audio") else ".jpg"
+        }
         var out = File(dir, name)
         if (out.exists()) out = File(dir, "${index}_$name")
         resolver.openInputStream(uri)!!.use { input -> out.outputStream().use { input.copyTo(it) } }
