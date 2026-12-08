@@ -1,7 +1,7 @@
 """The built-in graph nodes, re-exported from the extension module.
 
 Base classes (`Node`, `NodeGroup`, ...) and the config types (`ActType`,
-`ResidualOrder`, `RopePosType`, `RopeConfig`) stay at the top level of `pyvai`.
+`ResidualOrder`, `RopePosType`, `RopeConfig`, `Conv1dPadMode`) stay at the top level of `pyvai`.
 
 A new node is bound in bindings/nodes/<node>.cpp, through bindNode() and one
 PYVAI_NODE_BINDING line (bindings/nodes/bind-node.h), and re-exported here
@@ -32,6 +32,10 @@ from ._pyvai import (
     MaxPool2dNode,
     AvgPool2dNode,
     NearestUpsampleNode,
+    # audio / sequence
+    Conv1dNode,
+    ComplexMagnitudeNode,
+    LstmNode,
     # linear / normalization
     LinearNode,
     LayerNormNode,
@@ -70,6 +74,9 @@ __all__ = [
     "MaxPool2dNode",
     "AvgPool2dNode",
     "NearestUpsampleNode",
+    "Conv1dNode",
+    "ComplexMagnitudeNode",
+    "LstmNode",
     "LinearNode",
     "LayerNormNode",
     "RmsNormNode",
