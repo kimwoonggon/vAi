@@ -19,14 +19,48 @@
 #include "process_memory.h"
 #include "sam3_engine.h"
 #include "text_engines.h"
+#include "vkinfo.h"
+
+#include "vai/engine/neural-net.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace vai_app;
+
+namespace {
+
+double gBaseRss = 0, gBaseVk = 0, gBaseKernel = 0;
+
+// RSS, VK_EXT_memory_budget usage, the kernel's GPU line and the pools, with each one's change
+// from the start (what an unload should come back to).
+std::string memJson()
+{
+    const ProcessMemory m = processMemory();
+    double vkUsage = -1, vkBudget = -1;
+    memoryBudgetMiB(vkUsage, vkBudget);
+    std::string why;
+    const double kernel = gpuMemInfoMiB(getpid(), why);
+    // A driver without VK_EXT_memory_budget, or one that reports 0 (it does not count this
+    // process there): unreadable, "—" in the table, not a measured 0.
+    if (vkUsage <= 0)
+        vkUsage = vkBudget = -1;
+    char buf[1400];
+    std::snprintf(buf, sizeof buf,
+                  "{\"rssMiB\":%.1f,\"footprintMiB\":%.1f,\"vkUsageMiB\":%.1f,\"vkBudgetMiB\":%.1f,"
+                  "\"kernelGpuMiB\":%.1f,\"kernelGpuWhy\":\"%s\",\"dRssMiB\":%.1f,\"dVkMiB\":%.1f,\"dKernelGpuMiB\":%.1f,\"pools\":%s,\"vk\":%s}",
+                  m.residentMiB, m.footprintMiB, vkUsage, vkBudget, kernel, why.c_str(), m.residentMiB - gBaseRss,
+                  vkUsage < 0 || gBaseVk < 0 ? 0.0 : vkUsage - gBaseVk, kernel < 0 || gBaseKernel < 0 ? 0.0 : kernel - gBaseKernel,
+                  gpuPoolJson().c_str(), vai::getVaiDevice().liveObjectCounts().c_str());
+    return buf;
+}
+
+}   // namespace
 
 int main(int argc, char** argv)
 {
@@ -41,7 +75,26 @@ int main(int argc, char** argv)
         return 2;
     }
     const std::string image = argv[1];
-    std::printf("{\"cycle\":0,\"stage\":\"start\",\"memory\":%s}\n", processMemoryJson().c_str());
+    {
+        // The baseline: the device made (vAi's own, as the app has it before any load) and idle.
+        releaseIdleGpuMemory();
+        double u = -1, b = -1;
+        memoryBudgetMiB(u, b);
+        gBaseRss = processMemory().residentMiB;
+        gBaseVk = u > 0 ? u : -1;
+        std::string why;
+        gBaseKernel = gpuMemInfoMiB(getpid(), why);
+        if (gBaseKernel < 0 && why == "no line")
+            gBaseKernel = 0;   // listed only once it holds GPU memory
+    }
+    std::printf("{\"cycle\":0,\"stage\":\"start\",\"pid\":%d,\"android\":%s,\"memory\":%s,\"device\":%s}\n",
+                int(getpid()),
+#if defined(__ANDROID__)
+                "true",
+#else
+                "false",
+#endif
+                memJson().c_str(), vaiDeviceJson().c_str());
     std::fflush(stdout);
 
     const std::atomic<bool> never{ false };
@@ -85,13 +138,13 @@ int main(int argc, char** argv)
                                 "\"loadMs\":%.0f,\"prefillMs\":%.1f,\"decodeMs\":%.1f,\"newTokens\":0,"
                                 "\"tokenIds\":%s,\"memory\":%s}\n",
                                 i - 1, fp16 ? "FP16" : "FP32", engine->loadMs, engine->imageMs, r.promptMs, kept.c_str(),
-                                processMemoryJson().c_str());
+                                memJson().c_str());
                     std::fflush(stdout);
                 }
-                const size_t trimmed = releaseIdleGpuMemory();
+                const size_t trimmed = trimGpuMemory(true);
                 std::printf("{\"cycle\":%d,\"stage\":\"unloaded\",\"model\":\"sam3\",\"trimmedBytes\":%zu,"
-                            "\"gpu\":%s,\"memory\":%s}\n",
-                            i - 1, trimmed, gpuPoolJson().c_str(), processMemoryJson().c_str());
+                            "\"memory\":%s}\n",
+                            i - 1, trimmed, memJson().c_str());
                 std::fflush(stdout);
                 continue;
             }
@@ -111,13 +164,13 @@ int main(int argc, char** argv)
                             "\"loadMs\":%.0f,\"prefillMs\":%.1f,\"decodeMs\":%.1f,\"newTokens\":%u,"
                             "\"tokenIds\":%s,\"memory\":%s}\n",
                             i - 1, kind.c_str(), fp16 ? "FP16" : "FP32", engine->loadMs, s.prefillMs,
-                            s.decodeMs, s.newTokens, ids.c_str(), processMemoryJson().c_str());
+                            s.decodeMs, s.newTokens, ids.c_str(), memJson().c_str());
                 std::fflush(stdout);
             }   // the engine (net, weights, KV cache) is destroyed here, as in textUnload
-            const size_t trimmed = releaseIdleGpuMemory();
+            const size_t trimmed = trimGpuMemory(true);
             std::printf("{\"cycle\":%d,\"stage\":\"unloaded\",\"model\":\"%s\",\"trimmedBytes\":%zu,"
-                        "\"gpu\":%s,\"memory\":%s}\n",
-                        i - 1, kind.c_str(), trimmed, gpuPoolJson().c_str(), processMemoryJson().c_str());
+                        "\"memory\":%s}\n",
+                        i - 1, kind.c_str(), trimmed, memJson().c_str());
             std::fflush(stdout);
         }
         catch (const std::exception& e)

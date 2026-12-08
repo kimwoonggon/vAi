@@ -35,7 +35,7 @@ def main():
         if f > first[key][0] + 1024:
             bad.append(f"cycle {r['cycle']} {key}: footprint {f:.0f} MiB vs first load {first[key][0]:.0f} MiB")
     for r in unloaded:
-        if r.get("gpu", {}).get("sharedPoolPooledMiB", 0) != 0:
+        if r["memory"].get("pools", r.get("gpu", {})).get("sharedPoolPooledMiB", 0) != 0:
             bad.append(f"cycle {r['cycle']}: shared pool not empty after unload")
     for r in loaded:
         print(f"check_cycles: {r['cycle']:2d} {r['model']:12s} {r['precision']}  "
