@@ -15,6 +15,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.mutableStateListOf
 import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.residency.connect
 import ai.vai.app.diag.DiagnosticsViewModel
@@ -81,7 +82,31 @@ class AppState(
     initialTab: Tab = Tab.Vision,
     initialLang: Lang = Lang.KO,
 ) {
-    var tab by mutableStateOf(initialTab)
+    private var current by mutableStateOf(initialTab)
+    /** The tabs visited before this one (most recent last, each once): system Back walks it. */
+    private val tabHistory = mutableStateListOf<Tab>()
+
+    /** The shown tab; switching remembers the one left for Back. */
+    var tab: Tab
+        get() = current
+        set(v) {
+            if (v == current) return
+            tabHistory.remove(current)
+            tabHistory += current
+            tabHistory.remove(v)
+            while (tabHistory.size > 8) tabHistory.removeAt(0)
+            current = v
+        }
+
+    /** True when Back has a previous tab to go to. */
+    val canGoBack: Boolean get() = tabHistory.isNotEmpty()
+
+    /** Back: the previous tab (not recorded again); false when there is none (the app may close). */
+    fun goBack(): Boolean {
+        val t = tabHistory.removeLastOrNull() ?: return false
+        current = t
+        return true
+    }
     val tabs: List<Tab> get() = Tab.entries.filter { it != Tab.Asr || asr != null }
     var lang by mutableStateOf(initialLang)
 
@@ -133,6 +158,9 @@ fun App(state: AppState, platform: PlatformUi = NoPlatformUi, dark: Boolean = fa
         LocalResidency provides state.residency) {
         VaiTheme(dark = dark) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                // System Back: a screen's own handlers (sheets, selections) come first, then the previous tab.
+                @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+                androidx.compose.ui.backhandler.BackHandler(enabled = state.canGoBack) { state.goBack() }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     if (maxWidth < 600.dp) CompactShell(state) else WideShell(state)
                     state.residency?.let { ResidencyOverlays(it) }

@@ -1,19 +1,21 @@
 /*=============================================================================
   Written by   (contributor)
-  UI           The Vision tab (SAM 3.1). A fixed header: the title with the
-               model chip (tap: the model sheet), the mode selectors, the photo
-               (an empty placeholder that opens the photo picker or camera; with
-               a photo, a "change photo" sheet and the timing chip) and the
-               active mode's tools: Click = + point / − point / box with Undo /
-               Clear, Text = the concept with Segment and the example boxes
+  UI           The Vision tab (SAM 3.1). A fixed header: the title on its own
+               line, the model chip (tap: the model sheet) in a row below, the
+               mode selectors (with "change photo": a sheet), the photo (an
+               empty placeholder opens the photo picker or camera; the timing
+               chip) and the active mode's tools: Click = + point / − point /
+               box with Undo / Clear, Text = the concept with Segment and the
+               example boxes
                (+ / − box tool: drag to draw, tap to select, delete / clear;
                disabled where the backend has none). Below it one scrolling
                panel: model card, status, help, candidates, Keep, thresholds
                (slider, ±0.05, a number), the results with toggles and export.
+               A phone's photo takes what the header leaves (at most 260 dp).
                On a wide window the photo and tools sit left, the panel right.
                On the photo a tap places a point of the chosen tool, a
                long-press (or a right-click) is always a − point, and with the
-               box tool a drag is a box.
+               box tool a drag is a box. Back lets a selected box go first.
 =============================================================================*/
 
 package ai.vai.app.ui
@@ -33,6 +35,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -74,6 +77,7 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -147,37 +151,48 @@ private val NegativeMarker = Color(0xFFA63C00)
 fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     var photoSheet by remember { mutableStateOf(false) }
     var modelSheet by remember { mutableStateOf(false) }
+    // System Back: a selected box is let go first (a sheet closes itself), then the app's tab history.
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    androidx.compose.ui.backhandler.BackHandler(enabled = vm.selectedExemplar != null) { vm.selectedExemplar = null }
     if (LocalCompact.current) {
         // A phone: the header (bar, selectors, photo, tools) stays put; only the panel below scrolls.
+        // The photo takes what the rest leaves (at most 260 dp), so a large font or the keyboard
+        // shrinks it instead of pushing the tools off screen.
         val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val photoHeight = when {
-            vm.mode == VisionMode.Batch -> 260.dp
-            vm.preview == null -> 240.dp
-            imeOpen -> 180.dp
-            else -> 260.dp
-        }
-        Column(Modifier.fillMaxSize()) {
-            VisionTopBar(vm) { modelSheet = true }
-            Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeSelectors(vm, compact = true)
-                PhotoArea(vm, Modifier.fillMaxWidth().height(photoHeight)) { photoSheet = true }
-                ToolRow(vm, compact = true, imeOpen = imeOpen)
-            }
-            Column(Modifier.weight(1f).fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp).testTag("vision_panel"),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Panel(vm, onOpenModels, compact = true)
-            }
-        }
+        PhoneLayout(
+            top = {
+                Column {
+                    VisionTopBar(vm) { modelSheet = true }
+                    Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) { ModeSelectors(vm, compact = true) { photoSheet = true } }
+                }
+            },
+            photo = { PhotoArea(vm, Modifier.fillMaxSize().padding(horizontal = 16.dp)) { photoSheet = true } },
+            tools = {
+                Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ToolRow(vm, compact = true)
+                }
+            },
+            panel = {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp).testTag("vision_panel"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Panel(vm, onOpenModels, compact = true)
+                }
+            },
+            maxPhoto = if (vm.preview == null && vm.mode == VisionMode.Single) 240.dp else 260.dp,
+            minPhoto = if (imeOpen) 120.dp else 160.dp,
+            minPanel = if (imeOpen) 0.dp else 120.dp,
+            modifier = Modifier.fillMaxSize().imePadding(),
+        )
     } else {
         Row(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 VisionTopBar(vm) { modelSheet = true }
                 Column(Modifier.weight(1f).padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ModeSelectors(vm, compact = false)
+                    ModeSelectors(vm, compact = false) { photoSheet = true }
                     PhotoArea(vm, Modifier.fillMaxWidth().weight(1f)) { photoSheet = true }
-                    ToolRow(vm, compact = false, imeOpen = false)
+                    ToolRow(vm, compact = false)
                 }
             }
             VerticalDivider()
@@ -189,6 +204,38 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     }
     if (photoSheet) PhotoSheet(vm) { photoSheet = false }
     if (modelSheet) ModelSheet(vm, onOpenModels) { modelSheet = false }
+}
+
+/**
+ * The phone's column: [top] and [tools] at their own height, [photo] gets what is left after
+ * [minPanel] (within [minPhoto]..[maxPhoto]), and [panel] the rest.
+ */
+@Composable
+private fun PhoneLayout(
+    top: @Composable () -> Unit, photo: @Composable () -> Unit, tools: @Composable () -> Unit, panel: @Composable () -> Unit,
+    maxPhoto: androidx.compose.ui.unit.Dp, minPhoto: androidx.compose.ui.unit.Dp, minPanel: androidx.compose.ui.unit.Dp,
+    modifier: Modifier,
+) {
+    androidx.compose.ui.layout.Layout(contents = listOf(top, photo, tools, panel), modifier = modifier) { (topM, photoM, toolsM, panelM), c ->
+        val w = c.maxWidth
+        val h = c.maxHeight
+        val free = androidx.compose.ui.unit.Constraints(minWidth = w, maxWidth = w, maxHeight = h)
+        val tops = topM.map { it.measure(free) }
+        val toolsP = toolsM.map { it.measure(free) }
+        val fixed = tops.sumOf { it.height } + toolsP.sumOf { it.height }
+        val photoH = (h - fixed - minPanel.roundToPx()).coerceIn(minPhoto.roundToPx(), maxPhoto.roundToPx())
+        val photos = photoM.map { it.measure(androidx.compose.ui.unit.Constraints.fixed(w, photoH)) }
+        val panelH = (h - fixed - photoH).coerceAtLeast(0)
+        val panels = panelM.map { it.measure(androidx.compose.ui.unit.Constraints.fixed(w, panelH)) }
+        layout(w, h) {
+            var y = 0
+            for (pl in tops) { pl.place(0, y); y += pl.height }
+            for (pl in photos) pl.place(0, y)
+            y += photoH
+            for (pl in toolsP) { pl.place(0, y); y += pl.height }
+            for (pl in panels) pl.place(0, y)
+        }
+    }
 }
 
 /** The Photo Picker (desktop: a file dialog): the picked image opens in the single view. */
@@ -206,9 +253,25 @@ internal fun openCapturedPhotos(platform: PlatformUi, vm: VisionViewModel) =
 
 // ---- the fixed header ---------------------------------------------------------------------
 
+/** The title on its own line (never squeezed), the language switch; the chips in a row below. */
 @Composable
 private fun VisionTopBar(vm: VisionViewModel, onModel: () -> Unit) {
-    ScreenTitle(vm.modelName, trailing = { ModelChip(vm, onModel) })
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(vm.modelName, Modifier.weight(1f).testTag("vision_title"), style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+            LocalLangToggle.current?.let { toggle ->
+                IconButton(onClick = toggle, modifier = Modifier.testTag("lang_toggle")) {
+                    Icon(Icons.Outlined.Language, tr("lang.toggle"))
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ModelChip(vm, onModel)
+            MonitorChip()
+        }
+    }
 }
 
 /** "● 로드됨 · FP16 · 9.8초": the model's state; a tap opens the model sheet. */
@@ -241,7 +304,7 @@ private fun ModelChip(vm: VisionViewModel, onClick: () -> Unit) {
 
 /** Single photo / folder batch, and Text / Click. A phone shows one row at a time. */
 @Composable
-private fun ModeSelectors(vm: VisionViewModel, compact: Boolean) {
+private fun ModeSelectors(vm: VisionViewModel, compact: Boolean, onChangePhoto: () -> Unit) {
     val showMode = !compact || vm.preview == null || vm.mode == VisionMode.Batch
     val showInput = vm.mode == VisionMode.Single && (!compact || vm.preview != null)
     if (showMode) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -250,19 +313,30 @@ private fun ModeSelectors(vm: VisionViewModel, compact: Boolean) {
                 selected = vm.mode == m,
                 onClick = { vm.mode = m },
                 shape = SegmentedButtonDefaults.itemShape(i, VisionMode.entries.size),
+                icon = { if (!compact) SegmentedButtonDefaults.Icon(vm.mode == m) },
+                contentPadding = if (compact) PaddingValues(horizontal = 6.dp) else SegmentedButtonDefaults.ContentPadding,
                 modifier = Modifier.testTag("vision_mode_${m.name}"),
             ) { Text(tr(if (m == VisionMode.Single) "vision.mode.single" else "vision.mode.batch"), maxLines = 1) }
         }
     }
-    if (showInput) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        InputMode.entries.forEachIndexed { i, m ->
-            SegmentedButton(
-                selected = vm.inputMode == m,
-                onClick = { vm.changeInputMode(m) },
-                enabled = m == InputMode.Text || vm.supportsClicks,
-                shape = SegmentedButtonDefaults.itemShape(i, InputMode.entries.size),
-                modifier = Modifier.testTag("vision_input_${m.name}"),
-            ) { Text(tr(if (m == InputMode.Text) "vision.input.text" else "vision.input.click"), maxLines = 1) }
+    if (showInput) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
+            InputMode.entries.forEachIndexed { i, m ->
+                SegmentedButton(
+                    selected = vm.inputMode == m,
+                    onClick = { vm.changeInputMode(m) },
+                    enabled = m == InputMode.Text || vm.supportsClicks,
+                    shape = SegmentedButtonDefaults.itemShape(i, InputMode.entries.size),
+                    // A phone: no check mark, so a large font still fits the words.
+                    icon = { if (!compact) SegmentedButtonDefaults.Icon(vm.inputMode == m) },
+                    contentPadding = if (compact) PaddingValues(horizontal = 6.dp) else SegmentedButtonDefaults.ContentPadding,
+                    modifier = Modifier.testTag("vision_input_${m.name}"),
+                ) { Text(tr(if (m == InputMode.Text) "vision.input.text" else "vision.input.click"), maxLines = 1) }
+            }
+        }
+        // Off the photo, so a box can be drawn into any corner.
+        if (vm.preview != null) FilledTonalIconButton(onClick = onChangePhoto, modifier = Modifier.size(44.dp).testTag("vision_change_photo")) {
+            Icon(Icons.Outlined.PhotoLibrary, tr("vision.sheet.change"))
         }
     }
 }
@@ -273,14 +347,14 @@ private fun PhotoArea(vm: VisionViewModel, modifier: Modifier, onSheet: () -> Un
         when {
             vm.mode == VisionMode.Batch -> BatchPanel(vm)
             vm.preview == null -> EmptyPhoto(vm, Modifier.fillMaxSize(), onSheet)
-            else -> OverlayView(vm, onSheet)
+            else -> OverlayView(vm)
         }
     }
 }
 
 /** The tools right under the photo: what a tap does now (Click) or the concept (Text). */
 @Composable
-private fun ToolRow(vm: VisionViewModel, compact: Boolean, imeOpen: Boolean) {
+private fun ToolRow(vm: VisionViewModel, compact: Boolean) {
     when {
         vm.mode == VisionMode.Batch -> PromptRow(vm, batch = true)
         vm.preview == null -> if (compact) SourceButtons(vm)
@@ -288,7 +362,7 @@ private fun ToolRow(vm: VisionViewModel, compact: Boolean, imeOpen: Boolean) {
             else Text(tr("vision.click.unsupported"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         else -> {
             PromptRow(vm, batch = false)
-            if (!imeOpen) ExemplarRow(vm)
+            ExemplarRow(vm)
         }
     }
 }
@@ -404,51 +478,57 @@ private fun PromptRow(vm: VisionViewModel, batch: Boolean) {
     }
 }
 
-/** ＋ 박스 / − 박스 for Text mode, with Delete (the tapped box) and Clear; disabled with a badge where unsupported. */
+/** ＋ 박스 / − 박스 for Text mode in one 44 dp row, with Delete (the tapped box) and Clear; disabled where unsupported. */
 @Composable
 private fun ExemplarRow(vm: VisionViewModel) {
     val ready = vm.supportsExemplars
-    Column(Modifier.fillMaxWidth().testTag("vision_exemplar"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("vision.exemplar.title"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (!ready) Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
-                Text(tr("vision.exemplar.badge"), Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
-                listOf(true, false).forEachIndexed { i, pos ->
-                    SegmentedButton(
-                        selected = vm.exemplarPositive == pos,
-                        onClick = { vm.exemplarPositive = pos },
-                        enabled = ready,
-                        shape = SegmentedButtonDefaults.itemShape(i, 2),
-                        icon = {},
-                        modifier = Modifier.height(44.dp).testTag(if (pos) "vision_exemplar_pos" else "vision_exemplar_neg"),
-                    ) {
-                        Text(tr(if (pos) "vision.exemplar.Positive" else "vision.exemplar.Negative"), maxLines = 1,
-                            fontWeight = if (vm.exemplarPositive == pos && ready) FontWeight.Bold else FontWeight.Medium)
-                    }
+    Row(Modifier.fillMaxWidth().testTag("vision_exemplar"), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
+            listOf(true, false).forEachIndexed { i, pos ->
+                val on = vm.exemplarPositive == pos
+                SegmentedButton(
+                    selected = on,
+                    onClick = { vm.exemplarPositive = pos },
+                    enabled = ready,
+                    shape = SegmentedButtonDefaults.itemShape(i, 2),
+                    modifier = Modifier.height(44.dp).testTag(if (pos) "vision_exemplar_pos" else "vision_exemplar_neg"),
+                ) {
+                    Text(tr(if (pos) "vision.exemplar.Positive" else "vision.exemplar.Negative"), maxLines = 1,
+                        fontWeight = if (on && ready) FontWeight.Bold else FontWeight.Medium)
                 }
             }
-            if (ready && vm.selectedExemplar != null) FilledTonalIconButton(onClick = { vm.deleteSelectedExemplar() },
-                modifier = Modifier.size(44.dp).testTag("vision_exemplar_delete")) {
-                Icon(Icons.Outlined.DeleteOutline, tr("vision.exemplar.delete"), tint = MaterialTheme.colorScheme.error)
-            }
-            FilledTonalIconButton(onClick = { vm.clearExemplars() }, enabled = ready && vm.exemplars.isNotEmpty(),
-                modifier = Modifier.size(44.dp).testTag("vision_exemplar_clear")) {
-                Icon(Icons.Outlined.Close, tr("vision.exemplar.clear"))
-            }
+        }
+        if (ready && vm.selectedExemplar != null) FilledTonalIconButton(onClick = { vm.deleteSelectedExemplar() },
+            modifier = Modifier.size(44.dp).testTag("vision_exemplar_delete")) {
+            Icon(Icons.Outlined.DeleteOutline, tr("vision.exemplar.delete"), tint = MaterialTheme.colorScheme.error)
+        }
+        FilledTonalIconButton(onClick = { vm.clearExemplars() }, enabled = ready && vm.exemplars.isNotEmpty(),
+            modifier = Modifier.size(44.dp).testTag("vision_exemplar_clear")) {
+            Icon(Icons.Outlined.Close, tr("vision.exemplar.clear"))
         }
     }
+}
+
+/** Under the tools (Text mode): what the boxes do; the badge while the engine has none. */
+@Composable
+private fun ExemplarHelp(vm: VisionViewModel) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(tr("vision.exemplar.title"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!vm.supportsExemplars) Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
+            Text(tr("vision.exemplar.badge"), Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
+        }
+    }
+    Text(tr("vision.exemplar.help") + if (vm.supportsExemplars) " " + tr("vision.exemplar.select") else "",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 // ---- the photo ----------------------------------------------------------------------------
 
 @Composable
-private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
+private fun OverlayView(vm: VisionViewModel) {
     val preview = vm.preview ?: return
     val shape = RoundedCornerShape(16.dp)
     Box(Modifier.fillMaxSize().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest, shape)
@@ -477,34 +557,43 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
         val posBoxes = vm.exemplars.count { it.positive }
         val canvasDesc = if (boxMode) tr("vision.canvas.boxes", posBoxes, vm.exemplars.size - posBoxes)
             else tr("vision.canvas.desc", pos, vm.points.size - pos)
-        val boxInput = Modifier.testTag("vision_box_canvas").pointerInput(img) {
+        // The box tool owns the photo from the first touch (nothing else may take the drag);
+        // the rubber band follows the finger; a box under 16 dp is a slip, a tap selects.
+        val boxInput = Modifier.testTag("vision_box_canvas").pointerInput("box", img) {
             val slop = viewConfiguration.touchSlop
+            val minBox = 16.dp.toPx()
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
                 var last = down.position
-                var dragging = false
                 var up = false
                 while (true) {
-                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                    val ev = awaitPointerEvent(PointerEventPass.Initial)
                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                     last = ch.position
-                    if (!dragging && (last - down.position).getDistance() > slop) dragging = true
-                    if (dragging) { drag = down.position to last; ch.consume() }
+                    ch.consume()
                     if (!ch.pressed) { up = true; break }
+                    drag = down.position to last
                 }
                 drag = null
                 if (!up) return@awaitEachGesture
-                if (dragging) {
-                    val a = toImage(down.position, size)
-                    val b = toImage(last, size)
-                    vm.addExemplar(ImgBox(a.x, a.y, b.x, b.y))
-                } else {
-                    val p = toImage(down.position, size)
-                    vm.selectExemplarAt(p.x, p.y)
+                val w = kotlin.math.abs(last.x - down.position.x)
+                val h = kotlin.math.abs(last.y - down.position.y)
+                when {
+                    w >= minBox && h >= minBox -> {
+                        val a = toImage(down.position, size)
+                        val b = toImage(last, size)
+                        vm.addExemplar(ImgBox(a.x, a.y, b.x, b.y))
+                    }
+                    (last - down.position).getDistance() <= slop -> {
+                        val p = toImage(down.position, size)
+                        vm.selectExemplarAt(p.x, p.y)
+                    }
+                    else -> {}   // a sliver: not a box
                 }
             }
         }
-        val input = if (img == null || encoding) Modifier else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput(img) {
+        val input = if (img == null || encoding) Modifier else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput("click", img) {
             val slop = viewConfiguration.touchSlop
             val longMs = viewConfiguration.longPressTimeoutMillis
             awaitEachGesture {
@@ -568,9 +657,14 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
                     marker(tl, e.positive, col)
                 }
                 drag?.let { (a, b) ->
+                    // The rubber band: the box as it will be, its badge at the start corner.
                     val col = if (vm.exemplarPositive) positiveFill else NegativeMarker
-                    drawRect(col, Offset(minOf(a.x, b.x), minOf(a.y, b.y)),
-                        Size(kotlin.math.abs(b.x - a.x), kotlin.math.abs(b.y - a.y)), style = Stroke(2.dp.toPx(), pathEffect = dash))
+                    val tl = Offset(minOf(a.x, b.x), minOf(a.y, b.y))
+                    val sz = Size(kotlin.math.abs(b.x - a.x), kotlin.math.abs(b.y - a.y))
+                    drawRect(col.copy(alpha = 0.22f), tl, sz)
+                    drawRect(Color.White, tl, sz, style = Stroke(5.dp.toPx()))
+                    drawRect(col, tl, sz, style = Stroke(3.dp.toPx(), pathEffect = if (vm.exemplarPositive) null else dash))
+                    marker(a, vm.exemplarPositive, col)
                 }
             }
             if (clickMode && img != null) {
@@ -591,10 +685,12 @@ private fun OverlayView(vm: VisionViewModel, onSheet: () -> Unit) {
                 }
             }
         }
-        // On the photo: "change photo" (top-right) and the timings (bottom-left).
-        IconButton(onClick = onSheet, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).size(40.dp)
-            .background(Color(0x99191C20), CircleShape).testTag("vision_change_photo")) {
-            Icon(Icons.Outlined.PhotoLibrary, tr("vision.sheet.change"), tint = Color.White, modifier = Modifier.size(20.dp))
+        // On the photo: which box a drag draws while none is there yet (top-left), the timings (bottom-left).
+        if (boxMode && img != null && !encoding && vm.exemplars.isEmpty()) {
+            Text(tr("vision.exemplar.hint", tr(if (vm.exemplarPositive) "vision.exemplar.Positive" else "vision.exemplar.Negative")),
+                color = Color.White, style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xB3191C20), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp).testTag("vision_exemplar_hint"))
         }
         vm.timings?.let { t ->
             val parts = listOfNotNull(
@@ -767,8 +863,7 @@ private fun Panel(vm: VisionViewModel, onOpenModels: (() -> Unit)?, compact: Boo
     vm.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error) }
     if (single && hasPhoto) {
         if (vm.inputMode == InputMode.Click) { if (vm.supportsClicks) ClickDetails(vm) }
-        else Text(tr("vision.exemplar.help") + if (vm.supportsExemplars) " " + tr("vision.exemplar.select") else "",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else ExemplarHelp(vm)
     }
     if (hasPhoto || !single) ThresholdsCard(vm, startOpen = !compact)
     if (single && vm.result != null) ResultsCard(vm)

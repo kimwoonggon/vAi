@@ -267,7 +267,13 @@ class UiScreenshotTest {
         waitForIdle()
         onNodeWithTag("vision_exemplar_pos").assertIsEnabled()
         onNodeWithTag("vision_run").assertIsNotEnabled()
+        onNodeWithTag("vision_exemplar_hint").assertIsDisplayed()
+        assertTrue(vm.exemplarPositive, "+ box is the tool at first")
         val canvas = onNodeWithTag("vision_box_canvas")
+        // A sliver (under 16 dp across) is not a box.
+        canvas.performTouchInput { swipe(Offset(width * 0.50f, height * 0.20f), Offset(width * 0.50f + 6f, height * 0.80f), 200) }
+        waitForIdle()
+        assertTrue(vm.exemplars.isEmpty(), "a sliver is dropped")
         canvas.performTouchInput { swipe(Offset(width * 0.30f, height * 0.08f), Offset(width * 0.70f, height * 0.95f), 300) }
         waitForIdle()
         onNodeWithTag("vision_exemplar_neg").performClick()
@@ -305,6 +311,52 @@ class UiScreenshotTest {
         onNodeWithTag("vision_exemplar_clear").performClick()
         waitForIdle()
         assertTrue(vm.exemplars.isEmpty())
+    }
+
+    /** The phone header at 360 / 384 dp and font scale 1.0 / 1.3 / 1.5: one-line title, the box row, a usable photo. */
+    @Test
+    fun visionPhoneFontScales() {
+        for (w in listOf(360, 384)) for (fs in listOf(1.0f, 1.3f, 1.5f)) runDesktopComposeUiTest(w, 800) {
+            val s = state(Tab.Vision, vision = RecordingExemplarBackend())
+            val vm = s.vision
+            setContent {
+                val d = androidx.compose.ui.platform.LocalDensity.current
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(d.density, fs)) {
+                    App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path)))
+                }
+            }
+            onNodeWithTag("vision_open").performClick()
+            waitFor(what = "image") { vm.preview != null && !vm.busy }
+            waitForIdle()
+            val canvas = onNodeWithTag("vision_box_canvas")
+            canvas.performTouchInput { swipe(Offset(width * 0.30f, height * 0.10f), Offset(width * 0.70f, height * 0.95f), 200) }
+            onNodeWithTag("vision_exemplar_neg").performClick()
+            canvas.performTouchInput { swipe(Offset(width * 0.03f, height * 0.50f), Offset(width * 0.26f, height * 0.75f), 200) }
+            waitForIdle()
+            assertEquals(2, vm.exemplars.size, "$w dp x$fs")
+            val density = density.density
+            val title = onNodeWithTag("vision_title").fetchSemanticsNode().size.height / density
+            assertTrue(title < 32f * fs * 1.4f, "$w dp x$fs: the title is one line ($title dp)")
+            onNodeWithTag("vision_exemplar_pos").assertIsDisplayed()
+            onNodeWithTag("vision_run").assertIsDisplayed()
+            val photo = onNodeWithTag("vision_canvas").fetchSemanticsNode().size.height / density
+            if (fs <= 1.3f) assertTrue(photo >= 200f, "$w dp x$fs: photo $photo dp")
+            shot("23_vision_w${w}_fs${(fs * 10).toInt()}")
+        }
+    }
+
+    /** System Back walks the tabs visited (each once), then has nothing left. */
+    @Test
+    fun backWalksTheTabHistory() {
+        val s = state(Tab.Vision)
+        assertTrue(!s.canGoBack)
+        s.tab = Tab.Vlm; s.tab = Tab.Models; s.tab = Tab.Vlm
+        assertTrue(s.goBack()); assertEquals(Tab.Models, s.tab)
+        assertTrue(s.goBack()); assertEquals(Tab.Vision, s.tab)
+        assertTrue(!s.goBack()); assertEquals(Tab.Vision, s.tab)
+        s.tab = Tab.Vision
+        assertTrue(!s.canGoBack, "the same tab again is no step")
     }
 
     @Test
