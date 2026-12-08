@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -449,10 +450,62 @@ def parity(cfg, repo, build, allow_cpu=False):
 # ----------------------------------------------------------------------------- stamp
 
 
+EVA_DIR = "external/eva"
+EVA_PATCHES = "patches/eva"
+
+
+def _depends(cfg):
+    """The paths a result depends on. A port built on EVA also depends on vAi's EVA patches,
+    which the configure step applies to the submodule (patches/eva/apply-patches.cmake)."""
+    deps = list(cfg["depends"])
+    if EVA_DIR in deps and EVA_PATCHES not in deps:
+        deps.append(EVA_PATCHES)
+    return deps
+
+
+def _eva_is_upstream_plus_patches(repo):
+    """True when the EVA checkout is exactly its recorded commit with every committed
+    patches/eva/*.patch applied, the state a configure produces and nothing else."""
+    eva = repo / EVA_DIR
+    patches = sorted((repo / EVA_PATCHES).glob("*.patch"))
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=eva, env=env, capture_output=True, text=True)
+
+        if git("read-tree", "HEAD").returncode != 0:
+            return False
+        for patch in patches:
+            if git("apply", "--cached", str(patch)).returncode != 0:
+                return False
+        # Working tree against the patched index: no change, no untracked file.
+        same = git("diff", "--quiet").returncode == 0
+        return same and git("ls-files", "--others", "--exclude-standard").stdout.strip() == ""
+
+
+def _dirty(repo, cfg):
+    """Uncommitted changes in what the result depends on. A patched EVA checkout is not a
+    change when it matches the submodule commit plus the committed patches."""
+    deps = _depends(cfg)
+    others = [d for d in deps if d != EVA_DIR]
+    dirty = _git(repo, "status", "--porcelain", "--", *others).strip()
+    if EVA_DIR in deps:
+        eva = _git(repo, "status", "--porcelain", "--", EVA_DIR).strip()
+        pointer_moved = subprocess.run(
+            ["git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--", EVA_DIR], cwd=repo
+        ).returncode != 0
+        patches_dirty = _git(repo, "status", "--porcelain", "--", EVA_PATCHES).strip() != ""
+        if eva and not pointer_moved and not patches_dirty and _eva_is_upstream_plus_patches(repo):
+            eva = ""
+        dirty = "\n".join(x for x in (dirty, eva) if x)
+    return dirty
+
+
 def _source_ids(repo, cfg, rev):
     """Git object ids of everything the result depends on, at a revision."""
     ids = {}
-    for rel in cfg["depends"]:
+    for rel in _depends(cfg):
         out = _git(repo, "rev-parse", f"{rev}:{rel}", check=False).strip()
         ids[rel] = out or "missing"
     return ids
@@ -465,11 +518,11 @@ def _stamp_path(repo, cfg):
 
 
 def write_stamp(repo, cfg, results):
-    dirty = _git(repo, "status", "--porcelain", "--", *cfg["depends"]).strip()
+    dirty = _dirty(repo, cfg)
     p = _stamp_path(repo, cfg)
     if dirty:
         print(
-            f"\n  stamp not written: uncommitted changes in {cfg['depends']} (commit, then rerun parity)"
+            f"\n  stamp not written: uncommitted changes in {_depends(cfg)} (commit, then rerun parity)"
         )
         return False
     p.parent.mkdir(parents=True, exist_ok=True)
