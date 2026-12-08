@@ -12,7 +12,7 @@
 ## How they are applied
 
 The top-level `CMakeLists.txt` calls `vai_apply_eva_patches` (`patches/eva/apply-patches.cmake`)
-before it adds EVA, so every configure (desktop, Android, pyvai, the app's
+before it adds EVA (and a build configures again when a patched EVA file changes, e.g. a reset), so every build (desktop, Android, pyvai, the app's
 `tools/build_native.sh` and `tools/build_android.sh`) brings the checkout to upstream plus
 every patch. A patch already applied is skipped (`git apply --reverse --check`); one that
 neither applies nor is already there stops the configure with the reason.

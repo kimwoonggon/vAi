@@ -12,6 +12,15 @@ function(vai_apply_eva_patches eva_dir patch_dir)
         return()
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
+    # The files the patches touch too: a checkout that resets them (back to upstream) makes the
+    # next build configure again, which applies the patches before anything compiles.
+    foreach(patch IN LISTS patches)
+        file(STRINGS "${patch}" touched REGEX "^diff --git a/")
+        foreach(line IN LISTS touched)
+            string(REGEX REPLACE "^diff --git a/([^ ]+) .*" "\\1" path "${line}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${eva_dir}/${path}")
+        endforeach()
+    endforeach()
     find_package(Git REQUIRED)
 
     # The series is applied in order, so the last one reversing cleanly means all are in.
