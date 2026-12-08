@@ -395,8 +395,9 @@ class VisionViewModel(
         if (needModel()) return null
         busy = true
         error = null
-        // Started after singleJob is set: a cancel right after run() finds the job.
-        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        // singleJob is set as soon as launch returns, so a cancel right after run() finds it; ATOMIC:
+        // a cancel before the body starts still runs it to its first suspension (the finally resets busy).
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             try {
                 if (encodedImage !== img) encode(img)
                 stage = "prompt"
@@ -426,7 +427,6 @@ class VisionViewModel(
             }
         }
         singleJob = job
-        job.start()
         return job
     }
 

@@ -41,6 +41,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.swipe
@@ -54,6 +55,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import androidx.compose.ui.unit.dp
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -235,6 +238,14 @@ class UiScreenshotTest {
         canvas.performTouchInput { swipe(Offset(width * 0.25f, height * 0.10f), Offset(width * 0.75f, height * 0.90f), 300) }
         waitForIdle()
         assertEquals(3, vm.points.size); assertNull(vm.clickBox)
+        // The photo's ✕ in Click mode: a tap just left of its target is still a point.
+        onNodeWithTag("vision_photo_close").assertIsDisplayed()
+        canvas.performTouchInput { click(Offset(width - 52.dp.toPx(), 24.dp.toPx())) }
+        waitFor(what = "point by the close button") { vm.points.size == 4 && !vm.clicking }
+        assertNotNull(vm.preview)
+        onNodeWithTag("vision_click_undo").performClick()
+        waitFor(what = "undo") { vm.points.size == 3 && !vm.clicking }
+        waitForIdle()
         shot("17_vision_phone_click_tools")
 
         // ✕ clears, as one step: the snackbar brings everything back.
@@ -254,6 +265,7 @@ class UiScreenshotTest {
         onNodeWithTag("vision_view_toggle").performClick()
         waitForIdle()
         onNodeWithTag("vision_view_chip").assertIsDisplayed()
+        onNodeWithTag("vision_photo_close").assertIsDisplayed()
         onNodeWithTag("vision_timings").assertDoesNotExist()
         onNodeWithTag("vision_view_canvas").performTouchInput { click(Offset(width * 0.5f, height * 0.5f)) }
         waitForIdle()
@@ -391,6 +403,34 @@ class UiScreenshotTest {
         onNodeWithTag("vision_exemplar_clear").performClick()
         waitForIdle()
         assertTrue(vm.exemplars.isEmpty())
+
+        // The photo's ✕ (top-right): a drag starting just outside its 44 dp target still draws a box.
+        onNodeWithTag("vision_photo_close").assertIsDisplayed().assertContentDescriptionEquals("사진 닫기")
+        canvas.performTouchInput {
+            swipe(Offset(width - 50.dp.toPx(), 10.dp.toPx()), Offset(width * 0.55f, height * 0.60f), 300)
+        }
+        waitForIdle()
+        assertEquals(1, vm.exemplars.size, "a drag next to the close button is a box")
+        val drawn = vm.exemplars.single().box
+        assertTrue(drawn.x1 > vm.image!!.width * 0.8f, "it starts by the corner: $drawn")
+        shot("24_vision_phone_text_close_button")
+        // In view mode it stays (with the 보기 chip only); a tap on it closes the photo, Undo brings it back.
+        onNodeWithTag("vision_view_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_photo_close").assertIsDisplayed()
+        shot("24b_vision_phone_text_view_close_button")
+        mainClock.autoAdvance = false
+        onNodeWithTag("vision_photo_close").performClick()
+        mainClock.advanceTimeBy(800)
+        assertNull(vm.preview)
+        assertTrue(vm.exemplars.isEmpty())
+        onNodeWithText("사진을 닫았어요").assertIsDisplayed()
+        onNodeWithText("되돌리기").performClick()
+        mainClock.advanceTimeBy(500)
+        mainClock.autoAdvance = true
+        waitFor(what = "restored") { vm.preview != null && !vm.busy }
+        assertEquals(1, vm.exemplars.size, "the box came back with the photo")
+        runOnIdle { vm.viewOnly = false }
     }
 
     /** The phone header at 360 / 384 dp and font scale 1.0 / 1.3 / 1.5: one-line title, the box row, a usable photo. */

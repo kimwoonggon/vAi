@@ -749,7 +749,10 @@ private fun OverlayView(vm: VisionViewModel) {
             val v = fit.toView(ImgBox(sel.box.x0 * s, sel.box.y0 * s, sel.box.x1 * s, sel.box.y1 * s))
             val half = with(LocalDensity.current) { 22.dp.toPx() }
             val x = (v.x1 - half).coerceIn(0f, (viewSize.width - 2 * half).coerceAtLeast(0f))
-            val y = (v.y0 - half).coerceIn(0f, (viewSize.height - 2 * half).coerceAtLeast(0f))
+            var y = (v.y0 - half).coerceIn(0f, (viewSize.height - 2 * half).coerceAtLeast(0f))
+            // Not under the photo's close button (top-right, 48 dp): just below it then.
+            val closeZone = with(LocalDensity.current) { 48.dp.toPx() }
+            if (x + 2 * half > viewSize.width - closeZone && y < closeZone) y = closeZone
             val i = vm.selectedExemplar!!
             Box(Modifier.align(Alignment.TopStart).offset { IntOffset(x.toInt(), y.toInt()) }.size(44.dp)
                 .clickable(onClickLabel = tr("vision.exemplar.delete")) { vm.deleteExemplar(i) }
@@ -788,6 +791,17 @@ private fun OverlayView(vm: VisionViewModel) {
             if (parts.isNotEmpty()) Text(parts.joinToString(" · "), color = Color.White, style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.align(Alignment.BottomStart).padding(8.dp).background(Color(0xB3191C20), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 4.dp).semantics { contentDescription = full }.testTag("vision_timings"))
+        }
+        // Close the photo (as 사진 닫기, with its Undo): 32 dp to see on a dark scrim, 44 dp to hit,
+        // 8 dp in from the corner; kept in view mode too. Touches in it are the button's.
+        val closeDesc = tr("vision.close")
+        Box(Modifier.align(Alignment.TopEnd).padding(2.dp).size(44.dp).clip(CircleShape)
+            .clickable(onClickLabel = closeDesc, role = androidx.compose.ui.semantics.Role.Button) { vm.closeImage() }
+            .semantics { contentDescription = closeDesc }.testTag("vision_photo_close"),
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.6f), CircleShape), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Close, null, Modifier.size(20.dp), tint = Color.White)
+            }
         }
         if (encoding) {
             // Taps are not taken while the photo encodes: say so on the photo itself.
