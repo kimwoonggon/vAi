@@ -69,6 +69,7 @@ nav:
       - π0: en/04-models/pi0.md
       - ACT: en/04-models/act.md
       - Whisper: en/04-models/whisper.md
+      - Qwen3-ASR: en/04-models/qwen3asr.md
   - Built-in nodes: en/06-nodes.md
   - Contributing:
       - en/contributing/README.md               # Contribution workflow and automated checks

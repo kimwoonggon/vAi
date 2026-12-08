@@ -48,6 +48,7 @@ For new models, see [Writing custom models](../contributing/models.md).
 | Model | Supported model sizes |
 |---|---|
 | [Whisper](whisper.md) | tiny, base, small, medium, large-v3, large-v3-turbo |
+| [Qwen3-ASR](qwen3asr.md) (experimental) | 0.6B |
 
 ### LLM / VLM
 
