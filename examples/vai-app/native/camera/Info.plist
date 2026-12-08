@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>ai.vai.app.camera</string>
+    <key>CFBundleName</key>
+    <string>vai-camera</string>
+    <key>NSCameraUsageDescription</key>
+    <string>vAi takes a photo to segment an object and build it in 3D. The photo stays on this Mac.</string>
+</dict>
+</plist>

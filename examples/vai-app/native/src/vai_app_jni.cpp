@@ -45,6 +45,7 @@
 
 #include "process_memory.h"
 #include "sam3_engine.h"
+#include "splat_engine.h"
 #include "text_engines.h"
 #include "vad_engine.h"
 #include "asr_engine.h"
@@ -77,6 +78,7 @@ std::map<jlong, std::unique_ptr<TextEngine>>& gEngines = *new std::map<jlong, st
 std::map<jlong, std::unique_ptr<Sam3Engine>>& gSam3Engines = *new std::map<jlong, std::unique_ptr<Sam3Engine>>;   // same handle counter and mutex
 std::map<jlong, std::unique_ptr<VadEngine>>& gVadEngines = *new std::map<jlong, std::unique_ptr<VadEngine>>;     // same handle counter and mutex
 std::map<jlong, std::unique_ptr<AsrEngine>>& gAsrEngines = *new std::map<jlong, std::unique_ptr<AsrEngine>>;     // same handle counter and mutex
+std::map<jlong, std::unique_ptr<SplatEngine>>& gSplatEngines = *new std::map<jlong, std::unique_ptr<SplatEngine>>;   // same handle counter and mutex
 jlong gNextHandle = 1;
 int gLoadsInFlight = 0;   // under gEnginesMutex: a net being built takes descriptor sets
 
@@ -95,7 +97,7 @@ size_t trimAfterUnload()
     {
         std::lock_guard lock(gEnginesMutex);
         none = gLoadsInFlight == 0 && gEngines.empty() && gSam3Engines.empty() && gVadEngines.empty() &&
-               gAsrEngines.empty();
+               gAsrEngines.empty() && gSplatEngines.empty();
     }
     return trimGpuMemory(none);
 }
@@ -937,5 +939,142 @@ extern "C"
             throwJava(env, e.what());
             return nullptr;
         }
+    }
+
+    // 3D Gaussian splats (splat_engine.h): the 3D viewer's scene and its views.
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_splatLoadPly(JNIEnv* env, jobject, jstring jPath)
+    {
+        try
+        {
+            const LoadInFlight loading;
+            auto engine = createSplatEngineFromPly(toString(env, jPath));
+            std::lock_guard lock(gEnginesMutex);
+            const jlong handle = gNextHandle++;
+            gSplatEngines[handle] = std::move(engine);
+            return handle;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0;
+        }
+    }
+
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_splatLoadArrays(JNIEnv* env, jobject, jfloatArray jMeans,
+                                                                             jfloatArray jScales, jfloatArray jQuats,
+                                                                             jfloatArray jOpacities, jfloatArray jColors)
+    {
+        try
+        {
+            const LoadInFlight loading;
+            auto floats = [&](jfloatArray a) {
+                std::vector<float> v(a ? size_t(env->GetArrayLength(a)) : 0);
+                if (a)
+                    env->GetFloatArrayRegion(a, 0, jsize(v.size()), v.data());
+                return v;
+            };
+            auto engine = createSplatEngine(floats(jMeans), floats(jScales), floats(jQuats), floats(jOpacities),
+                                            floats(jColors));
+            std::lock_guard lock(gEnginesMutex);
+            const jlong handle = gNextHandle++;
+            gSplatEngines[handle] = std::move(engine);
+            return handle;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0;
+        }
+    }
+
+    // [count, lo xyz, hi xyz, center xyz, radius]
+    JNIEXPORT jfloatArray JNICALL Java_ai_vai_app_engine_VaiNative_splatBounds(JNIEnv* env, jobject, jlong handle)
+    {
+        SplatBounds b;
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gSplatEngines.find(handle);
+            if (it == gSplatEngines.end())
+            {
+                throwJava(env, "no splat scene " + std::to_string(handle));
+                return nullptr;
+            }
+            b = it->second->bounds();
+        }
+        const float v[11] = { float(b.count), b.lo[0],     b.lo[1],     b.lo[2],     b.hi[0],  b.hi[1],
+                              b.hi[2],        b.center[0], b.center[1], b.center[2], b.radius };
+        jfloatArray out = env->NewFloatArray(11);
+        env->SetFloatArrayRegion(out, 0, 11, v);
+        return out;
+    }
+
+    // ARGB [height * width]; out ms: the render's time (GPU wait and the blend included).
+    JNIEXPORT jintArray JNICALL Java_ai_vai_app_engine_VaiNative_splatRender(JNIEnv* env, jobject, jlong handle,
+                                                                            jfloatArray jCamera, jint width,
+                                                                            jint height, jint background)
+    {
+        try
+        {
+            SplatEngine* engine = nullptr;
+            {
+                std::lock_guard lock(gEnginesMutex);
+                auto it = gSplatEngines.find(handle);
+                if (it == gSplatEngines.end())
+                    throw std::runtime_error("no splat scene " + std::to_string(handle));
+                engine = it->second.get();
+            }
+            if (!jCamera || env->GetArrayLength(jCamera) != 20)
+                throw std::invalid_argument("splatRender: camera is 20 floats");
+            std::array<float, 20> cam{};
+            env->GetFloatArrayRegion(jCamera, 0, 20, cam.data());
+            if (width <= 0 || height <= 0)
+                throw std::invalid_argument("splatRender: size");
+            const auto px = engine->render(cam, uint32_t(width), uint32_t(height), SplatBackground(background));
+            jintArray out = env->NewIntArray(jsize(px.size()));
+            env->SetIntArrayRegion(out, 0, jsize(px.size()), reinterpret_cast<const jint*>(px.data()));
+            return out;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
+    }
+
+    JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_splatLastMs(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gSplatEngines.find(handle);
+        return it == gSplatEngines.end() ? 0.0 : it->second->lastMs;
+    }
+
+    // [last ms, sessions built, capacity, pairs the last view needed]
+    JNIEXPORT jdoubleArray JNICALL Java_ai_vai_app_engine_VaiNative_splatStats(JNIEnv* env, jobject, jlong handle)
+    {
+        double v[4] = { 0, 0, 0, 0 };
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gSplatEngines.find(handle);
+            if (it != gSplatEngines.end())
+                v[0] = it->second->lastMs, v[1] = it->second->rebuilds, v[2] = it->second->capacity, v[3] = it->second->pairs;
+        }
+        jdoubleArray out = env->NewDoubleArray(4);
+        env->SetDoubleArrayRegion(out, 0, 4, v);
+        return out;
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_splatUnload(JNIEnv*, jobject, jlong handle)
+    {
+        std::unique_ptr<SplatEngine> gone;
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gSplatEngines.find(handle);
+            if (it == gSplatEngines.end())
+                return;
+            gone = std::move(it->second);
+            gSplatEngines.erase(it);
+        }
+        gone.reset();
+        trimAfterUnload();
     }
 }

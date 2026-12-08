@@ -56,7 +56,7 @@ else()
     find_package(Vulkan REQUIRED)
 endif()
 
-set(ENGINE_SOURCES src/text_engines.cpp src/sam3_engine.cpp src/vad_engine.cpp src/asr_engine.cpp src/vkinfo.cpp)
+set(ENGINE_SOURCES src/text_engines.cpp src/sam3_engine.cpp src/vad_engine.cpp src/asr_engine.cpp src/vkinfo.cpp src/splat_engine.cpp)
 
 # The JNI bridge. Only the JNI headers are needed (the JVM is already running).
 if(NOT ANDROID)

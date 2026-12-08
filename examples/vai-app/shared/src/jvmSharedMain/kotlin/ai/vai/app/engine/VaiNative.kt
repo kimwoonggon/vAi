@@ -120,4 +120,19 @@ object VaiNative {
     external fun asrStreamFinish(handle: Long, listener: NativeListener?): String
     external fun asrCancel(handle: Long)
     external fun asrUnload(handle: Long)
+
+    // ---- 3D Gaussian splats (native/src/splat_engine.h): the 3D viewer -----------------------
+
+    /** A standard binary 3DGS PLY; a scene handle > 0. */
+    external fun splatLoadPly(path: String): Long
+    /** means [N,3], log scales [N,3], quats (w, x, y, z) [N,4], logit opacities [N], SH-0 colours [N,3]. */
+    external fun splatLoadArrays(means: FloatArray, scales: FloatArray, quats: FloatArray, opacities: FloatArray, colors: FloatArray): Long
+    /** [count, lo xyz, hi xyz, center xyz, radius]. */
+    external fun splatBounds(handle: Long): FloatArray
+    /** ARGB [height * width] for camera[20] (world-to-camera 4x4 row-major, OpenCV axes; fx, fy, cx, cy); background 0 white, 1 black, 2 checker. */
+    external fun splatRender(handle: Long, camera: FloatArray, width: Int, height: Int, background: Int): IntArray
+    external fun splatLastMs(handle: Long): Double
+    /** [last ms, sessions built, tile-pair capacity, pairs the last view needed]. */
+    external fun splatStats(handle: Long): DoubleArray
+    external fun splatUnload(handle: Long)
 }

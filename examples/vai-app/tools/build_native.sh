@@ -8,7 +8,7 @@
 #               newer than every input ninja recorded for it (tools/check_fresh.py:
 #               sources, headers, GLSL and its includes for each .spv).
 #
-#    tools/build_native.sh            -> build/native/
+#    tools/build_native.sh            -> build/native/ (and vai-camera, the webcam helper)
 #    Environment: JAVA_HOME (JDK 17, for the JNI headers), GLSLC (default glslc on PATH)
 #==============================================================================
 set -euo pipefail
@@ -32,6 +32,15 @@ cmake -S "$HERE/native" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     || { tail -30 "$BUILD/configure.log" >&2; fail "configure, log $BUILD/configure.log"; }
 cmake --build "$BUILD" --target "${TARGETS[@]}" >"$BUILD/build.log" 2>&1 \
     || { grep -E "error|FAILED" "$BUILD/build.log" | head -30 >&2; fail "build, log $BUILD/build.log"; }
+
+# vai-camera: the desktop app's webcam helper (AVFoundation, our own Swift; DesktopCamera.kt).
+CAMERA_SRC="$HERE/native/camera/vai_camera.swift"
+if [ ! -x "$BUILD/vai-camera" ] || [ "$CAMERA_SRC" -nt "$BUILD/vai-camera" ] || [ "$HERE/native/camera/Info.plist" -nt "$BUILD/vai-camera" ]; then
+    command -v swiftc >/dev/null || fail "swiftc not found (Xcode command line tools)"
+    swiftc -O -o "$BUILD/vai-camera" "$CAMERA_SRC" \
+        -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$HERE/native/camera/Info.plist" \
+        >"$BUILD/camera.log" 2>&1 || { tail -20 "$BUILD/camera.log" >&2; fail "vai-camera, log $BUILD/camera.log"; }
+fi
 
 again=$(cmake --build "$BUILD" --target "${TARGETS[@]}" 2>&1) || fail "rebuild check"
 grep -q "no work to do" <<<"$again" || fail "stale: a second build still had work"
