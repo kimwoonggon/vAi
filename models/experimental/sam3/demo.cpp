@@ -35,7 +35,8 @@
                             timestamps read garbage, and any timestamp in the
                             full-size ViT's command buffer loses the device
                             (ERROR_DEVICE_LOST); the run without --profile
-                            records no query and is unaffected.
+                            records no query and is unaffected. There, set
+                            VAI_NODE_TIMING=1: host time per node instead.
                --perturb    a deliberate fault --verify must catch: the ViT's RoPE
                             pairs left in HF's order, the decoder's BoxRPB zeroed
   Assets       data/ckpts/sam3/facebook-sam3.1/model.safetensors (gated, SAM

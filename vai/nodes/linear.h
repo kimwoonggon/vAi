@@ -644,6 +644,16 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
 
     const uint32_t vendor = device.vendorID();
 
+    // VAI_LINEAR_TIER=0 / 1 / 2 (S / M / L) forces the scalar tier where it fits, for A/B runs on a
+    // new device; coopmat tiles are not affected.
+    if (const char* env = std::getenv("VAI_LINEAR_TIER"); env && !coopmat)
+    {
+        int tier = std::clamp(std::atoi(env), 0, 2);
+        while (tier > 0 && !fits(tier))
+            --tier;
+        return tier;
+    }
+
     // Mesa KosmicKrisp (Vulkan on Metal, macOS; VK_DRIVER_ID_MESA_KOSMICKRISP = 28, newer
     // than eva's enum) runs the scalar kernel fastest on the small tile at every shape
     // measured (M3 Pro, M x K x N from 32 x 1024 x 4096 to 82944 x 256 x 256): fp16 2-3.5x,

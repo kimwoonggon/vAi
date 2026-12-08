@@ -17,3 +17,9 @@ add_executable(test-sam3-tokenizer
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} psapi)
 endif()
+
+# bench-sam3-encoder-ops — the ViT's attention and Linear shapes one node at a time:
+# times, and the tiled attention against the scalar FA kernel and float64
+add_executable(bench-sam3-encoder-ops
+    encoder-ops.cpp
+)

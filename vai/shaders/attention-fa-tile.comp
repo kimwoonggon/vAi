@@ -1,0 +1,227 @@
+/*=============================================================================
+ attention-fa-tile.comp: register-tiled flash attention for long prefills on
+     GPUs without cooperative matrices (no mask, no key count, no ring)
+
+     O[b, t, h, :] = softmax(Q[b, h, t, :] . K[b, h / groupSize, :, :]^T * scale) V[b, h / groupSize]
+
+ A workgroup of WG threads (128) owns BR = WG / 8 x RT (32) query rows of one
+ head and sweeps the keys in tiles of BC = 64. Q (turned by RoPE) is staged once in shared memory,
+ each key tile's K and then V go through one shared buffer, and the
+ probabilities P through another. The threads form a WG / 8 x 8 grid: a
+ thread holds S for RT rows x 8 keys (rows r + WG / 8 i, keys c + 8 j) and O
+ for its RT rows x Dh / 8 columns, so every shared-memory operand it reads
+ serves 2 RT or more fused multiply-adds. RT = 2 measured fastest on an M3
+ (KosmicKrisp): RT 4 spills, RT 1 reuses too little. The 8 threads of a row group are adjacent lanes, so
+ the row max and sum reduce with three subgroup shuffles.
+
+ Precision: K / V are staged as they come (f16); the turned Q and P in fp32
+ by default (Q32, P32: f16 staging rounds them, which measured further from
+ float64 than the scalar kernel), the products, the softmax state and the O
+ accumulators in fp32: the scalar FA kernel's precision.
+
+ Requirements (host-gated, Attention::tileFaUsable): Q / K / V fp16, Dh in
+ {32, 64}, every row a key (no key count, ring or mask), subgroup size >= 8.
+
+ Dispatch (host): (ceil(Tq / BR), Hq, B)
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common/spec_constants.h"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint WG = 128;  // threads: WG / 8 row groups x 8 lanes
+layout(constant_id = 1) const uint RT = 4;    // query rows a thread holds
+layout(constant_id = 2) const uint P32 = 1;   // P staged in fp32 (else f16)
+layout(constant_id = 3) const uint Dh = 64;   // head dim, 32 or 64
+layout(constant_id = 4) const uint Q32 = 1;   // Q (turned) staged in fp32 (else f16)
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { vec4 bO_f32[]; };   // O [B, Tq, Hq, Dh]
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { f16vec4 bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer Q_BUF { f16vec4 bQ[]; };   // Q [B, Hq, Tq, Dh]
+layout(set = 0, binding = 2) readonly buffer K_BUF { f16vec4 bK[]; };   // K [B, Hkv, kvRows, Dh]
+layout(set = 0, binding = 3) readonly buffer V_BUF { f16vec4 bV[]; };   // V [B, Hkv, kvRows, Dh]
+
+layout(push_constant) uniform PushConstants {
+    uint DhPush;     // unused (Dh is a spec constant); the scalar kernel's layout
+    uint Hq;
+    uint groupSize;  // Hq / Hkv
+    uint Tq;
+    uint kvRows;     // every row a key
+    uint gqaRatio;   // unused
+    uint kCount;     // unused (1)
+    float scale;
+    uint gridW;      // Q's RoPE, Grid2D: tokens per grid row
+};
+
+uint keyCount() { return kvRows; }
+
+#define ROPE_BINDING_START 4
+#include "common/attention_rope.h"
+
+const uint RG = WG / 8u;          // row groups
+const uint BR = RG * RT, BC = 64u;
+const uint DH4 = Dh / 4u;            // vec4s a row
+const uint PITCH = DH4 + 1u;         // f16vec4s a staged row (+1 against bank conflicts)
+const uint OV = DH4 / 8u;            // O vec4s a thread holds per row (Dh / 32)
+const uint PPITCH = BC / 4u + 1u;    // f16vec4s a P row
+
+shared f16vec4 s_q[(Q32 == 0u) ? BR * PITCH : 1u];
+shared vec4 s_q32[(Q32 != 0u) ? BR * PITCH : 1u];
+shared f16vec4 s_kv[BC * PITCH];
+shared f16vec4 s_p[(P32 == 0u) ? BR * PPITCH : 1u];
+shared vec4 s_p32[(P32 != 0u) ? BR * PPITCH : 1u];
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rt = tid / 8u;   // row group: rows rt + 16 i
+    const uint ct = tid % 8u;   // key / O-column lane: keys ct + 8 j, O vec4s ct * OV ..
+    const uint b = gl_WorkGroupID.z, h = gl_WorkGroupID.y;
+    const uint row0 = gl_WorkGroupID.x * BR;
+    const uint Hkv = Hq / groupSize;
+    const uint qBase = (b * Hq + h) * Tq * DH4;
+    const uint kvBase = (b * Hkv + h / groupSize) * kvRows * DH4;
+
+    // Q tile, turned; rows past Tq zero.
+    for (uint idx = tid; idx < BR * DH4; idx += WG)
+    {
+        const uint r = idx / DH4, d = idx % DH4, t = row0 + r;
+        vec4 q = vec4(0.0);
+        if (t < Tq)
+        {
+            const uint at = qBase + t * DH4;
+            q = (ropePosType != ROPE_NONE) ? ropeQ4(vec4(bQ[at + d]), vec4(bQ[at + ropePartner4(d)]), t, d)
+                                           : vec4(bQ[at + d]);
+        }
+        if (Q32 != 0u) s_q32[r * PITCH + d] = q;
+        else s_q[r * PITCH + d] = f16vec4(q);
+    }
+
+    const float sl2 = scale * 1.4426950408889634;   // exp(x) = exp2(x * log2 e)
+    float m[RT], l[RT];
+    vec4 o[RT][OV];
+    [[unroll]] for (uint i = 0u; i < RT; ++i)
+    {
+        m[i] = -1e30;
+        l[i] = 0.0;
+        [[unroll]] for (uint v = 0u; v < OV; ++v)
+            o[i][v] = vec4(0.0);
+    }
+
+    [[dont_unroll]] for (uint j0 = 0u; j0 < kvRows; j0 += BC)
+    {
+        barrier();   // the previous tile's V and P are read
+        for (uint idx = tid; idx < BC * DH4; idx += WG)
+        {
+            const uint c = idx / DH4, d = idx % DH4;
+            s_kv[c * PITCH + d] = bK[kvBase + min(j0 + c, kvRows - 1u) * DH4 + d];
+        }
+        barrier();
+
+        // S = Q K^T for rows rt + 16 i, keys ct + 8 j
+        float s[RT][8];
+        [[unroll]] for (uint i = 0u; i < RT; ++i)
+            [[unroll]] for (uint j = 0u; j < 8u; ++j)
+                s[i][j] = 0.0;
+        [[unroll]] for (uint d = 0u; d < DH4; ++d)
+        {
+            vec4 q[RT];
+            [[unroll]] for (uint i = 0u; i < RT; ++i)
+                q[i] = (Q32 != 0u) ? s_q32[(rt + RG * i) * PITCH + d] : vec4(s_q[(rt + RG * i) * PITCH + d]);
+            [[unroll]] for (uint j = 0u; j < 8u; ++j)
+            {
+                const vec4 k = vec4(s_kv[(ct + 8u * j) * PITCH + d]);
+                [[unroll]] for (uint i = 0u; i < RT; ++i)
+                    s[i][j] += dot(q[i], k);
+            }
+        }
+
+        // Online softmax, in log2 units; keys past kvRows drop out.
+        [[unroll]] for (uint i = 0u; i < RT; ++i)
+        {
+            float mx = -1e30;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j)
+            {
+                s[i][j] = (j0 + ct + 8u * j < kvRows) ? s[i][j] * sl2 : -1e30;
+                mx = max(mx, s[i][j]);
+            }
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
+            mx = max(mx, subgroupShuffleXor(mx, 4u));
+            const float mNew = max(m[i], mx);
+            const float corr = exp2(m[i] - mNew);
+            m[i] = mNew;
+            float sum = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j)
+            {
+                s[i][j] = exp2(s[i][j] - mNew);
+                sum += s[i][j];
+            }
+            sum += subgroupShuffleXor(sum, 1u);
+            sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 4u);
+            l[i] = l[i] * corr + sum;
+            [[unroll]] for (uint v = 0u; v < OV; ++v)
+                o[i][v] *= corr;
+        }
+
+        barrier();   // every thread is done with K
+        // P to shared: key ct + 8 j of row rt + 16 i sits at P[row][(ct + 8 j) / 4][(ct + 8 j) % 4]
+        [[unroll]] for (uint i = 0u; i < RT; ++i)
+        {
+            const uint pr = (rt + RG * i) * PPITCH;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j)
+            {
+                const uint c = ct + 8u * j;
+                if (P32 != 0u) s_p32[pr + c / 4u][c % 4u] = s[i][j];
+                else s_p[pr + c / 4u][c % 4u] = float16_t(s[i][j]);
+            }
+        }
+        for (uint idx = tid; idx < BC * DH4; idx += WG)
+        {
+            const uint c = idx / DH4, d = idx % DH4;
+            s_kv[c * PITCH + d] = bV[kvBase + min(j0 + c, kvRows - 1u) * DH4 + d];
+        }
+        barrier();
+
+        // O += P V: rows rt + 16 i, O vec4s ct * OV + v
+        [[unroll]] for (uint c4 = 0u; c4 < BC / 4u; ++c4)
+        {
+            vec4 p[RT];
+            [[unroll]] for (uint i = 0u; i < RT; ++i)
+                p[i] = (P32 != 0u) ? s_p32[(rt + RG * i) * PPITCH + c4] : vec4(s_p[(rt + RG * i) * PPITCH + c4]);
+            [[unroll]] for (uint cc = 0u; cc < 4u; ++cc)
+            {
+                [[unroll]] for (uint v = 0u; v < OV; ++v)
+                {
+                    const vec4 vv = vec4(s_kv[(4u * c4 + cc) * PITCH + ct * OV + v]);
+                    [[unroll]] for (uint i = 0u; i < RT; ++i)
+                        o[i][v] += p[i][cc] * vv;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint i = 0u; i < RT; ++i)
+    {
+        const uint t = row0 + rt + RG * i;
+        if (t >= Tq)
+            continue;
+        const float inv = 1.0 / l[i];
+        const uint at = ((b * Tq + t) * Hq + h) * DH4 + ct * OV;
+        [[unroll]] for (uint v = 0u; v < OV; ++v)
+        {
+            if (typeO == DTYPE_F32)
+                bO_f32[at + v] = o[i][v] * inv;
+            else
+                bO_f16[at + v] = f16vec4(o[i][v] * inv);
+        }
+    }
+}
