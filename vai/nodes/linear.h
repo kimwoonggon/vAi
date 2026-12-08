@@ -2682,6 +2682,7 @@ inline void Linear::packWeightIntel()
         .dispatch(gx, gy, 1)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
 
     wTen = packed;
 }
@@ -2750,6 +2751,7 @@ inline Tensor Linear::packWeightAmd(const Tensor& source, WeightLayout target)
         .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / destination / eva::SYNC_SCOPE::COMPUTE_READ)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     return packed;
 }
 
@@ -2808,6 +2810,7 @@ inline Tensor Linear::packWeightXe3(const Tensor& source, WeightLayout target)
         .dispatch(gx, gy, 1u)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     return packed;
 }
 
@@ -2859,6 +2862,7 @@ inline void Linear::permuteGluRows(uint32_t G)
         .dispatch(gx, gy, 1u)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     weight = std::move(permuted);
 }
 

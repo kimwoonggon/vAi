@@ -3261,7 +3261,7 @@ private:
     {
         PipelineBinding gemm;
         PipelineBinding weightTransform;
-        eva::Buffer transformedWeight;
+        OwnedBuffer transformedWeight;
         bool weightTransformed = false;
         bool directWeight = false;   // transformedWeight is conv-k7s2-direct's layout, not cooperative-matrix fragments
     };
@@ -3298,7 +3298,7 @@ private:
         PipelineBinding outputTransform;
         eva::ComputePipeline cmTailSharedDescriptorPipeline;
         PipelineBinding cmTailGemm;
-        eva::Buffer transformedWeight;
+        OwnedBuffer transformedWeight;
         CooperativeMatrixResources cm;
         bool weightTransformed = false;
     };
@@ -7136,6 +7136,7 @@ inline void Convolution::transformWeight(const Workload& workload)
     VAI_ASSERT(recorded);
     transformCmd.end();
     device().queue() << transformCmd << eva::waiting;
+    transformCmd.destroy();   // one-shot: back to its pool
 }
 
 inline void Convolution::runK3S1Implicit(eva::CommandBuffer cmdBuff, const Workload& workload)

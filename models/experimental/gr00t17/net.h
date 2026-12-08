@@ -162,9 +162,9 @@ struct Net : public vai::NeuralNet
     vai::node::Linear actionDecoder;
     vai::node::Linear velocityHead;
 
-    eva::Buffer causalMask;
-    eva::Buffer imageIndex;       // the image tokens' rows
-    eva::Buffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
+    vai::OwnedBuffer causalMask;
+    vai::OwnedBuffer imageIndex;       // the image tokens' rows
+    vai::OwnedBuffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
 
     // What the prefill leaves for the denoise steps.
     vai::Tensor stateFeatures;   // [1, action.embedDim]

@@ -165,7 +165,7 @@ struct Net : public vai::NeuralNet
     vai::node::Linear lmHead;   // the checkpoint's own, not tied to embedding
     vai::node::TopKSampling topkSampling;
 
-    eva::Buffer causalMask;
+    vai::OwnedBuffer causalMask;
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)

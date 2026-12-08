@@ -178,7 +178,7 @@ struct TextNet : public vai::NeuralNet
     vai::group::FeedForward scoreMlp;
     vai::node::LayerNorm scoreNorm;
 
-    eva::Buffer causalMask, zeroCount;
+    vai::OwnedBuffer causalMask, zeroCount;
 
     TextNet(const vai::NeuralNetConfig& netCfg, const ModelConfig& m)
     : NeuralNet(netCfg)

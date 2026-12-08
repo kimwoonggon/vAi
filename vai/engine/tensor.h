@@ -5,6 +5,7 @@
 #include "error.h"
 #include "safetensors-parser.h"
 #include "buffer-pool.h"
+#include "owned-buffer.h"
 #include <array>
 #include <memory>
 #include <tuple>

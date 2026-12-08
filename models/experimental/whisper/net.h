@@ -134,8 +134,8 @@ struct Net : public vai::NeuralNet
     vai::Tensor positions;   // the encoder's sinusoid table, filled by the weight loader
     std::vector<vai::Tensor> crossK, crossV;
 
-    eva::Buffer bidirectionalMask;
-    eva::Buffer causalMask;
+    vai::OwnedBuffer bidirectionalMask;
+    vai::OwnedBuffer causalMask;
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)

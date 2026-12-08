@@ -19,7 +19,7 @@ class CyclicTableReader : public vai::Node
 {
     eva::ComputePipeline pipe;
     eva::DescriptorSet descSet;
-    eva::Buffer workgroupCounterBuffer; // row-copy workgroups counted since rewind()
+    OwnedBuffer workgroupCounterBuffer; // row-copy workgroups counted since rewind()
 
 public:
     struct PipeParams {

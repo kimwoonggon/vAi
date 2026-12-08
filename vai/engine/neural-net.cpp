@@ -82,6 +82,7 @@ TensorUploader::~TensorUploader() noexcept
         // Destruction must not propagate upload errors.
     }
     uploadBuffer_.destroy();
+    cmdBuffer_.destroy();
 }
 
 void TensorUploader::upload(const void* hostData, size_t byteSize, vai::PooledBuffer& dstBuffer)
@@ -149,6 +150,17 @@ NeuralNet::~NeuralNet()
 {
     if (syncedCount_ != submitCount_)
         timeline_.wait(submitCount_);
+
+    // eva handles free nothing on their own: what this net made on the device goes with it,
+    // or loading model after model in one process leaves a little more behind each time.
+    // (Its pipelines live in the process-wide pool; its buffers in its BufferPool.)
+    cmdBuffer_.destroy();
+    for (auto& uploadCmd : uploadCmds_)
+        uploadCmd.destroy();
+    for (auto& slice : slicePool_)
+        slice.destroy();
+    timeline_.destroy();
+    sliceTimeline_.destroy();
 }
 
 // One pool for every net of the process: a shader specialized the same way is compiled
