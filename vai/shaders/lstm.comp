@@ -1,0 +1,108 @@
+/*=============================================================================
+ lstm.comp: one LSTM layer over a sequence, torch.nn.LSTM / LSTMCell's math
+
+     g_t = W_ih x_t + b_ih + W_hh h_{t-1} + b_hh          gates i, f, g, o (H rows each)
+     c_t = sigmoid(f) * c_{t-1} + sigmoid(i) * tanh(g)
+     h_t = sigmoid(o) * tanh(c_t)
+
+ - One workgroup runs the whole sequence: the steps depend on one another, and
+   x, h, c and the 4H gates of a step sit in shared memory. Every sum and the
+   state are fp32 whatever the I/O dtypes.
+ - S (state in) [2, H] fp32: h_0 then c_0. SN (state out) [2, H] fp32: h_T, c_T.
+   S is read whole before SN is written, so the two may be one buffer.
+ - I [T, In] and O [T, H] (every h_t) are fp32 or fp16 (same-binding aliases).
+ - Wih [4H, In], Whh [4H, H], bih / bhh [4H]: parameters read through dtype_io.h.
+ Dispatch (host): dispatch(1). The host guarantees In <= MAX_IN, H <= MAX_H.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/dtype_io.h"
+#include "common/spec_constants.h"
+
+#define WG 256u
+#define MAX_IN 512u
+#define MAX_H 256u
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;
+layout(constant_id = SPEC_ID_TYPE_W) const uint typeW = 0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) buffer SN_BUF { float bSN[]; };
+layout(set = 0, binding = 2) readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 2) readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+layout(set = 0, binding = 3) buffer S_BUF { float bS[]; };
+layout(set = 0, binding = 4) readonly buffer WIH_BUF { uint bWih[]; };
+layout(set = 0, binding = 5) readonly buffer WHH_BUF { uint bWhh[]; };
+layout(set = 0, binding = 6) readonly buffer BIH_BUF { uint bBih[]; };
+layout(set = 0, binding = 7) readonly buffer BHH_BUF { uint bBhh[]; };
+
+layout(push_constant) uniform PushConstants { uint T, In, H; };
+
+shared float sX[MAX_IN];
+shared float sH[MAX_H];
+shared float sC[MAX_H];
+shared float sG[4u * MAX_H];
+
+float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
+void writeO(uint i, float v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = float16_t(v); }
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+// tanh through exp of a non-positive argument: no inf / inf for large |x|.
+float tanhSafe(float x)
+{
+    const float e = exp(-2.0 * abs(x));
+    return sign(x) * (1.0 - e) / (1.0 + e);
+}
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x;
+    for (uint j = lane; j < H; j += WG)
+    {
+        sH[j] = bS[j];
+        sC[j] = bS[H + j];
+    }
+    barrier();
+
+    for (uint t = 0u; t < T; ++t)
+    {
+        for (uint k = lane; k < In; k += WG)
+            sX[k] = readI(t * In + k);
+        barrier();
+
+        for (uint r = lane; r < 4u * H; r += WG)
+        {
+            float acc = READ_F(bBih, r, typeW) + READ_F(bBhh, r, typeW);
+            const uint wi = r * In;
+            for (uint k = 0u; k < In; ++k)
+                acc += READ_F(bWih, wi + k, typeW) * sX[k];
+            const uint wh = r * H;
+            for (uint k = 0u; k < H; ++k)
+                acc += READ_F(bWhh, wh + k, typeW) * sH[k];
+            sG[r] = acc;
+        }
+        barrier();
+
+        for (uint j = lane; j < H; j += WG)
+        {
+            const float c = sigmoid(sG[H + j]) * sC[j] + sigmoid(sG[j]) * tanhSafe(sG[2u * H + j]);
+            const float h = sigmoid(sG[3u * H + j]) * tanhSafe(c);
+            sC[j] = c;
+            sH[j] = h;
+            writeO(t * H + j, h);
+        }
+        barrier();
+    }
+
+    for (uint j = lane; j < H; j += WG)
+    {
+        bSN[j] = sH[j];
+        bSN[H + j] = sC[j];
+    }
+}
