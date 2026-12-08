@@ -40,6 +40,8 @@ fun DiagnosticsScreen(vm: DiagnosticsViewModel) {
             LinearProgressIndicator(Modifier.padding(horizontal = 24.dp))
             Text(tr("diag.loading"), Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
         }
+        LocalResidency.current?.let { ResidencySection(it) }
+        LocalMonitor.current?.let { MonitorPanel(it) }
         vm.error?.let { Text(tr("common.error", it), Modifier.padding(horizontal = 24.dp), color = MaterialTheme.colorScheme.error) }
         for (s in vm.sections) Section(s.title) {
             for (r in s.rows) KeyValue(r.key, r.value, good = r.good)

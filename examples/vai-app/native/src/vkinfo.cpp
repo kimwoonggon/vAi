@@ -420,3 +420,72 @@ std::string systemJson()
 }
 
 }   // namespace vai_app
+
+
+namespace vai_app {
+
+bool memoryBudgetMiB(double& usageMiB, double& budgetMiB)
+{
+    static VkInstance instance = VK_NULL_HANDLE;
+    static VkPhysicalDevice device = VK_NULL_HANDLE;
+    static PFN_vkGetPhysicalDeviceMemoryProperties2 getProps2 = nullptr;
+    static int state = 0;   // 0: not tried, 1: ready, -1: not available
+    if (state == 0)
+    {
+        state = -1;
+        uint32_t extCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, exts.data());
+        bool portability = false;
+        for (const auto& e : exts)
+            portability |= std::strcmp(e.extensionName, "VK_KHR_portability_enumeration") == 0;
+        const char* portabilityExt = "VK_KHR_portability_enumeration";
+        const VkApplicationInfo app{ .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "vai-monitor",
+                                     .apiVersion = VK_API_VERSION_1_1 };
+        const VkInstanceCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .flags = portability ? VkInstanceCreateFlags(0x00000001) : VkInstanceCreateFlags(0),
+            .pApplicationInfo = &app,
+            .enabledExtensionCount = portability ? 1u : 0u,
+            .ppEnabledExtensionNames = portability ? &portabilityExt : nullptr,
+        };
+        if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS)
+            return false;
+        uint32_t count = 1;
+        VkPhysicalDevice first = VK_NULL_HANDLE;
+        const VkResult r = vkEnumeratePhysicalDevices(instance, &count, &first);
+        if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || count == 0)
+            return false;
+        uint32_t devExtCount = 0;
+        vkEnumerateDeviceExtensionProperties(first, nullptr, &devExtCount, nullptr);
+        std::vector<VkExtensionProperties> devExts(devExtCount);
+        vkEnumerateDeviceExtensionProperties(first, nullptr, &devExtCount, devExts.data());
+        bool budget = false;
+        for (const auto& e : devExts)
+            budget |= std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+        getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties2"));
+        if (!budget || !getProps2)
+            return false;
+        device = first;
+        state = 1;
+    }
+    if (state != 1)
+        return false;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 p{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b };
+    getProps2(device, &p);
+    double usage = 0, total = 0;
+    for (uint32_t i = 0; i < p.memoryProperties.memoryHeapCount; ++i)
+        if (p.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        {
+            usage += double(b.heapUsage[i]);
+            total += double(b.heapBudget[i]);
+        }
+    usageMiB = usage / 1048576.0;
+    budgetMiB = total / 1048576.0;
+    return true;
+}
+
+}   // namespace vai_app

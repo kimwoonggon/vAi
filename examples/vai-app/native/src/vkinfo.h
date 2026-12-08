@@ -29,6 +29,12 @@ bool runningOnEmulator();
 // {"android", "emulator", "socManufacturer", "socModel", "hardware", "vulkanHal", "sdk"}
 std::string systemJson();
 
+// VK_EXT_memory_budget on the first device (the one vAi uses), summed over its device-local
+// heaps: the driver's estimate of what this process uses there and what it may use, MiB.
+// One small Vulkan instance, made at the first call and kept (no per-call allocation).
+// False when the device or the extension is not there (then the values are untouched).
+bool memoryBudgetMiB(double& usageMiB, double& budgetMiB);
+
 }   // namespace vai_app
 
 #endif   // VAI_APP_VKINFO_H
