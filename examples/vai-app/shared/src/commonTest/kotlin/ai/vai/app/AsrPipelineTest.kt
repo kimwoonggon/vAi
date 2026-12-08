@@ -326,13 +326,14 @@ class AsrPipelineTest {
     }
 
     @Test
-    fun theVadDefaultsToTheCpuWhenTheAsrRuns() = runTest {
+    fun theVadRunsOnTheCpuWithOrWithoutTheAsr() = runTest {
         val d = StandardTestDispatcher(testScheduler)
         val withAsr = AsrViewModel(StubAsrProvider(), NoAudioInput, this, d, d)
         assertEquals(VadBackend.CPU, withAsr.vadBackend)
         val store = FakeStore().apply { bytes[ModelCatalog.sileroVad.id] = ModelCatalog.sileroVad.downloadBytes }
         val vadOnly = AsrViewModel(CatalogAsrProvider(store, vad = { _, _ -> StubVad() }), NoAudioInput, this, d, d)
-        assertEquals(VadBackend.GPU, vadOnly.vadBackend)
+        assertEquals(VadBackend.CPU, vadOnly.vadBackend)
+        // vAi GPU only through the debug option (comparisons).
         withAsr.vadChoice = VadBackend.GPU
         assertEquals(VadBackend.GPU, withAsr.vadBackend)
     }

@@ -266,11 +266,15 @@ class MainActivity : ComponentActivity() {
     private fun openFromIntent(intent: android.content.Intent) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
         // Debug only: a WAV through the voice tab's frame pipeline (repeatable QA without a microphone);
-        // --ei asrCapMs N sets the longest segment first.
+        // --ei asrCapMs N sets the longest segment first, --es asrVad gpu|cpu where Silero VAD runs.
         intent.getStringExtra("asrWav")?.let { wav ->
             val s = state ?: return
             s.tab = ai.vai.app.ui.Tab.Asr
             intent.getIntExtra("asrCapMs", 0).takeIf { it > 0 }?.let { s.asr?.capMs = it }
+            // --es asrVad gpu: Silero VAD on vAi instead of the CPU (comparisons only).
+            intent.getStringExtra("asrVad")?.let { v ->
+                s.asr?.vadChoice = if (v.equals("gpu", true)) ai.vai.app.asr.VadBackend.GPU else ai.vai.app.asr.VadBackend.CPU
+            }
             s.asr?.transcribeFile(wav, paced = intent.getBooleanExtra("asrPaced", true))
             return
         }

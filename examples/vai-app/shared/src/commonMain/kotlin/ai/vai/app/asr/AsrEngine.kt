@@ -20,7 +20,7 @@ const val ASR_SAMPLE_RATE = 16_000
 /** One VAD frame: 512 samples, 32 ms at 16 kHz (Silero's 16 kHz window). */
 const val VAD_FRAME = 512
 
-/** Where Silero VAD runs: on vAi (the GPU; the default) or the plain C++ fallback on the CPU. */
+/** Where Silero VAD runs: the plain C++ network on the CPU (the app's choice everywhere) or vAi (debug comparisons). */
 enum class VadBackend { GPU, CPU }
 
 interface VadEngine : AutoCloseable {
@@ -134,7 +134,7 @@ interface AsrEngineProvider {
     /** Null when [openAsr] can run, else why not (then speech segments are shown without text). */
     fun asrUnavailable(): AsrUnavailable?
 
-    fun openVad(backend: VadBackend = VadBackend.GPU): VadEngine
+    fun openVad(backend: VadBackend = VadBackend.CPU): VadEngine
 
     /** Loads the ASR model (seconds); FP16 is a load-time cast of the official weights. */
     fun openAsr(fp16: Boolean = true): AsrEngine

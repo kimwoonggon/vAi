@@ -383,16 +383,10 @@ private fun AsrSettings(vm: AsrViewModel) {
         }
     }
     Section(tr("asr.settings.vad"), icon = Icons.Outlined.GraphicEq) {
-        val bs = ai.vai.app.asr.VadBackend.entries
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            bs.forEachIndexed { i, b ->
-                SegmentedButton(vm.vadBackend == b, { vm.vadChoice = b }, SegmentedButtonDefaults.itemShape(i, bs.size),
-                    enabled = !vm.recording, modifier = Modifier.testTag("asr_vad_${b.name}")) { Text(tr("asr.vad.${b.name.lowercase()}")) }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(tr("asr.settings.vad.note") + (vm.vadLoadMs?.let { " " + tr("asr.vad.loaded", duration(it)) } ?: ""),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // Where each model runs is fixed (VAD on the CPU, ASR on the GPU); only said here.
+        Text(tr("asr.settings.engines") + (vm.vadLoadMs?.let { " " + tr("asr.vad.loaded", duration(it)) } ?: ""),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("asr_engines_note"))
     }
     Section(tr("asr.settings.silence"), icon = Icons.Outlined.Tune) {
         val opts = listOf(400, 800, 1200)

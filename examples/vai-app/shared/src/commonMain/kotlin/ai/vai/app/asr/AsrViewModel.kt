@@ -118,14 +118,17 @@ class AsrViewModel(
     /** The segment's soft cap, ms (12/20/30 s); cut at a breath in its last 3 s; 30 s hard cap. */
     var capMs by mutableStateOf(20_000)
     var settingsOpen by mutableStateOf(false)
-    /** The user's choice of where Silero VAD runs (null: the default); a change takes effect at the next start. */
+    /**
+     * Debug only (comparisons; not in the settings): run Silero VAD on vAi instead. Null: the
+     * default. A change takes effect at the next start.
+     */
     var vadChoice by mutableStateOf<VadBackend?>(null)
     /**
-     * Where Silero VAD runs. Default: the CPU when the ASR runs too (on vAi the VAD shares the one
-     * engine thread with the ASR passes and the end of a sentence is seen late: +0.35-0.47 s on the
-     * emulator, +0.07-0.16 s on a Mac), vAi when only the VAD runs.
+     * Where Silero VAD runs: the CPU, on every platform (the same network in plain C++, about ten
+     * times cheaper per frame, and never queued behind the ASR on the engine thread); Qwen3-ASR
+     * runs on the GPU through vAi.
      */
-    val vadBackend: VadBackend get() = vadChoice ?: if (asrMissing == null) VadBackend.CPU else VadBackend.GPU
+    val vadBackend: VadBackend get() = vadChoice ?: VadBackend.CPU
     /** The VAD's time per 32 ms frame (a moving average), for the debug line. */
     var vadFrameMs by mutableStateOf(0.0)
         private set
