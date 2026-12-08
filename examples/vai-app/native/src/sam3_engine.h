@@ -27,6 +27,7 @@
 #include "text_engines.h"   // ProgressFn, Cancelled
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -66,6 +67,11 @@ public:
 
     // width x height RGBA (alpha ignored). Runs the ViT + FPN (the slow half).
     virtual void setImage(const uint8_t* rgba, uint32_t width, uint32_t height) = 0;
+    // The same, in its two stages, each announced before it starts ("resize": RGB to the
+    // 1008 x 1008 [-1, 1] input on the CPU; "vit_fpn": the ViT and the FPN, one GPU
+    // submission) and timed into prepMs / visionMs. Same pixels, same graph as setImage.
+    virtual void setImageStaged(const uint8_t* rgba, uint32_t width, uint32_t height,
+                                const std::function<void(const std::string&)>& onStage) = 0;
     virtual void setImageFile(const std::string& path) = 0;   // decoded by vAi (tools, tests)
     virtual Sam3Result segment(const std::string& prompt, float floor) = 0;
     // points [x0, y0, x1, y1, ...] image pixels, labels [n] (1 positive, 0 negative); box
@@ -76,6 +82,8 @@ public:
 
     double loadMs = 0;
     double imageMs = 0;   // the last setImage
+    double prepMs = 0;    // the last setImageStaged: resize + normalise (CPU)
+    double visionMs = 0;  // the last setImageStaged: ViT + FPN (GPU, waited for)
 };
 
 // modelDir: model.safetensors (FP32, remapped by prepare-assets.py) and tokenizer.json.

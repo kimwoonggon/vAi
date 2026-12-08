@@ -39,11 +39,16 @@ class InstalledSam3Backend(
 
     override fun load(fp16: Boolean, onProgress: (String) -> Unit) = active().load(fp16, onProgress)
 
-    override fun setImage(image: RgbImage) {
+    override val lastPrepMs get() = current?.lastPrepMs ?: 0.0
+    override val lastVisionMs get() = current?.lastVisionMs ?: 0.0
+
+    override fun setImage(image: RgbImage) = setImage(image) {}
+
+    override fun setImage(image: RgbImage, onStage: (String) -> Unit) {
         lastImage = image
         val b = active()
         b.load(true) {}
-        b.setImage(image)
+        b.setImage(image, onStage)
         encodedBy = b
         encoded = image
     }

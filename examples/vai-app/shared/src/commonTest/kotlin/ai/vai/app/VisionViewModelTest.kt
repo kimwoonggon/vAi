@@ -29,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -43,6 +44,93 @@ class VisionViewModelTest {
 
     private fun TestScope.vm(backend: StubSegmentationBackend = StubSegmentationBackend(), io: MemoryVisionIo = MemoryVisionIo(images)) =
         VisionViewModel(backend, io, this, StandardTestDispatcher(testScheduler), previewMax = 256)
+
+    /** A backend that starts unloaded and announces the encode's two stages (as SAM 3.1 does). */
+    private class LazyBackend(private val inner: StubSegmentationBackend = StubSegmentationBackend()) :
+        ai.vai.app.vision.SegmentationBackend by inner {
+        var isLoaded = false
+        var loads = 0
+        var encodes = 0
+        val stages = mutableListOf<String>()
+        override val loaded get() = isLoaded
+        var failLoad: String? = null
+        override fun load(fp16: Boolean, onProgress: (String) -> Unit) {
+            failLoad?.let { throw IllegalStateException(it) }
+            if (!isLoaded) { loads++; isLoaded = true }
+        }
+        override fun setImage(image: ai.vai.app.vision.RgbImage) = setImage(image) {}
+        override fun setImage(image: ai.vai.app.vision.RgbImage, onStage: (String) -> Unit) {
+            check(isLoaded) { "encode without the model" }
+            onStage("resize"); stages += "resize"; onStage("vit_fpn"); stages += "vit_fpn"
+            encodes++; inner.setImage(image)
+        }
+        override fun close() { isLoaded = false }
+    }
+
+    @Test
+    fun aLoadWithoutAPhotoWarmsTheEncoderUpAndTheFirstPhotoIsStillEncoded() = runTest {
+        val b = LazyBackend()
+        val vm = VisionViewModel(b, MemoryVisionIo(images), this, StandardTestDispatcher(testScheduler), previewMax = 256)
+        vm.loadModel(); advanceUntilIdle()
+        assertTrue(vm.modelLoaded)
+        assertEquals(1, b.encodes, "one warm-up encode (the GPU pipelines) as part of the load")
+        assertNotNull(vm.loadMs); assertNotNull(vm.warmupMs)
+        assertNull(vm.loadStep)
+        vm.openImage("/img/a.png"); advanceUntilIdle()
+        assertEquals(2, b.encodes, "the photo itself is encoded, not taken for the warm-up frame")
+        // A photo already shown: its own encode is the warm-up, no extra one.
+        val b2 = LazyBackend()
+        val vm2 = VisionViewModel(b2, MemoryVisionIo(images), this, StandardTestDispatcher(testScheduler), previewMax = 256)
+        vm2.openImage("/img/a.png"); advanceUntilIdle()
+        vm2.loadModel(); advanceUntilIdle()
+        assertEquals(1, b2.encodes)
+        assertNull(vm2.warmupMs)
+    }
+
+    @Test
+    fun nothingRunsUntilTheModelIsLoadedThenTheShownPhotoIsEncoded() = runTest {
+        val b = LazyBackend()
+        val vm = VisionViewModel(b, MemoryVisionIo(images), this, StandardTestDispatcher(testScheduler), previewMax = 256)
+        assertTrue(!vm.modelLoaded)
+        vm.openImage("/img/a.png"); advanceUntilIdle()
+        assertTrue(vm.image != null, "the photo is shown without the model")
+        assertEquals(0, b.loads); assertEquals(0, b.encodes)
+        vm.prompt = "dog"
+        assertNull(vm.run(), "no implicit load on a prompt")
+        assertEquals("needsModel", vm.status)
+        vm.loadModel(); advanceUntilIdle()
+        assertTrue(vm.modelLoaded && vm.loadMs != null)
+        assertEquals(1, b.loads)
+        assertEquals(1, b.encodes, "loading encodes the photo already shown")
+        assertEquals(listOf("resize", "vit_fpn"), b.stages)
+        assertNull(vm.encodeStage)
+        vm.run(); advanceUntilIdle()
+        assertEquals(1, b.encodes, "the prompt reuses the encode")
+        assertTrue(vm.result != null)
+        // Opening another photo once loaded encodes it at once.
+        vm.openImage("/img/b.png"); advanceUntilIdle()
+        assertEquals(2, b.encodes)
+        // Unload: the photo stays, nothing runs until the next load.
+        vm.unloadModel(); advanceUntilIdle()
+        assertTrue(!vm.modelLoaded && vm.image != null)
+        assertNull(vm.run())
+        vm.loadModel(); advanceUntilIdle()
+        assertEquals(3, b.encodes)
+    }
+
+    @Test
+    fun aFailedLoadIsAnErrorStateNotACrash() = runTest {
+        val b = LazyBackend().apply { failLoad = "SAM 3.1 files incomplete" }
+        val vm = VisionViewModel(b, MemoryVisionIo(images), this, StandardTestDispatcher(testScheduler), previewMax = 256)
+        vm.openImage("/img/a.png"); advanceUntilIdle()
+        vm.loadModel(); advanceUntilIdle()
+        assertEquals("SAM 3.1 files incomplete", vm.error)
+        assertTrue(!vm.modelLoaded && !vm.modelLoading && !vm.busy)
+        b.failLoad = null
+        vm.loadModel(); advanceUntilIdle()
+        assertTrue(vm.modelLoaded)
+        assertNull(vm.error)
+    }
 
     @Test
     fun timingsShowTheImageEncodeWithTheFirstPromptOnly() = runTest {
@@ -187,6 +275,11 @@ class VisionViewModelTest {
         assertEquals("/img/b.png", vm.imagePath)
         assertEquals(vm.batch[1].result, vm.result)
         assertEquals(3, backend.segmentCalls, "opening a row reuses its result")
+        // Every row keeps its own timings (no load row: the stub is always loaded); a reopened row shows them.
+        val t = vm.batch.map { it.timings!! }
+        assertTrue(t.all { it.loadMs == null })
+        assertTrue(t.all { it.imageMs != null && it.promptMs != null && it.totalMs >= 0.0 })
+        assertEquals(vm.batch[1].timings, vm.timings)
     }
 
     @Test

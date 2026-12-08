@@ -89,6 +89,8 @@ class Sam3ClickUiTest {
             runDesktopComposeUiTest(1280, 900, testTimeout = 20.minutes) {
                 val platform = FakePlatform(images = listOf(TestEnv.dogJpg.path))
                 setContent { App(s, platform) }
+                onNodeWithTag("vision_load").performClick()
+                waitFor(300_000, "SAM 3.1 loaded") { vm.modelLoaded && !vm.busy }
                 onNodeWithTag("vision_open").performClick()
                 waitFor(300_000, "dog encoded") { vm.image != null && !vm.busy }
                 assertNull(vm.error)

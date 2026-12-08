@@ -120,6 +120,8 @@ class Sam3QaTest {
         try {
             runDesktopComposeUiTest(1100, 860, testTimeout = 60.minutes) {
                 setContent { App(s, platform) }
+                onNodeWithTag("vision_load").performClick()
+                waitFor(300_000, "SAM 3.1 loaded") { vm.modelLoaded && !vm.busy }
 
                 fun open(photo: String) {
                     platform.images = listOf(images.getValue(photo))

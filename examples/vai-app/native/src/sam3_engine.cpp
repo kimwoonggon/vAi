@@ -47,6 +47,28 @@ public:
         imageMs = msFrom(t0);
     }
 
+    void setImageStaged(const uint8_t* rgba, uint32_t width, uint32_t height,
+                        const std::function<void(const std::string&)>& onStage) override
+    {
+        // Detector::setImage(rgb, w, h, 4) split at its seam: the packing and resize it does,
+        // then its pixel overload (the ViT + FPN graph). Nothing about the math changes.
+        const auto t0 = std::chrono::steady_clock::now();
+        if (onStage)
+            onStage("resize");
+        std::vector<uint8_t> rgb(size_t(width) * height * 3);
+        for (size_t i = 0, n = size_t(width) * height; i < n; ++i)
+            std::copy_n(rgba + 4 * i, 3, rgb.data() + 3 * i);
+        vai::utils::ImageProcessor image(rgb.data(), width, height, 3);
+        std::vector<float> pixels = sam3::imagePixels(image, detector_.cfg.imageSize);
+        prepMs = msFrom(t0);
+        if (onStage)
+            onStage("vit_fpn");
+        const auto t1 = std::chrono::steady_clock::now();
+        detector_.setImage(pixels, width, height);
+        visionMs = msFrom(t1);
+        imageMs = msFrom(t0);
+    }
+
     void setImageFile(const std::string& path) override
     {
         const auto t0 = std::chrono::steady_clock::now();

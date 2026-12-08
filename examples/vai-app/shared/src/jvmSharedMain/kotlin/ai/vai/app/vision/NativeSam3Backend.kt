@@ -43,6 +43,10 @@ class NativeSam3Backend(private val modelDir: String, private val fp16Default: B
         private set
     var imageMs = 0.0
         private set
+    override var lastPrepMs = 0.0
+        private set
+    override var lastVisionMs = 0.0
+        private set
 
     override val loaded get() = handle != 0L
     override val lastLoadMs get() = loadMs
@@ -58,9 +62,14 @@ class NativeSam3Backend(private val modelDir: String, private val fp16Default: B
         loadMs = VaiNative.sam3LoadMs(handle)
     }
 
-    override fun setImage(image: RgbImage) {
+    override fun setImage(image: RgbImage) = setImage(image) {}
+
+    override fun setImage(image: RgbImage, onStage: (String) -> Unit) {
         load(fp16Default) {}
-        imageMs = VaiNative.sam3SetImage(handle, image.argb, image.width, image.height)
+        val ms = VaiNative.sam3SetImageStaged(handle, image.argb, image.width, image.height, object : NativeListener {
+            override fun onProgress(stage: String) = onStage(stage)
+        })
+        lastPrepMs = ms[0]; lastVisionMs = ms[1]; imageMs = ms[2]
         width = image.width
         height = image.height
     }

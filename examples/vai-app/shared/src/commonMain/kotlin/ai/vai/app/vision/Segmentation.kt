@@ -99,6 +99,16 @@ interface SegmentationBackend {
     /** Encodes the image once; later prompts on it reuse the features. Blocking. */
     fun setImage(image: RgbImage)
 
+    /**
+     * [setImage] with its stages announced as they start ("resize", then "vit_fpn"); the same
+     * computation. Backends without stages just encode.
+     */
+    fun setImage(image: RgbImage, onStage: (String) -> Unit) = setImage(image)
+
+    /** ms of the last staged encode's resize (CPU) and ViT + FPN (GPU); 0: unknown. */
+    val lastPrepMs: Double get() = 0.0
+    val lastVisionMs: Double get() = 0.0
+
     /** Runs the text concept on the current image. Blocking. */
     fun segment(prompt: String): SegResult
 

@@ -68,6 +68,8 @@ data class BatchItem(
     val millis: Double = 0.0,
     val error: String? = null,
     val result: SegResult? = null,
+    /** This row's stages: the model load (first row only, if it ran), the encode, the prompt, the wall time. */
+    val timings: VisionTimings? = null,
 )
 
 class VisionViewModel(
@@ -194,18 +196,132 @@ class VisionViewModel(
         job.cancel()
     }
 
-    /** The X on the photo: drop the photo, its result and every click; the next photo starts clean. */
-    /** Unloads the model (its files are about to be deleted). False while it is busy. */
+    // ---- the model: loaded on request only ---------------------------------------------
+
+    /** SAM 3.1 is in memory. Nothing runs (no encode, prompt or click) until it is: [loadModel]. */
+    var modelLoaded by mutableStateOf(backend.loaded)
+        private set
+    var modelLoading by mutableStateOf(false)
+        private set
+    /** When the running load started (the tab counts the seconds). */
+    var loadStarted by mutableStateOf<TimeSource.Monotonic.ValueTimeMark?>(null)
+        private set
+    /** The last load's time, ms. */
+    var loadMs by mutableStateOf<Double?>(null)
+        private set
+    /** The load's step: "weights", then "shaders" (the warm-up encode that builds the GPU pipelines). */
+    var loadStep by mutableStateOf<String?>(null)
+        private set
+    /** The warm-up's own share of [loadMs] (ms). */
+    var warmupMs by mutableStateOf<Double?>(null)
+        private set
+    /** The image encode's stage while it runs: "resize" then "vit_fpn" (null otherwise). */
+    var encodeStage by mutableStateOf<String?>(null)
+        private set
+    var encodeStarted by mutableStateOf<TimeSource.Monotonic.ValueTimeMark?>(null)
+        private set
+    /** The image the model has encoded (prompts and clicks run on it). */
+    private var encodedImage: RgbImage? = null
+    /** Debug builds: one line per encode with its stages' ms (logcat). */
+    var debugLog: ((String) -> Unit)? = null
+
+    /** Asked before a load (the app's memory registry); false: the user cancelled it. */
+    var beforeLoad: (suspend (ai.vai.app.model.ModelSpec, Boolean) -> Boolean)? = null
+
+    /** Loads SAM 3.1 (FP16); then encodes the photo already shown, if any. */
+    fun loadModel(): Job? {
+        if (modelLoaded || modelLoading || backend.unavailableReason != null) return null
+        modelLoading = true
+        busy = true
+        error = null
+        return scope.launch {
+            singleJob = coroutineContext[Job]
+            try {
+                if (beforeLoad?.invoke(ai.vai.app.model.ModelCatalog.sam3, true) == false) return@launch
+                stage = "load"
+                val t0 = TimeSource.Monotonic.markNow()
+                loadStarted = t0
+                loadStep = "weights"
+                onWorker { backend.load(true) {} }
+                val weightsMs = backend.lastLoadMs.takeIf { it > 0 } ?: msSince(t0)
+                // The first encode of a process builds every GPU pipeline of the encoder (seconds of
+                // shader compiling, less once the driver's pipeline cache has them). With a photo shown,
+                // its own encode right after does it; without one, a black frame does it now, so the
+                // first photo encodes at full speed. Part of the load, and of its time.
+                var warm = 0.0
+                if (image == null && backend.loaded) {
+                    loadStep = "shaders"
+                    val w0 = TimeSource.Monotonic.markNow()
+                    onWorker { backend.setImage(RgbImage(64, 64, IntArray(64 * 64) { 0xFF000000.toInt() })) {} }
+                    warm = msSince(w0)
+                    encodedImage = null
+                }
+                warmupMs = warm.takeIf { it > 0 }
+                loadMs = weightsMs + warm
+                debugLog?.invoke("load weights ${weightsMs.toInt()} ms, warm-up ${warm.toInt()} ms")
+                modelLoaded = backend.loaded
+                modelLoading = false
+                loadStep = null
+                image?.let { if (encodedImage !== it) encode(it) }
+            } catch (e: CancellationException) {
+                status = "cancelled"
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.toString()
+            } finally {
+                modelLoading = false
+                loadStep = null
+                loadStarted = null
+                busy = false
+                stage = null
+            }
+        }
+    }
+
+    /** Frees SAM 3.1 (the gear's Unload); the photo stays and is encoded again after the next load. */
+    fun unloadModel(): Job? {
+        if (busy || clicking || !modelLoaded) return null
+        return scope.launch { releaseModel() }
+    }
+
+    /** Unloads the model (also before its files are deleted). False while it is busy. */
     suspend fun releaseModel(): Boolean {
         if (busy || clicking) return false
         withContext(worker) { backend.close() }
+        modelLoaded = backend.loaded
+        encodedImage = null
         return true
     }
+
+    /** The encode in stages (resize, ViT + FPN), timed; the same computation as before. */
+    private suspend fun encode(img: RgbImage) {
+        stage = "image"
+        val t0 = TimeSource.Monotonic.markNow()
+        encodeStarted = t0
+        encodeStage = "resize"
+        try {
+            onWorker { backend.setImage(img) { st -> scope.launch { if (encodeStarted == t0) encodeStage = st } } }
+        } finally {
+            encodeStage = null
+            encodeStarted = null
+        }
+        val wall = msSince(t0)
+        pendingImageMs = backend.lastImageMs.takeIf { it > 0 } ?: wall
+        pendingWallMs += wall
+        encodedImage = img
+        status = "image"
+        debugLog?.invoke("vision encode ${img.width}x${img.height}: resize ${fixed1(backend.lastPrepMs)} ms, " +
+            "vit+fpn ${fixed1(backend.lastVisionMs)} ms, engine ${fixed1(backend.lastImageMs)} ms, wall ${fixed1(wall)} ms")
+    }
+
+    private fun fixed1(x: Double) = (kotlin.math.round(x * 10) / 10).toString()
+
+    /** The X on the photo: drop the photo, its result and every click; the next photo starts clean. */
 
     fun closeImage() {
         cancel()
         image = null; preview = null; imagePath = null; overlay = null
-        result = null; stashed = null; timings = null
+        result = null; stashed = null; timings = null; encodedImage = null
         resetClicks(keepObjects = false)
         hidden.clear()
         recompute()
@@ -226,18 +342,12 @@ class VisionViewModel(
             resetClicks(keepObjects = false)
             hidden.clear()
             recompute()
-            // Not installed: shown, encoded at the first prompt once SAM 3.1 is there (the tab says so).
+            // Not installed or not loaded: only shown; encoded once the model is loaded (the tab says so).
             timings = null
             pendingLoadMs = null; pendingImageMs = null; pendingWallMs = 0.0
-            if (backend.unavailableReason != null) return@launch
-            ensureLoaded()
-            stage = "image"
-            val t0 = TimeSource.Monotonic.markNow()
-            onWorker { backend.setImage(img) }
-            val wall = msSince(t0)
-            pendingImageMs = backend.lastImageMs.takeIf { it > 0 } ?: wall
-            pendingWallMs += wall
-            status = "image"
+            encodedImage = null
+            if (backend.unavailableReason != null || !modelLoaded) { status = "needsModel"; return@launch }
+            encode(img)
         } catch (e: CancellationException) {
             // Not encoded: no prompt may run on it (the backend's image is unknown now).
             image = null; preview = null; imagePath = null; overlay = null
@@ -251,26 +361,24 @@ class VisionViewModel(
         }
     }
 
-    /** The model's load (FP16), once, on the worker; the stub is always loaded. */
-    private suspend fun ensureLoaded() {
-        if (backend.loaded) return
-        stage = "load"
-        val t0 = TimeSource.Monotonic.markNow()
-        onWorker { backend.load(true) {} }
-        val wall = msSince(t0)
-        pendingLoadMs = backend.lastLoadMs.takeIf { it > 0 } ?: wall
-        pendingWallMs += wall
+    /** Nothing loads implicitly: a call that needs the model without it says so. */
+    private fun needModel(): Boolean {
+        if (modelLoaded) return false
+        status = "needsModel"
+        return true
     }
 
     fun run(): Job? {
         val img = image ?: return null
         val concept = prompt.trim()
         if (concept.isEmpty() || busy) return null
+        if (needModel()) return null
         busy = true
         error = null
         return scope.launch {
             singleJob = coroutineContext[Job]
             try {
+                if (encodedImage !== img) encode(img)
                 stage = "prompt"
                 val wasLoaded = backend.loaded
                 val t0 = TimeSource.Monotonic.markNow()
@@ -477,14 +585,15 @@ class VisionViewModel(
      */
     private fun requestClick() {
         if (image == null || backend.unavailableReason != null) return
+        if (needModel()) return
         if (clicking) { clickDirty = true; return }
         clicking = true
         error = null
         scope.launch {
             try {
-                ensureLoaded()
-                stage = "click"
                 val img0 = image
+                if (img0 != null && encodedImage !== img0) encode(img0)
+                stage = "click"
                 do {
                     clickDirty = false
                     if (points.isEmpty() && clickBox == null) break
@@ -536,22 +645,13 @@ class VisionViewModel(
     fun runBatch(exportDir: String? = null): Job? {
         val concept = prompt.trim()
         if (concept.isEmpty() || batch.isEmpty() || busy) return null
+        if (needModel()) return null
         busy = true
         batchCancel = false
         batchDone = 0
         for (i in batch.indices) batch[i] = BatchItem(batch[i].path)
         val job = scope.launch {
             try {
-                try {
-                    ensureLoaded()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    error = e.message ?: e.toString()
-                    return@launch
-                } finally {
-                    stage = null
-                }
                 for (i in batch.indices) {
                     if (batchCancel) {
                         for (j in i until batch.size) batch[j] = batch[j].copy(state = "cancelled")
@@ -561,9 +661,14 @@ class VisionViewModel(
                     batch[i] = batch[i].copy(state = "running")
                     val item = batch[i]
                     try {
+                        val t0 = TimeSource.Monotonic.markNow()
+                        var imageMs = 0.0
                         val r = withContext(worker) {
                             val img = io.loadImage(item.path)
+                            val ti = TimeSource.Monotonic.markNow()
                             backend.setImage(img)
+                            encodedImage = img
+                            imageMs = backend.lastImageMs.takeIf { it > 0 } ?: msSince(ti)
                             val res = backend.segment(concept)
                             if (exportDir != null) {
                                 val visible = PostProcess.filter(res.instances, confidence)
@@ -576,8 +681,11 @@ class VisionViewModel(
                             res
                         }
                         runs++
+                        val load = pendingLoadMs; val loadWall = pendingWallMs
+                        pendingLoadMs = null; pendingImageMs = null; pendingWallMs = 0.0
                         batch[i] = item.copy(state = "done", result = r, millis = r.millis,
-                            found = PostProcess.filter(r.instances, confidence).size)
+                            found = PostProcess.filter(r.instances, confidence).size,
+                            timings = VisionTimings(load, imageMs, r.millis, null, loadWall + msSince(t0)))
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -609,11 +717,11 @@ class VisionViewModel(
                 image = img
                 preview = downscale(img, previewMax)
                 result = r
+                timings = item.timings
                 hidden.clear()
                 recompute()
                 mode = VisionMode.Single
-                ensureLoaded()
-                withContext(worker) { backend.setImage(img) }
+                if (modelLoaded) { withContext(worker) { backend.setImage(img) }; encodedImage = img }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {

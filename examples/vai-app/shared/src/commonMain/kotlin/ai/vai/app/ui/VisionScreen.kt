@@ -27,6 +27,9 @@ import ai.vai.app.vision.VisionMode
 import ai.vai.app.vision.VisionViewModel
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -110,7 +113,7 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
         // The image stays pinned on top (outside the scroll), so a tap never scrolls the overlay away
         // and a drag on the image is a box, not a scroll; only the controls below scroll.
         Column(Modifier.fillMaxSize()) {
-            ScreenTitle(tr("vision.title"))
+            ScreenTitle(tr("vision.title"), trailing = { VisionGear(vm) })
             Box(Modifier.fillMaxWidth().height(if (vm.mode == VisionMode.Batch) 300.dp else 360.dp).padding(horizontal = 12.dp)) {
                 if (vm.mode == VisionMode.Batch) BatchPanel(vm) else OverlayView(vm)
             }
@@ -122,7 +125,7 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
     }
     Row(Modifier.fillMaxSize()) {
         Column(Modifier.width(360.dp).fillMaxHeight().verticalScroll(rememberScrollState())) {
-            ScreenTitle(tr("vision.title"))
+            ScreenTitle(tr("vision.title"), trailing = { VisionGear(vm) })
             VisionControls(vm, onOpenModels)
         }
         VerticalDivider()
@@ -148,6 +151,7 @@ private fun VisionControls(vm: VisionViewModel, onOpenModels: (() -> Unit)?) {
             }
         }
     }
+    if (vm.backendUnavailable == null) ModelCard(vm)
     Section(tr("vision.prompt"), icon = Icons.Outlined.Tune) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             VisionMode.entries.forEachIndexed { i, m ->
@@ -217,12 +221,12 @@ private fun VisionControls(vm: VisionViewModel, onOpenModels: (() -> Unit)?) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (vm.mode == VisionMode.Single) {
-                Button(onClick = { vm.run() }, enabled = !vm.busy && vm.image != null && vm.prompt.isNotBlank() && vm.backendUnavailable == null,
+                Button(onClick = { vm.run() }, enabled = !vm.busy && vm.image != null && vm.prompt.isNotBlank() && vm.backendUnavailable == null && vm.modelLoaded,
                     modifier = Modifier.testTag("vision_run")) {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("vision.run"))
                 }
             } else {
-                Button(onClick = { vm.runBatch(platform.exportDir()) }, enabled = !vm.busy && vm.batch.isNotEmpty() && vm.prompt.isNotBlank() && vm.backendUnavailable == null,
+                Button(onClick = { vm.runBatch(platform.exportDir()) }, enabled = !vm.busy && vm.batch.isNotEmpty() && vm.prompt.isNotBlank() && vm.backendUnavailable == null && vm.modelLoaded,
                     modifier = Modifier.testTag("vision_batch_run")) {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(tr("vision.batch.run"))
                 }
@@ -236,11 +240,16 @@ private fun VisionControls(vm: VisionViewModel, onOpenModels: (() -> Unit)?) {
             }
             if (vm.busy || vm.clicking) {
                 Spacer(Modifier.width(12.dp)); CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                vm.stage?.let {
+                vm.stage?.takeIf { it != "image" }?.let {
                     Spacer(Modifier.width(8.dp))
                     Text(tr("vision.stage.$it"), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("vision_stage"))
                 }
             }
+        }
+        if (vm.encodeStarted != null) EncodeStages(vm, Modifier.padding(top = 8.dp))
+        if (vm.image != null && vm.backendUnavailable == null && !vm.modelLoaded && !vm.modelLoading) {
+            Text(tr("vision.model.needed"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.padding(top = 8.dp).testTag("vision_needs_model"))
         }
         Spacer(Modifier.height(8.dp))
         // Which model segments: the same dropdown as the Models tab (Vision only; never the stub).
@@ -468,8 +477,10 @@ private fun OverlayView(vm: VisionViewModel) {
                 verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
                 Spacer(Modifier.width(10.dp))
-                Text(tr(if (vm.stage == "load") "vision.loading" else "vision.encoding"), color = Color.White,
-                    style = MaterialTheme.typography.bodyMedium)
+                val secs = elapsedSeconds(vm.encodeStarted ?: vm.loadStarted)
+                Text(if (vm.stage == "load") tr("vision.model.loading", fixed1s(secs))
+                    else tr("vision.encode.banner", tr("vision.encode.${vm.encodeStage ?: "resize"}"), fixed1s(secs)),
+                    color = Color.White, style = MaterialTheme.typography.bodyMedium)
             }
         }
     }
@@ -494,13 +505,129 @@ private fun BatchPanel(vm: VisionViewModel) {
             itemsIndexed(vm.batch) { i, item ->
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(item.path.substringAfterLast('/'), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Badge(item.state, good = when (item.state) { "done" -> true; "failed" -> false; else -> null })
+                    Badge(tr("vision.batch.state.${item.state}"), good = when (item.state) { "done" -> true; "failed" -> false; else -> null })
                     Spacer(Modifier.width(12.dp))
-                    Text(if (item.state == "done") tr("vision.batch.found", item.found) else "", Modifier.width(90.dp),
-                        style = MaterialTheme.typography.bodyMedium)
+                    Column(Modifier.width(96.dp)) {
+                        if (item.state == "done") {
+                            Text(tr("vision.batch.found", item.found), style = MaterialTheme.typography.bodyMedium)
+                            item.timings?.let {
+                                Text(duration(it.totalMs), style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("vision_batch_time_$i"))
+                            }
+                        }
+                    }
                     TextButton(onClick = { vm.openBatchItem(i) }, enabled = item.result != null) { Text(tr("vision.batch.open")) }
                 }
                 item.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+    }
+}
+
+
+// ---- the model (loaded on request) and the encode's stages ---------------------------------
+
+/** Seconds since [start], ticking while it is set (0 when it is not). */
+@Composable
+private fun elapsedSeconds(start: kotlin.time.TimeSource.Monotonic.ValueTimeMark?): Double {
+    var secs by remember(start) { mutableStateOf(0.0) }
+    LaunchedEffect(start) {
+        while (start != null) {
+            secs = start.elapsedNow().inWholeMilliseconds / 1000.0
+            kotlinx.coroutines.delay(100)
+        }
+    }
+    return secs
+}
+
+private fun fixed1s(x: Double) = (kotlin.math.round(x * 10) / 10).toString()
+
+/** The model's state, with Load (the tab never loads by itself). */
+@Composable
+private fun ModelCard(vm: VisionViewModel) {
+    Section(tr("vision.model.title"), icon = Icons.Outlined.Tune) {
+        Column(Modifier.testTag("vision_model_card")) {
+            ModelStateLine(vm)
+            if (!vm.modelLoaded) {
+                Spacer(Modifier.height(8.dp))
+                if (vm.modelLoading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                } else {
+                    Button(onClick = { vm.loadModel() }, enabled = !vm.busy, modifier = Modifier.testTag("vision_load")) {
+                        Text(tr("vision.model.load"))
+                    }
+                    Text(tr("vision.model.hint"), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelStateLine(vm: VisionViewModel) {
+    val text = when {
+        vm.modelLoading -> tr("vision.model.loading", fixed1s(elapsedSeconds(vm.loadStarted))) +
+            (if (vm.loadStep == "shaders") " · " + tr("vision.model.shaders") else "")
+        vm.modelLoaded -> vm.loadMs?.let { tr("vision.model.loadedIn", fixed1s(it / 1000.0)) } ?: tr("vision.model.loaded")
+        else -> tr("vision.model.notLoaded")
+    }
+    val good = vm.modelLoaded && !vm.modelLoading
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).background(
+            if (good) Color(0xFF1E8E3E) else if (vm.modelLoading) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
+            androidx.compose.foundation.shape.CircleShape))
+        Spacer(Modifier.width(8.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("vision_model_state"))
+    }
+}
+
+/** The encode in steps: resize (CPU), then the ViT and the FPN (one GPU submission), with the seconds so far. */
+@Composable
+private fun EncodeStages(vm: VisionViewModel, modifier: Modifier = Modifier) {
+    val secs = elapsedSeconds(vm.encodeStarted)
+    val at = if (vm.encodeStage == "vit_fpn") 1 else 0
+    Column(modifier.testTag("vision_encode_stages")) {
+        Text(tr("vision.encode.title", fixed1s(secs)), style = MaterialTheme.typography.bodySmall)
+        listOf("resize", "vit_fpn").forEachIndexed { i, st ->
+            val mark = when { i < at -> "✓"; i == at -> "●"; else -> "○" }
+            Text("$mark ${i + 1}/2 " + tr("vision.encode.$st"), style = MaterialTheme.typography.bodySmall,
+                color = if (i == at) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("vision_encode_$st"))
+        }
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+    }
+}
+
+/** The gear: the model's state with Load / Unload (like the chat's sheet). */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun VisionGear(vm: VisionViewModel) {
+    var open by remember { mutableStateOf(false) }
+    IconButton(onClick = { open = true }, modifier = Modifier.testTag("vision_settings_toggle")) {
+        Icon(Icons.Outlined.Settings, tr("chat.settings.show"))
+    }
+    if (!open) return
+    androidx.compose.material3.ModalBottomSheet(onDismissRequest = { open = false },
+        sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        modifier = Modifier.testTag("vision_settings_sheet")) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
+            Text(tr("vision.model.title"), style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            vm.backendUnavailable?.let {
+                Text(tr("vision.notInstalled.chip"), style = MaterialTheme.typography.bodyMedium)
+            } ?: run {
+                ModelStateLine(vm)
+                Spacer(Modifier.height(12.dp))
+                if (vm.modelLoaded) {
+                    OutlinedButton(onClick = { vm.unloadModel() }, enabled = !vm.busy && !vm.clicking,
+                        modifier = Modifier.testTag("vision_unload")) { Text(tr("vision.model.unload")) }
+                    Text(tr("vision.model.unloadNote"), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                } else {
+                    Button(onClick = { vm.loadModel() }, enabled = !vm.busy && !vm.modelLoading,
+                        modifier = Modifier.testTag("vision_sheet_load")) { Text(tr("vision.model.load")) }
+                }
             }
         }
     }
