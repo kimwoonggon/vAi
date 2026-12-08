@@ -13,7 +13,17 @@ question, from the same model.safetensors vAi loads, and saves to <out>:
     logits          [G, vocab]        per generated token, before sampling
     tokens          [G]               the generated ids, <end_of_utterance> included
 
+The config, tokenizer and processor files come from the Hub at a pinned revision
+(REVISIONS), the one whose model.safetensors is data/ckpts/smolvlm2/huggingface/<size>/.
+
+  --floor GOLDEN  the precision floor verify.h's limits are set from, instead of a
+                  golden: the same model in --dtype float16 (or float64) on --device,
+                  fed GOLDEN's pixels, prompt and generated ids (teacher forcing),
+                  against GOLDEN's FP32 image features and logits, in the measures
+                  demo-smolvlm2 --verify applies. Prints one JSON line.
+
 Needs: pip install torch torchvision transformers "pillow<13" num2words safetensors
+(conformance.py's reference: torch 2.15.0, transformers 5.26.0, pillow 12.3.0).
 Pillow 13 resizes a tall image vertically first, which moves some pixels by a few
 steps of 255; vAi follows the order of the versions before it.
 """
@@ -33,6 +43,14 @@ from transformers.models.smolvlm.video_processing_smolvlm import SmolVLMVideoPro
 
 DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 
+# HuggingFaceTB/SmolVLM2-<size>-Video-Instruct, 2026-11-13; model.safetensors sha256
+# 256M dcc8f4c00d30d70bb3028a1bfc373e1b1972e25919f8788183cae4ae72431ce2
+# 500M b9bfd456c9472c0acd5719d6e514c4b859891af205ee1a736552fd3497b8b0c3
+REVISIONS = {
+    "256M": "9cda5c165b28c68a52e9bb542d2b89f0f6963709",
+    "500M": "4cde9d208e19519c36917aa170fffc7e381aa0ad",
+}
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -43,29 +61,38 @@ def main() -> None:
     parser.add_argument("--split", action="store_true", help="cut the image into tiles")
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--repo", help="HuggingFace repo or local folder for the config files")
+    parser.add_argument("--revision", help="of --repo; the pinned one of the size if left out")
+    parser.add_argument("--floor", type=Path, help="a golden to measure --dtype against")
+    parser.add_argument("--dtype", choices=["float16", "float64"], default="float16")
+    parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
+    if args.revision is None and not args.repo:
+        args.revision = REVISIONS[args.size]
+    if args.floor:
+        return floor(args)
 
     if int(PIL.__version__.split(".")[0]) >= 13:
         raise SystemExit(f"Pillow {PIL.__version__} resizes in another order; install pillow<13")
 
     repo = args.repo or f"HuggingFaceTB/SmolVLM2-{args.size}-Video-Instruct"
+    rev = {"revision": args.revision}
     args.out.mkdir(parents=True, exist_ok=True)
 
     image = Image.open(args.image).convert("RGB")
     image.save(args.out / "image.png")
     (args.out / "question.txt").write_text(args.question, encoding="utf-8")
 
-    tokenizer = AutoTokenizer.from_pretrained(repo)
+    tokenizer = AutoTokenizer.from_pretrained(repo, **rev)
     processor = SmolVLMProcessor(
-        SmolVLMImageProcessorPil.from_pretrained(repo),
+        SmolVLMImageProcessorPil.from_pretrained(repo, **rev),
         tokenizer,
-        SmolVLMVideoProcessor.from_pretrained(repo),
+        SmolVLMVideoProcessor.from_pretrained(repo, **rev),
         image_seq_len=64,
     )
     content = [{"type": "image"}, {"type": "text", "text": args.question}]
     prompt = processor.apply_chat_template(
         [{"role": "user", "content": content}],
-        chat_template=load_chat_template(repo, tokenizer),
+        chat_template=load_chat_template(repo, tokenizer, args.revision),
         add_generation_prompt=True,
     )
     inputs = processor(
@@ -76,15 +103,7 @@ def main() -> None:
         return_tensors="pt",
     )
 
-    # The weights are the file vAi reads, not a second download.
-    ckpt = DATA_DIR / "ckpts" / "smolvlm2" / "huggingface" / args.size / "model.safetensors"
-    from safetensors.torch import load_file
-    from transformers import AutoConfig
-
-    config = AutoConfig.from_pretrained(repo)
-    config._attn_implementation = "eager"
-    model = SmolVLMForConditionalGeneration(config).to(torch.float32).eval()
-    model.load_state_dict(load_file(ckpt), strict=True)
+    model = load_model(repo, args.size, args.revision, torch.float32, "cpu")
 
     with torch.no_grad():
         features = model.model.get_image_features(
@@ -117,7 +136,61 @@ def main() -> None:
     print(tokenizer.decode(tokens))
 
 
-def load_chat_template(repo: str, tokenizer) -> str:
+def load_model(repo: str, size: str, revision, dtype, device):
+    """The weights are the file vAi reads, not a second download; FP16 / FP64 is a cast."""
+    from safetensors.torch import load_file
+    from transformers import AutoConfig
+
+    ckpt = DATA_DIR / "ckpts" / "smolvlm2" / "huggingface" / size / "model.safetensors"
+    config = AutoConfig.from_pretrained(repo, revision=revision)
+    config._attn_implementation = "eager"
+    model = SmolVLMForConditionalGeneration(config).to(torch.float32).eval()
+    model.load_state_dict(load_file(ckpt), strict=True)
+    return model.to(dtype=dtype, device=device)
+
+
+def floor(args) -> None:
+    """PyTorch's own error in --dtype against the FP32 golden GOLDEN, teacher-forced."""
+    from safetensors.torch import load_file
+
+    repo = args.repo or f"HuggingFaceTB/SmolVLM2-{args.size}-Video-Instruct"
+    dtype = getattr(torch, args.dtype)
+    gold = load_file(args.floor / "reference.safetensors")
+    model = load_model(repo, args.size, args.revision, dtype, args.device)
+
+    pixels = gold["pixels"][None].to(dtype=dtype, device=args.device)
+    mask = torch.ones(pixels.shape[:2] + pixels.shape[3:], dtype=torch.bool, device=args.device)
+    prompt = gold["prompt_ids"].long()
+    tokens = gold["tokens"].long()
+    ids = torch.cat([prompt, tokens[:-1]])[None].to(args.device)
+
+    def rel_l2(a, b):
+        a, b = a.cpu().double(), b.double()
+        return float((a - b).norm() / b.norm())
+
+    with torch.no_grad():
+        features = model.model.get_image_features(pixels, mask).pooler_output
+        logits = model(input_ids=ids, pixel_values=pixels, pixel_attention_mask=mask).logits[0]
+    logits = logits[len(prompt) - 1 :]
+    steps = [rel_l2(logits[i], gold["logits"][i]) for i in range(len(tokens))]
+    same = int((logits.argmax(-1).cpu() == tokens).long().cumprod(0).sum())
+    print(
+        json.dumps(
+            {
+                "golden": str(args.floor),
+                "size": args.size,
+                "dtype": args.dtype,
+                "device": args.device,
+                "image_features": rel_l2(torch.cat(list(features)), gold["image_features"]),
+                "logits_worst": max(steps),
+                "steps": len(steps),
+                "argmax_equal_from_start": same,
+            }
+        )
+    )
+
+
+def load_chat_template(repo: str, tokenizer, revision=None) -> str:
     """The checkpoint's own template; it sits in chat_template.json, beside the tokenizer."""
     if tokenizer.chat_template:
         return tokenizer.chat_template
@@ -125,7 +198,7 @@ def load_chat_template(repo: str, tokenizer) -> str:
     if not path.exists():
         from huggingface_hub import hf_hub_download
 
-        path = Path(hf_hub_download(repo, "chat_template.json"))
+        path = Path(hf_hub_download(repo, "chat_template.json", revision=revision))
     return json.loads(path.read_text(encoding="utf-8"))["chat_template"]
 
 

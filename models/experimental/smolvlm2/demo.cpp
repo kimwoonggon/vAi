@@ -2,7 +2,8 @@
   Written by   (contributor)
   Task         SmolVLM2 — answers one prompt about one image and reports the
                prefill and decode times, or compares itself with HuggingFace.
-                 demo-smolvlm2 [--size 256M|500M] [--fp16] [--split] [--verify dir] [image] [question]
+                 demo-smolvlm2 [--size 256M|500M] [--fp16] [--split] [--verify dir]
+                               [--perturb rope-base|gelu-erf|swap-hw] [image] [question]
                --size   the checkpoint, 500M if left out
                --fp16   FP16 weights, activations and KV cache in place of FP32
                --split  cut the image into 512 x 512 tiles as HF does by default:
@@ -10,6 +11,11 @@
                --verify compare every stage with the reference outputs in dir, which
                         huggingface-reference.py writes. The image, the question and
                         the tiling come from there. Exits with 1 on a mismatch.
+               --perturb a known fault on purpose, for conformance.py's must-fail
+                        cases: rope-base the decoder's RoPE base 1e4 (Llama's) in
+                        place of 1e5, gelu-erf the vision MLP's exact GELU in place
+                        of the tanh one, swap-hw each view transposed (rows read as
+                        columns) on its way into the vision tower
   Assets       data/ckpts/smolvlm2/huggingface/<size>/model.safetensors
                data/tokenizers/smolvlm2/tokenizer.json, the same for both sizes
                  from  huggingface.co/HuggingFaceTB/SmolVLM2-<size>-Video-Instruct
@@ -44,6 +50,7 @@ struct Options
     std::string verifyDir;
     std::string imagePath = VAI_DATA_DIR "/images/dog.jpg";
     std::string question = "Describe this image.";
+    std::string perturb;
 };
 
 Options parseOptions(int argc, char** argv)
@@ -66,6 +73,8 @@ Options parseOptions(int argc, char** argv)
             options.dtype = Dtype::Fp16;
         else if (arg == "--split")
             options.splitImage = true;
+        else if (arg == "--perturb")
+            options.perturb = value();
         else if (arg.starts_with("--"))
             throw std::invalid_argument("unknown option " + arg);
         else
@@ -96,6 +105,16 @@ int run(Options options)
 
     // Load model
     auto modelCfg = smolvlm2::ModelConfig::get(options.size);
+    if (options.perturb == "rope-base")
+        modelCfg.language.ropeCfg->base = 10000.0f;
+    else if (options.perturb == "gelu-erf")
+        modelCfg.vision.ffnActType = ActType::Gelu;
+    else if (options.perturb == "swap-hw")
+        ;   // below, where the views are made
+    else if (!options.perturb.empty())
+        throw std::invalid_argument("unknown --perturb " + options.perturb);
+    if (!options.perturb.empty())
+        printf("Perturbed on purpose: %s\n", options.perturb.c_str());
     printf("Loading SmolVLM2-%s model (%s)...\n", modelCfg.variant, fp16 ? "FP16" : "FP32");
     // clang-format off
     smolvlm2::Net net({
@@ -130,7 +149,15 @@ int run(Options options)
     std::vector<Tensor> views;
     views.reserve(image.pixels.size());
     for (const auto& pixels : image.pixels)
-        views.push_back(Tensor({ 3, S, S }).setFloats(pixels));
+    {
+        std::vector<float> values = pixels;
+        if (options.perturb == "swap-hw")
+            for (size_t c = 0; c < 3; ++c)
+                for (size_t y = 0; y < S; ++y)
+                    for (size_t x = 0; x < S; ++x)
+                        values[(c * S + y) * S + x] = pixels[(c * S + x) * S + y];
+        views.push_back(Tensor({ 3, S, S }).setFloats(values));
+    }
     printf("Image: %s, %ux%u tiles, %zu views\n", options.imagePath.c_str(), image.rows, image.cols, views.size());
 
     // The chat template puts the image right after "User:".

@@ -66,6 +66,7 @@ nav:
       - Gemma 3: en/04-models/gemma3.md
       - PaliGemma: en/04-models/paligemma.md
       - LFM2.5-VL: en/04-models/lfm2vl.md
+      - SmolVLM2: en/04-models/smolvlm2.md
       - π0: en/04-models/pi0.md
       - ACT: en/04-models/act.md
       - Whisper: en/04-models/whisper.md
@@ -161,6 +162,7 @@ plugins:
                 - Gemma 3: ko/04-models/gemma3.md
                 - PaliGemma: ko/04-models/paligemma.md
                 - LFM2.5-VL: ko/04-models/lfm2vl.md
+                - SmolVLM2: ko/04-models/smolvlm2.md
                 - π0: ko/04-models/pi0.md
                 - ACT: ko/04-models/act.md
             - 제공 노드들: ko/06-nodes.md
