@@ -6,7 +6,9 @@
                FPN neck, a CLIP text encoder, a 6-layer DETR encoder fusing the
                image with the prompt, a 6-layer DETR decoder (200 queries and a
                presence token, BoxRPB cross-attention, box refinement), a pixel
-               decoder and dot-product scoring. Reference: Hugging Face
+               decoder and dot-product scoring; exemplar boxes (positive / negative)
+               join the text prompt through a 3-layer geometry encoder (ROI-aligned
+               image features, box coordinates, labels, a CLS token). Reference: Hugging Face
                transformers' Sam3Model (Apache-2.0).
 =============================================================================*/
 
@@ -60,6 +62,8 @@ struct ModelConfig
     uint32_t vocabSize = 49408;                // CLIP
     uint32_t maxTokens = 32;                   // CLIP context
     uint32_t gnGroups = 8;                     // pixel decoder GroupNorm
+    uint32_t geometryLayers = 3;               // the exemplar (box) prompt's encoder
+    uint32_t roiSize = 7;                      // its roi_align output side
     // The interactive (point / box) head: Sam3TrackerModel's prompt encoder and mask decoder
     uint32_t trackerLayers = 2;                // two-way transformer blocks
     uint32_t trackerHidden = 2048;             // their MLP
@@ -74,6 +78,9 @@ struct ModelConfig
     constexpr uint32_t maskSize() const { return 4 * grid(); }          // 288
     constexpr uint32_t headDim() const { return dim / heads; }
     constexpr uint32_t rpbHeadDim() const { return headDim() + 2 * grid(); }   // the RPB attention's width
+    constexpr uint32_t roiBins() const { return roiSize * roiSize; }
+    // An exemplar's host row (see GeometryNet): cx cy w h, the centre's sine (D), h w, the label one-hot.
+    constexpr uint32_t boxFeatures() const { return 4 + dim + 2 + 2; }
 
     static ModelConfig sam3() { return { .variant = "facebook-sam3.1" }; }   // facebook-sam3 loads too: same shapes
     static ModelConfig tinyRandom()
@@ -293,6 +300,120 @@ struct EncoderNet : public vai::NeuralNet
         layers[0] - output("outEnc0");
         // clang-format on
     }
+};
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// GeometryImageNet - what the exemplar prompt reads of the image, once per image
+// Input : inFpn2 [T, F] (channels last), inPos [T, F] (its sine encoding)
+// Output: outNormChw [F, T] (vision_layer_norm over the channels, then channels first: the
+//         weight GeometryNet's ROI product binds), outImagePos [T, F] (fpn2 + pos: the
+//         geometry layers' cross-attention keys)
+/////////////////////////////////////////////////////////////////////////////////////////
+struct GeometryImageNet : public vai::NeuralNet
+{
+    vai::node::LayerNorm norm;
+    vai::node::Permute toChw;
+    vai::node::Add imagePos;
+
+    GeometryImageNet(const vai::NeuralNetConfig& netCfg)
+    : NeuralNet(netCfg)
+    , norm({})
+    , toChw({ 1, 0 })
+    {
+        // clang-format off
+        input("inFpn2") - norm - toChw - output("outNormChw");
+        input("inFpn2") - "in0"/imagePos;
+        input("inPos") -  "in1"/imagePos;
+        imagePos - output("outImagePos");
+        // clang-format on
+    }
+};
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// GeometryNet - Sam3GeometryEncoder: N exemplar boxes to N + 1 prompt tokens, joined to the
+// text's
+// Input : inBoxRows [N, 4 + D + 4] (host, per box: cx cy w h normalized, the centre's sine
+//         encoding pos_y | pos_x (D), h w, then the label one-hot neg | pos), inRoi [N*R*R, T]
+//         (host: roi_align's bilinear weights, one row per (box, bin), over the 72 level),
+//         inCls [1, D] (cls_embed), inImage [T, D] (fpn2, channels last), inImagePos [T, D]
+//         (GeometryImageNet's), inText [n, D] (TextNet's outText)
+// Output: outGeo [N + 1, D] (the geometry encoder's last_hidden_state), outPrompt [n + N + 1,
+//         D] (text then geometry: what the DETR encoder, decoder and mask decoder read),
+//         outScoreGeo [N + 1, D] (the scoring head's text_mlp + residual + norm on the
+//         geometry rows; row-wise, so the text's rows are TextNet's outScoreText)
+// debug : outRoi [N*R*R, F] (the ROI-aligned normed features)
+//
+//   roi    = W_roi x norm(fpn2)                     roi_align as a product (MaskNet's bound
+//                                                   weight: outNormChw); aligned=False,
+//                                                   adaptive sampling, built on the host
+//   tokens = box_rows x [direct | pos_enc | label]^T + pool_project(roi)   (one Linear: the
+//            direct projection, the centre's encoding projection and the label embedding share
+//            it, their columns side by side; the 7 x 7 conv as a Linear over (bin, channel))
+//   x      = prompt_norm(final_proj([tokens; cls]))
+//   x      = output_norm(3 x GeometryLayer(x, fpn2 + pos, fpn2))
+/////////////////////////////////////////////////////////////////////////////////////////
+struct GeometryNet : public vai::NeuralNet
+{
+    vai::node::Linear roi;           // weight: GeometryImageNet's outNormChw (bind)
+    vai::node::Reshape roiRows;      // [N, R*R*F]
+    vai::node::Linear poolProject;   // boxes_pool_project (7 x 7 conv)
+    vai::node::Linear boxProject;    // direct + pos_enc + label, + the pooled term
+    vai::node::Concat withCls;
+    vai::node::Linear finalProj;
+    vai::node::LayerNorm promptNorm;
+    vai::node::Identity image, imagePos;
+    std::vector<group::GeometryLayer> layers;
+    vai::node::LayerNorm outputNorm;
+    vai::node::Concat prompt;
+    vai::group::FeedForward scoreMlp;
+    vai::node::LayerNorm scoreNorm;
+
+    GeometryNet(const vai::NeuralNetConfig& netCfg, const ModelConfig& m)
+    : NeuralNet(netCfg)
+    , roi({ .inDim = m.tokens(), .outDim = m.fpnDim })
+    , roiRows({ -1, int64_t(m.roiBins()) * m.fpnDim }, 0)
+    , poolProject({ .inDim = m.roiBins() * m.fpnDim, .outDim = m.dim })
+    , boxProject({ .inDim = m.boxFeatures(), .outDim = m.dim, .acceptResidual = true })
+    , withCls({ .axis = 0 })
+    , finalProj({ .inDim = m.dim, .outDim = m.dim })
+    , promptNorm({})
+    , outputNorm({})
+    , prompt({ .axis = 0 })
+    , scoreMlp({ .inDim = m.dim, .hiddenDim = m.detrHidden, .outDim = m.dim, .actType = vai::ActType::Relu,
+                 .acceptResidual = true })
+    , scoreNorm({})
+    {
+        layers.reserve(m.geometryLayers);
+        for (uint32_t i = 0; i < m.geometryLayers; ++i)
+            layers.emplace_back(m.dim, m.heads, m.detrHidden);
+
+        // clang-format off
+        input("inRoi") - roi - roiRows - poolProject - "residual"/boxProject;
+        input("inBoxRows") - boxProject - "in0"/withCls;
+        input("inCls") -                  "in1"/withCls;
+        withCls - finalProj - promptNorm - layers[0];
+        input("inImage") - image;
+        input("inImagePos") - imagePos;
+        for (uint32_t i = 0; i < m.geometryLayers; ++i)
+        {
+            if (i > 0)
+                layers[i - 1] - layers[i];
+            image -    "image"/layers[i];
+            imagePos - "imagePos"/layers[i];
+        }
+        layers.back() - outputNorm - output("outGeo");
+        input("inText") - "in0"/prompt;
+        outputNorm -      "in1"/prompt;
+        prompt - output("outPrompt");
+        outputNorm - scoreMlp - scoreNorm - output("outScoreGeo");
+        outputNorm - "residual"/scoreMlp;
+        roi - output("outRoi");
+        // clang-format on
+    }
+
+    void bind(const vai::Tensor& normChw) { roi["weight"] = normChw; }
 };
 
 

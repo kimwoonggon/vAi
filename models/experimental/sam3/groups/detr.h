@@ -261,6 +261,49 @@ struct DecoderLayer : public vai::NodeGroup
     }
 };
 
+
+/////////////////////////////////////////////////////////////////////////////////////////
+// GeometryLayer - Sam3GeometryEncoderLayer (pre-norm): the exemplar prompt against the image
+// Inputs: in0 x [N, D] (the boxes' tokens, then CLS), image [T, D] (the 72 level, channels
+//         last, not normed), imagePos [T, D] (image + its sine encoding)
+// Output: out0 [N, D]
+//
+//   h = ln1(x); x += self_attn(h, h, h)              (no positional term)
+//   x += cross_attn(ln2(x), image + pos, image)
+//   x += mlp(ln3(x))                                 (ReLU; every add folded in)
+/////////////////////////////////////////////////////////////////////////////////////////
+struct GeometryLayer : public vai::NodeGroup
+{
+    vai::node::Identity x, image, imagePos;
+    vai::node::LayerNorm ln1, ln2, ln3;
+    Mha selfAttn, crossAttn;
+    vai::group::FeedForward ffn;
+
+    GeometryLayer(uint32_t D, uint32_t heads, uint32_t hidden)
+    : ln1({}), ln2({}), ln3({})
+    , selfAttn(crossMha(D, heads))
+    , crossAttn(crossMha(D, heads))
+    , ffn({ .inDim = D, .hiddenDim = hidden, .outDim = D, .actType = vai::ActType::Relu, .acceptResidual = true })
+    {
+        // clang-format off
+        x - ln1 - "Q"/selfAttn;
+        ln1 -     "K"/selfAttn;
+        ln1 -     "V"/selfAttn;
+        x -       "residual"/selfAttn;
+        selfAttn - ln2 - "Q"/crossAttn;
+        imagePos -       "K"/crossAttn;
+        image -          "V"/crossAttn;
+        selfAttn -       "residual"/crossAttn;
+        crossAttn - ln3 - ffn;
+        crossAttn - "residual"/ffn;
+        // clang-format on
+        defineSlot("in0", x.slot("in0"));
+        defineSlot("image", image.slot("in0"));
+        defineSlot("imagePos", imagePos.slot("in0"));
+        defineSlot("out0", ffn.slot("out0"));
+    }
+};
+
 }   // namespace model::experimental::sam3::group
 
 #endif   // EXPERIMENTAL_SAM3_GROUPS_DETR_H

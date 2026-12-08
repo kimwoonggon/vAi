@@ -24,6 +24,11 @@
                  BoxRPB MLPs' last layer x sqrt(Dh') (see group::RpbCrossAttention).
                - the click head: the mask prompt's 2 x 2 stride-2
                  convs [Co, Ci, 2, 2] as Linears over (kh, kw, Ci).
+               - the geometry encoder (exemplar boxes): boxes_pool_project's 7 x 7
+                 conv [D, C, 7, 7] as a Linear over (bin, C); boxes_direct_project
+                 [D, 4], boxes_pos_enc_project [D, D + 2] and label_embed^T [D, 2]
+                 side by side as one Linear [D, D + 8] (bias: the two projections'
+                 summed), the host's box rows laid out to match.
 =============================================================================*/
 
 #ifndef EXPERIMENTAL_SAM3_HF_WEIGHTS_H
@@ -347,6 +352,71 @@ inline void loadDecoderLayer(DecoderLayerNet& net, const ModelConfig& m, const L
         ld.linear(*net.queryProj, "dot_product_scoring.query_proj");
     if (net.maskEmbedder)
         ld.mlp(*net.maskEmbedder, "mask_decoder.mask_embedder.layers", { "0", "1", "2" });
+}
+
+// The geometry encoder (exemplar boxes) --------------------------------------------------
+
+inline bool hasGeometry(const Loader& ld)
+{
+    return ld.contains("geometry_encoder.cls_embed.weight");
+}
+
+inline void loadGeometryImage(GeometryImageNet& net, const Loader& ld)
+{
+    ld.norm(net.norm, "geometry_encoder.vision_layer_norm");
+}
+
+inline void loadGeometry(GeometryNet& net, const ModelConfig& m, const Loader& ld)
+{
+    const std::string g = "geometry_encoder.";
+    const uint32_t D = m.dim, C = m.fpnDim, B = m.roiBins(), K = m.boxFeatures();
+    {   // [D, C, R, R] -> [D, (bin, C)]
+        const std::vector<float> w = ld.floats(g + "boxes_pool_project.weight");
+        std::vector<float> lw(w.size());
+        for (uint32_t o = 0; o < D; ++o)
+            for (uint32_t c = 0; c < C; ++c)
+                for (uint32_t k = 0; k < B; ++k)
+                    lw[(size_t(o) * B + k) * C + c] = w[(size_t(o) * C + c) * B + k];
+        net.poolProject["weight"] = vai::Tensor({ D, B * C }, ld.wDt).setFloats(std::move(lw));
+        net.poolProject["bias"] = ld.tensor(g + "boxes_pool_project.bias", ld.wDt);
+    }
+    {   // [direct (4) | pos_enc (D + 2) | label (2)]
+        const std::vector<float> direct = ld.floats(g + "boxes_direct_project.weight");
+        const std::vector<float> pos = ld.floats(g + "boxes_pos_enc_project.weight");
+        const std::vector<float> label = ld.floats(g + "label_embed.weight");   // [2, D]
+        std::vector<float> b = ld.floats(g + "boxes_direct_project.bias");
+        const std::vector<float> posBias = ld.floats(g + "boxes_pos_enc_project.bias");
+        std::vector<float> w(size_t(D) * K);
+        for (uint32_t o = 0; o < D; ++o)
+        {
+            float* row = w.data() + size_t(o) * K;
+            std::copy_n(direct.begin() + size_t(o) * 4, 4, row);
+            std::copy_n(pos.begin() + size_t(o) * (D + 2), D + 2, row + 4);
+            row[4 + D + 2] = label[o];       // label 0: negative
+            row[4 + D + 3] = label[D + o];   // label 1: positive
+            b[o] += posBias[o];
+        }
+        net.boxProject["weight"] = vai::Tensor({ D, K }, ld.wDt).setFloats(std::move(w));
+        net.boxProject["bias"] = vai::Tensor({ D }, ld.wDt).setFloats(std::move(b));
+    }
+    ld.linear(net.finalProj, g + "final_proj");
+    ld.norm(net.promptNorm, g + "prompt_layer_norm");
+    for (uint32_t i = 0; i < m.geometryLayers; ++i)
+    {
+        const std::string p = g + "layers." + std::to_string(i) + ".";
+        auto& layer = net.layers[i];
+        ld.norm(layer.ln1, p + "layer_norm1");
+        ld.norm(layer.ln2, p + "layer_norm2");
+        ld.norm(layer.ln3, p + "layer_norm3");
+        ld.mha(layer.selfAttn, p + "self_attn");
+        ld.mha(layer.crossAttn, p + "cross_attn");
+        ld.linear(layer.ffn.fc1, p + "mlp.fc1");
+        ld.linear(layer.ffn.fc2, p + "mlp.fc2");
+    }
+    ld.norm(net.outputNorm, g + "output_layer_norm");
+    ld.linear(net.scoreMlp.fc1, "dot_product_scoring.text_mlp.layer1");
+    ld.linear(net.scoreMlp.fc2, "dot_product_scoring.text_mlp.layer2");
+    ld.norm(net.scoreNorm, "dot_product_scoring.text_mlp_out_norm");
 }
 
 // The click head ----------------------------------------------------------------------

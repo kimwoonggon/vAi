@@ -16,6 +16,12 @@
                          sigmoid(presence) > threshold, boxes xyxy x (W, H, W, H),
                          masks sigmoid -> bilinear (align_corners False) to the
                          image -> > mask_threshold. No NMS.
+               exemplars Sam3Processor's input_boxes (pixels xyxy / (W, H, W, H), then
+                         cxcywh) and Sam3GeometryEncoder's host part: the box rows
+                         (cx cy w h, the centre's sine encoding, h w, the label) and
+                         torchvision's roi_align (aligned=False, adaptive sampling) as
+                         bilinear weights over the 72 x 72 level; a box-only prompt's
+                         text is "visual", as Sam3Processor sets it.
                clicks  Sam3TrackerProcessor / Sam3TrackerPromptEncoder: points and
                          box corners scaled to the 1008 frame, + 0.5, / 1008, the
                          random Fourier encoding sin / cos(2 pi (2c - 1) G), the
@@ -167,6 +173,109 @@ inline void refineBoxes(std::vector<float>& boxes, const std::vector<float>& del
 {
     for (size_t i = 0; i < boxes.size(); ++i)
         boxes[i] = sigmoid(delta[i] + inverseSigmoid(boxes[i]));
+}
+
+// Exemplar boxes (PCS) ---------------------------------------------------------------
+
+// Sam3Processor: pixel boxes x1, y1, x2, y2 [N, 4] -> normalized cxcywh [N, 4] (float32,
+// _normalize_coordinates then box_xyxy_to_cxcywh).
+inline std::vector<float> exemplarCxcywh(const std::vector<float>& pixels, uint32_t width, uint32_t height)
+{
+    std::vector<float> out(pixels.size());
+    for (size_t n = 0; n < pixels.size() / 4; ++n)
+    {
+        const float x0 = pixels[n * 4] / float(width), y0 = pixels[n * 4 + 1] / float(height);
+        const float x1 = pixels[n * 4 + 2] / float(width), y1 = pixels[n * 4 + 3] / float(height);
+        out[n * 4 + 0] = (x0 + x1) / 2;
+        out[n * 4 + 1] = (y0 + y1) / 2;
+        out[n * 4 + 2] = x1 - x0;
+        out[n * 4 + 3] = y1 - y0;
+    }
+    return out;
+}
+
+// GeometryNet's inBoxRows [N, 4 + D + 4]: per box cx cy w h (boxes_direct_project's input),
+// _encode_box_coordinates' pos_y | pos_x (sine of the centre, D / 2 each) then h, w
+// (boxes_pos_enc_project's input), then the label one-hot (0 negative, 1 positive: the
+// label_embed row). The loader lays the three projections' columns out in the same order.
+inline std::vector<float> exemplarRows(const std::vector<float>& cxcywh, const std::vector<int>& labels, uint32_t D)
+{
+    const uint32_t F = D / 2, K = 4 + D + 4;
+    const std::vector<float> dimT = sineDimT(F);
+    const size_t N = cxcywh.size() / 4;
+    std::vector<float> rows(N * K, 0.0f);
+    for (size_t n = 0; n < N; ++n)
+    {
+        const float* b = cxcywh.data() + n * 4;
+        float* r = rows.data() + n * K;
+        std::copy_n(b, 4, r);
+        for (uint32_t part = 0; part < 2; ++part)   // y, then x
+        {
+            const float e = b[1 - part] * kTwoPi;
+            for (uint32_t i = 0; i < F; ++i)
+            {
+                const float v = e / dimT[i];
+                r[4 + part * F + i] = (i % 2 == 0) ? std::sin(v) : std::cos(v);
+            }
+        }
+        r[4 + D] = b[3];
+        r[4 + D + 1] = b[2];
+        r[4 + D + 2 + (labels[n] ? 1 : 0)] = 1.0f;
+    }
+    return rows;
+}
+
+// torchvision.ops.roi_align(features [C, S, S], boxes, R) with spatial_scale 1, sampling_ratio
+// -1 (ceil(roi side / R) samples per bin side) and aligned=False, as a matrix: row (n, ph, pw)
+// [N * R * R, S * S] holds the bilinear weights of the bin's samples / their count, so
+// roi = weights x features^T. Boxes normalized cxcywh, scaled to the S x S grid as
+// Sam3GeometryEncoder does (cxcywh -> xyxy, x S).
+inline std::vector<float> roiAlignWeights(const std::vector<float>& cxcywh, uint32_t S, uint32_t R)
+{
+    const size_t N = cxcywh.size() / 4, T = size_t(S) * S;
+    std::vector<float> w(N * R * R * T, 0.0f);
+    const float side = float(S);
+    for (size_t n = 0; n < N; ++n)
+    {
+        const float cx = cxcywh[n * 4], cy = cxcywh[n * 4 + 1], bw = cxcywh[n * 4 + 2], bh = cxcywh[n * 4 + 3];
+        const float x0 = (cx - 0.5f * bw) * side, y0 = (cy - 0.5f * bh) * side;
+        const float x1 = (cx + 0.5f * bw) * side, y1 = (cy + 0.5f * bh) * side;
+        const float roiW = std::max(x1 - x0, 1.0f), roiH = std::max(y1 - y0, 1.0f);
+        const float binW = roiW / float(R), binH = roiH / float(R);
+        const int gridW = int(std::ceil(roiW / float(R))), gridH = int(std::ceil(roiH / float(R)));
+        const float count = float(std::max(gridW * gridH, 1));
+        for (uint32_t ph = 0; ph < R; ++ph)
+            for (uint32_t pw = 0; pw < R; ++pw)
+            {
+                float* row = w.data() + ((n * R + ph) * R + pw) * T;
+                for (int iy = 0; iy < gridH; ++iy)
+                {
+                    float y = y0 + float(ph) * binH + float(iy + 0.5f) * binH / float(gridH);
+                    for (int ix = 0; ix < gridW; ++ix)
+                    {
+                        float x = x0 + float(pw) * binW + float(ix + 0.5f) * binW / float(gridW);
+                        if (y < -1.0f || y > side || x < -1.0f || x > side)
+                            continue;   // outside: a zero sample, still counted
+                        float yy = std::max(y, 0.0f), xx = std::max(x, 0.0f);
+                        int yLo = int(yy), xLo = int(xx), yHi, xHi;
+                        if (yLo >= int(S) - 1)
+                            yHi = yLo = int(S) - 1, yy = float(yLo);
+                        else
+                            yHi = yLo + 1;
+                        if (xLo >= int(S) - 1)
+                            xHi = xLo = int(S) - 1, xx = float(xLo);
+                        else
+                            xHi = xLo + 1;
+                        const float ly = yy - float(yLo), lx = xx - float(xLo), hy = 1.0f - ly, hx = 1.0f - lx;
+                        row[size_t(yLo) * S + xLo] += hy * hx / count;
+                        row[size_t(yLo) * S + xHi] += hy * lx / count;
+                        row[size_t(yHi) * S + xLo] += ly * hx / count;
+                        row[size_t(yHi) * S + xHi] += ly * lx / count;
+                    }
+                }
+            }
+    }
+    return w;
 }
 
 inline std::vector<float> cxcywhToXyxy(const std::vector<float>& boxes)

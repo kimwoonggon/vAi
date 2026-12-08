@@ -11,6 +11,13 @@
                  Detections d = det.results(0.5f);   // threshold on the host
                or, every query unfiltered (scores, pixel boxes, 288 x 288 mask logits):
                  Segmentation s = det.segment(tokenizer, "red cup");
+               or with exemplar boxes (pixels x1, y1, x2, y2; label 1 positive: "more like
+               this", 0 negative: "not this"), with the text or alone (text "" reads
+               "visual", as Sam3Processor sets it):
+                 Segmentation s = det.segment(tokenizer, "red cup", { x1, y1, x2, y2 }, { 0 });
+                 Segmentation s = det.segment(tokenizer, "", { x1, y1, x2, y2 }, { 1 });
+               (or det.setExemplars(boxes, labels) before run(); setExemplars({}, {})
+               clears them). Points are not a concept prompt: they go to click().
                or a click (point / box prompt, the interactive head) on the same image:
                  Click c = det.click({ x, y }, { 1 }, nullptr, true);   // 3 masks + IoU
                  Click r = det.click({ x, y, x2, y2 }, { 1, 0 }, box, false,
@@ -31,6 +38,12 @@
                              next layer's sine embedding and BoxRPB deltas
                  MaskNet     pred_masks, the mask embeddings against the instance
                              map (GPU)
+               With exemplar boxes, ahead of the encoder:
+                 GeometryImageNet  the 72 level normed (channels first) and + pos (GPU,
+                             once per image, at the first exemplar prompt)
+                 GeometryNet the geometry encoder: ROI-aligned features (the host's
+                             bilinear weights x the normed level), box rows, labels,
+                             CLS, 3 layers; joined to the text's tokens (GPU)
                The click head (Sam3TrackerModel's prompt encoder and mask decoder):
                  TrackerNeckNet  its own FPN on the cached ViT output, conv_s0 /
                              conv_s1 (GPU, once per image, at the first click)
@@ -129,11 +142,15 @@ struct Stages
     std::vector<float> decPresence;              // per layer, clamped
     vai::Tensor queryPos0, normed;
     std::vector<float> posHwc;                   // the FPN level's sine encoding
+    // Exemplar boxes (when setExemplars gave some)
+    std::vector<float> exemplarBoxes;            // [N, 4] normalized cxcywh (host)
+    vai::Tensor geoRoi, geoFeats, prompt;        // [N*49, F], [N + 1, D], [n + N + 1, D]
 };
 
 struct Timings
 {
     double vision = 0, text = 0, encoder = 0, decoder = 0, masks = 0;
+    double geometry = 0;                 // exemplar boxes: the geometry encoder (and once per image its input)
     double trackerNeck = 0, click = 0;   // the click head: once per image, per click
 };
 
@@ -198,9 +215,18 @@ private:
     std::unique_ptr<MaskEmbedNet> maskEmbedNet_;
     std::unique_ptr<MaskNet> clickMask_;
     std::unique_ptr<ConstNet> clickConstPe_, clickConstDense_;
+    std::unique_ptr<GeometryImageNet> geoImage_;
+    std::unique_ptr<GeometryNet> geometry_;
 
     // Host-side state
     TextScorer scorer_;
+    std::vector<float> scoreText_;                // [n, D] the prompt's scoring rows (text only)
+    std::vector<float> exemplars_;                // [N, 4] pixel boxes x1 y1 x2 y2
+    std::vector<int> exemplarLabels_;             // [N] 1 positive, 0 negative
+    bool hasGeometry_ = false, geoImageReady_ = false;
+    vai::Tensor geoNormChw_, geoImagePos_, clsIn_, boxRowsIn_, roiIn_, prompt_t;
+    eva::Buffer geoBound_;
+    uint32_t geoBoundOffset_ = 0;
     std::vector<float> initHidden_, initBoxes_;   // [Q+1, D] presence + query_embed; [Q, 4] sigmoid(ref)
     uint32_t imageWidth_ = 0, imageHeight_ = 0;
     bool hasImage_ = false, hasPrompt_ = false;
@@ -272,6 +298,15 @@ public:
         for (float& v : initBoxes_)
             v = sigmoid(v);
         hiddenIn_ = vai::Tensor({ Q + 1, D }, dtype).setFloats(initHidden_);
+        hasGeometry_ = hf::hasGeometry(ld);
+        if (hasGeometry_)
+        {
+            geoImage_ = std::make_unique<GeometryImageNet>(netCfg_);
+            geometry_ = std::make_unique<GeometryNet>(netCfg_, cfg);
+            hf::loadGeometryImage(*geoImage_, ld);
+            hf::loadGeometry(*geometry_, cfg, ld);
+            clsIn_ = vai::Tensor({ 1, D }, dtype).setFloats(ld.floats("geometry_encoder.cls_embed.weight"));
+        }
         loadClickHead(ld);
     }
 
@@ -309,6 +344,7 @@ public:
             stages.vit = vit_;
         hasImage_ = true;
         trackerReady_ = false;
+        geoImageReady_ = false;
     }
 
     void setImage(const std::string& path)
@@ -349,7 +385,8 @@ public:
             outs.emplace("outTextHidden", &stages.textHidden);
         (*text_)({ { "inIds", idsIn_ } }, std::move(outs));
         text_->sync();
-        scorer_.setPrompt(toFloats(scoreText), cfg.dim);
+        scoreText_ = toFloats(scoreText);
+        scorer_.setPrompt(scoreText_, cfg.dim);
         timings.text = ms(t0);
         if (keepStages)
             stages.text = text_t, stages.scoreText = scoreText;
@@ -361,12 +398,40 @@ public:
         setPrompt(promptIds(tokenizer, prompt, cfg.maxTokens));
     }
 
-    // Fusion, decoder, masks for the current image and prompt.
+    // Exemplar boxes for the concept prompt (PCS), kept for the next run()s: boxes [N, 4] x1, y1,
+    // x2, y2 in image pixels, labels [N] 1 positive, 0 negative. They join the text prompt (with
+    // no text, setPrompt "visual", as Sam3Processor does). Empty: the text alone.
+    void setExemplars(const std::vector<float>& boxes, const std::vector<int>& labels)
+    {
+        if (boxes.size() != labels.size() * 4)
+            throw std::invalid_argument("sam3: exemplars are 4 coordinates and a label each");
+        for (int label : labels)
+            if (label != 0 && label != 1)
+                throw std::invalid_argument("sam3: an exemplar's label is 1 (positive) or 0 (negative)");
+        if (!labels.empty() && !hasGeometry_)
+            throw std::logic_error("sam3: this checkpoint has no geometry encoder (geometry_encoder.*)");
+        exemplars_ = boxes;
+        exemplarLabels_ = labels;
+    }
+
+    uint32_t exemplarCount() const { return uint32_t(exemplarLabels_.size()); }
+
+    // Fusion, decoder, masks for the current image and prompt (and exemplars, if any).
     const Outputs& run()
     {
         if (!hasImage_ || !hasPrompt_)
             throw std::logic_error("sam3: setImage and setPrompt before run");
         const uint32_t Q = cfg.queries, G = cfg.grid(), L = cfg.decoderLayers;
+
+        // The prompt the encoder, decoder and scoring read: the text's tokens, then the exemplars'.
+        vai::Tensor prompt = text_t;
+        if (exemplarLabels_.empty())
+        {
+            scorer_.setPrompt(scoreText_, cfg.dim);
+            timings.geometry = 0;
+        }
+        else
+            prompt = encodeExemplars();
 
         auto t0 = std::chrono::steady_clock::now();
         {
@@ -384,7 +449,7 @@ public:
             (*encoder_)(
                 { { "inFpn2", fpn2Hwc_ },
                   { "inPos", posIn_ },
-                  { "inText", text_t },
+                  { "inText", prompt },
                   { "inFpn1", fpn1_ },
                   { "inFpn0", fpn0_ } },
                 std::move(outs));
@@ -434,7 +499,7 @@ public:
                   { "inZeroRow", zeroRow_ },
                   { "inZeroBias", zeroBias_ },
                   { "inOnehot", onehot_ },
-                  { "inText", text_t },
+                  { "inText", prompt },
                   { "inMemory", memory_ },
                   { "inMemPos", memPos_ } },
                 std::move(outs));
@@ -477,7 +542,18 @@ public:
     // fusion, decoder, masks, and every query's score, pixel box and mask logits.
     Segmentation segment(const vai::utils::Tokenizer& tokenizer, const std::string& prompt)
     {
-        setPrompt(tokenizer, prompt);
+        return segment(tokenizer, prompt, {}, {});
+    }
+
+    // The same with exemplar boxes (setExemplars' boxes and labels), with the text or alone
+    // (text "": the box-only prompt, read as "visual"). No boxes: the text alone.
+    Segmentation segment(const vai::utils::Tokenizer& tokenizer, const std::string& prompt,
+                         const std::vector<float>& boxes, const std::vector<int>& labels)
+    {
+        if (prompt.empty() && labels.empty())
+            throw std::invalid_argument("sam3: a concept prompt needs text, exemplar boxes or both");
+        setExemplars(boxes, labels);
+        setPrompt(tokenizer, prompt.empty() ? std::string(kVisualPrompt) : prompt);
         const Outputs& o = run();
         Segmentation seg;
         seg.presence = sigmoid(o.presence);
@@ -611,6 +687,8 @@ public:
     }
 
     static constexpr float kStabilityThreshold = 0.98f;   // dynamic_multimask_stability_thresh
+    static constexpr const char* kVisualPrompt = "visual";  // Sam3Processor's text for a box-only prompt
+    bool hasGeometry() const { return hasGeometry_; }
 
     Detections results(float threshold = 0.5f, float maskThreshold = 0.5f) const
     {
@@ -623,6 +701,67 @@ public:
 
 private:
     bool maskBound_ = false;
+
+    // A host input whose row count follows the prompt: a new tensor when the shape changes.
+    static void setRows(vai::Tensor& t, const std::vector<uint32_t>& shape, const std::vector<float>& values)
+    {
+        if (!t.validShape() || t.shape() != shape)
+            t = vai::Tensor(shape, vai::Dtype::Fp32);
+        t.setFloats(values);
+    }
+
+    // The geometry encoder on the current exemplars: the joined prompt [n + N + 1, D], and the
+    // scorer set on the joined prompt's scoring rows (mean over text and geometry).
+    vai::Tensor encodeExemplars()
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!geoImageReady_)
+        {
+            (*geoImage_)({ { "inFpn2", fpn2Hwc_ }, { "inPos", posIn_ } },
+                         { { "outNormChw", &geoNormChw_ }, { "outImagePos", &geoImagePos_ } });
+            geoImage_->sync();
+            geoImageReady_ = true;
+        }
+        // The ROI product reads outNormChw as its weight: rebind if a re-recording moved it.
+        if (geoNormChw_.buffer().buffer != geoBound_ || geoNormChw_.baseOffset() != geoBoundOffset_)
+        {
+            geometry_->bind(geoNormChw_);
+            geometry_->invalidateCommandBuffer();
+            geoBound_ = geoNormChw_.buffer().buffer;
+            geoBoundOffset_ = geoNormChw_.baseOffset();
+        }
+        const uint32_t N = exemplarCount(), R = cfg.roiSize;
+        const std::vector<float> boxes = exemplarCxcywh(exemplars_, imageWidth_, imageHeight_);
+        setRows(boxRowsIn_, { N, cfg.boxFeatures() }, exemplarRows(boxes, exemplarLabels_, cfg.dim));
+        setRows(roiIn_, { N * R * R, cfg.tokens() }, roiAlignWeights(boxes, cfg.grid(), R));
+
+        vai::Tensor geo, scoreGeo;
+        vai::TensorRefDict outs = { { "outPrompt", &prompt_t }, { "outScoreGeo", &scoreGeo } };
+        if (keepStages)
+        {
+            outs.emplace("outGeo", &stages.geoFeats);
+            outs.emplace("outRoi", &stages.geoRoi);
+        }
+        (*geometry_)({ { "inBoxRows", boxRowsIn_ },
+                       { "inRoi", roiIn_ },
+                       { "inCls", clsIn_ },
+                       { "inImage", fpn2Hwc_ },
+                       { "inImagePos", geoImagePos_ },
+                       { "inText", text_t } },
+                     std::move(outs));
+        geometry_->sync();
+        std::vector<float> scoreRows = scoreText_;
+        const std::vector<float> g = toFloats(scoreGeo);
+        scoreRows.insert(scoreRows.end(), g.begin(), g.end());
+        scorer_.setPrompt(scoreRows, cfg.dim);
+        timings.geometry = ms(t0);
+        if (keepStages)
+        {
+            stages.exemplarBoxes = boxes;
+            stages.prompt = prompt_t;
+        }
+        return prompt_t;
+    }
 
     // The click head, if the checkpoint carries it (facebook/sam3's tracker_* keys).
     void loadClickHead(const hf::Loader& detector)
