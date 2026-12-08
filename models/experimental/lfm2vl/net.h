@@ -151,8 +151,8 @@ struct Net : public vai::NeuralNet
 
     vai::node::TopKSampling topkSampling;
 
-    vai::OwnedBuffer kvCacheCounter;   // the tokens ahead of a forward, the conv blocks'; the host writes it
-    vai::OwnedBuffer causalMask;   // the decoder's, causal throughout; the SigLIP2 encoder takes none
+    eva::Buffer kvCacheCounter;   // the tokens ahead of a forward, the conv blocks'; the host writes it
+    eva::Buffer causalMask;   // the decoder's, causal throughout; the SigLIP2 encoder takes none
 
     std::vector<float> posTable;   // [posTableSide^2, Dv], the checkpoint's; loadWeights fills it
 

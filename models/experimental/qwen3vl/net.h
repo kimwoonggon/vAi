@@ -140,9 +140,9 @@ struct Net : public vai::NeuralNet
     vai::node::Linear lmHead;
     vai::node::TopKSampling topkSampling;
 
-    vai::OwnedBuffer causalMask;
-    vai::OwnedBuffer imageIndex;       // the image tokens' rows in this forward
-    vai::OwnedBuffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
+    eva::Buffer causalMask;
+    eva::Buffer imageIndex;       // the image tokens' rows in this forward
+    eva::Buffer tokenPositions;   // [T, 3], each token's MRoPE (t, h, w)
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)
