@@ -33,12 +33,15 @@ vec4 gelu(vec4 x)   { return 0.5 * x * (vec4(1.0) + erfApprox(x * 0.707106781186
 float geluTanh(float x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
+    // tanh's argument is clamped: some mobile drivers evaluate tanh as
+    // (e^2u - 1) / (e^2u + 1) and return NaN once e^2u overflows (|u| > ~44).
+    // tanh(10) already rounds to 1 in fp32, so the clamp changes no result.
+    return 0.5 * x * (1.0 + tanh(clamp(c * (x + 0.044715 * x * x * x), -10.0, 10.0)));
 }
 vec4 geluTanh(vec4 x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (vec4(1.0) + tanh(c * (x + 0.044715 * x * x * x)));
+    return 0.5 * x * (vec4(1.0) + tanh(clamp(c * (x + 0.044715 * x * x * x), vec4(-10.0), vec4(10.0))));
 }
 float silu(float x)    { return x / (1.0 + exp(-x)); }
 vec4 silu(vec4 x)      { return x / (vec4(1.0) + exp(-x)); }
