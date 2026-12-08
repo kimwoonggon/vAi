@@ -8,6 +8,7 @@
 
 package ai.vai.app.ui
 
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.IconButton
@@ -15,6 +16,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.runtime.staticCompositionLocalOf
 import ai.vai.app.chat.ChatViewModel
+import ai.vai.app.residency.connect
 import ai.vai.app.diag.DiagnosticsViewModel
 import ai.vai.app.i18n.Lang
 import ai.vai.app.i18n.LocalLang
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material3.Icon
@@ -58,6 +61,7 @@ enum class Tab(val key: String, val icon: ImageVector) {
     Vision("tab.vision", Icons.Outlined.ViewInAr),
     Vlm("tab.vlm", Icons.Outlined.Image),
     Llm("tab.llm", Icons.Outlined.ChatBubbleOutline),
+    Asr("tab.asr", Icons.Outlined.Mic),
     Models("tab.models", Icons.Outlined.Storage),
     Diagnostics("tab.diag", Icons.Outlined.Info),
 }
@@ -68,18 +72,33 @@ class AppState(
     val llm: ChatViewModel,
     val models: ModelsViewModel,
     val diagnostics: DiagnosticsViewModel,
+    /** The voice tab; null where the platform has none (then the tab is not shown). */
+    val asr: ai.vai.app.asr.AsrViewModel? = null,
+    /** The resource monitor (chip, strip, Diagnostics panel); null: none (tests). */
+    val monitor: ai.vai.app.monitor.ResourceMonitor? = null,
+    /** Every model in memory across the tabs, and the check before each load; null: none (tests). */
+    val residency: ai.vai.app.residency.ModelResidency? = null,
     initialTab: Tab = Tab.Vision,
     initialLang: Lang = Lang.KO,
 ) {
     var tab by mutableStateOf(initialTab)
+    val tabs: List<Tab> get() = Tab.entries.filter { it != Tab.Asr || asr != null }
     var lang by mutableStateOf(initialLang)
 
     init {
+        residency?.let { connectResidency(it) }
         // A model's files go only once no tab holds it loaded.
         models.beforeDelete = { spec ->
-            if (spec.task == ai.vai.app.model.Task.VISION) vision.releaseModel()
-            else vlm.releaseModel(spec.id) && llm.releaseModel(spec.id)
+            when (spec.task) {
+                ai.vai.app.model.Task.VISION -> vision.releaseModel()
+                ai.vai.app.model.Task.ASR -> asr?.releaseModel() ?: true
+                else -> vlm.releaseModel(spec.id) && llm.releaseModel(spec.id)
+            }
         }
+    }
+
+    private fun connectResidency(r: ai.vai.app.residency.ModelResidency) {
+        r.connect(vision, vlm, llm, asr)
     }
 
     /** Files dropped on the window go to the tab that can take them. */
@@ -91,6 +110,7 @@ class AppState(
                 if (dir != null) vision.openFolder(dir) else vision.openImage(paths.first())
             }
             Tab.Vlm -> vlm.attach(paths.filterNot(isDirectory))
+            Tab.Asr -> paths.firstOrNull { !isDirectory(it) }?.let { asr?.transcribeFile(it) }
             else -> {
                 if (paths.none(isDirectory)) {
                     tab = Tab.Vlm
@@ -109,11 +129,13 @@ val LocalLangToggle = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 fun App(state: AppState, platform: PlatformUi = NoPlatformUi, dark: Boolean = false) {
-    CompositionLocalProvider(LocalLang provides state.lang, LocalPlatform provides platform) {
+    CompositionLocalProvider(LocalLang provides state.lang, LocalPlatform provides platform, LocalMonitor provides state.monitor,
+        LocalResidency provides state.residency) {
         VaiTheme(dark = dark) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     if (maxWidth < 600.dp) CompactShell(state) else WideShell(state)
+                    state.residency?.let { ResidencyOverlays(it) }
                 }
             }
         }
@@ -124,8 +146,9 @@ fun App(state: AppState, platform: PlatformUi = NoPlatformUi, dark: Boolean = fa
 private fun TabContent(state: AppState) {
     when (state.tab) {
         Tab.Vision -> VisionScreen(state.vision) { state.models.selectModel(ai.vai.app.model.ModelCatalog.sam3.id); state.tab = Tab.Models }
-        Tab.Vlm -> ChatScreen(state.vlm)
-        Tab.Llm -> ChatScreen(state.llm)
+        Tab.Vlm -> ChatScreen(state.vlm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
+        Tab.Llm -> ChatScreen(state.llm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
+        Tab.Asr -> state.asr?.let { a -> AsrScreen(a) { id -> state.models.selectModel(id); state.tab = Tab.Models } }
         Tab.Models -> ModelsScreen(state.models)
         Tab.Diagnostics -> DiagnosticsScreen(state.diagnostics)
     }
@@ -137,7 +160,7 @@ private fun WideShell(state: AppState) {
         NavigationRail(Modifier.fillMaxHeight().padding(vertical = 8.dp)) {
             Text("vAi", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-            for (t in Tab.entries) {
+            for (t in state.tabs) {
                 NavigationRailItem(
                     selected = state.tab == t,
                     onClick = { state.tab = t },
@@ -157,7 +180,10 @@ private fun WideShell(state: AppState) {
             Spacer(Modifier.height(8.dp))
         }
         VerticalDivider()
-        Box(Modifier.weight(1f).fillMaxHeight()) { TabContent(state) }
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            state.monitor?.takeIf { it.overlay }?.let { MonitorStrip(it) { state.tab = Tab.Diagnostics } }
+            Box(Modifier.weight(1f).fillMaxWidth()) { TabContent(state) }
+        }
     }
 }
 
@@ -168,9 +194,12 @@ private fun CompactShell(state: AppState) {
         LocalLangToggle provides { state.lang = if (state.lang == Lang.KO) Lang.EN else Lang.KO },
     ) {
         Column(Modifier.fillMaxSize()) {
+            state.monitor?.takeIf { it.overlay }?.let { MonitorStrip(it) { state.tab = Tab.Diagnostics } }
             Box(Modifier.weight(1f).fillMaxWidth()) { TabContent(state) }
-            NavigationBar {
-                for (t in Tab.entries) {
+            // With the keyboard up, the tab bar steps aside: the chat composer sits right on the keyboard.
+            val imeOpen = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+            if (!imeOpen) NavigationBar {
+                for (t in state.tabs) {
                     NavigationBarItem(
                         selected = state.tab == t,
                         onClick = { state.tab = t },
@@ -186,13 +215,16 @@ private fun CompactShell(state: AppState) {
 
 /** A screen's title row. */
 @Composable
-fun ScreenTitle(text: String, modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null) {
+fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: (@Composable () -> Unit)? = null,
+                trailing: (@Composable () -> Unit)? = null) {
     Row(modifier.padding(start = 24.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(text, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            subtitle?.invoke()   // under the title: never squeezes it on a narrow phone
         }
         trailing?.invoke()
+        MonitorChip()
         LocalLangToggle.current?.let { toggle ->
             IconButton(onClick = toggle, modifier = Modifier.testTag("lang_toggle")) {
                 Icon(Icons.Outlined.Language, tr("lang.toggle"))

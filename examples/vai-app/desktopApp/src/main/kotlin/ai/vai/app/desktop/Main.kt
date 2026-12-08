@@ -6,7 +6,10 @@
                (the Swing EDT); vAi work runs on the engine thread.
 
     ./gradlew :desktopApp:run [-Pvai.args="--tab LLM --lang EN --dark"]
-    Environment: VAI_APP_HOME (data), VAI_APP_VISION=stub|sam3
+    QA: --listen (the voice tab starts the microphone once the window is up),
+        --play-file PATH (the voice tab transcribes the file at real-time pace),
+        --qa-shots DIR [--qa-interval MS] (QaRecorder.kt)
+    Environment: VAI_APP_HOME (data), VAI_APP_VISION=stub|sam3, VAI_APP_ARGS (more flags)
 =============================================================================*/
 
 package ai.vai.app.desktop
@@ -26,7 +29,9 @@ import java.awt.dnd.DropTarget
 import java.awt.dnd.DropTargetDropEvent
 import java.io.File
 
-fun main(args: Array<String>) {
+fun main(cliArgs: Array<String>) {
+    // VAI_APP_ARGS: the same flags through the environment (when gradle passes no arguments).
+    val args = cliArgs + (System.getenv("VAI_APP_ARGS")?.split(" ")?.filter { it.isNotBlank() } ?: emptyList())
     fun arg(name: String) = args.indexOf(name).takeIf { it >= 0 && it + 1 < args.size }?.let { args[it + 1] }
     val tab = arg("--tab")?.let { name -> Tab.entries.firstOrNull { it.name.equals(name, true) } } ?: Tab.Vision
     val lang = if (arg("--lang").equals("EN", true)) Lang.EN else Lang.KO
@@ -37,7 +42,7 @@ fun main(args: Array<String>) {
         Window(onCloseRequest = ::exitApplication, title = "vAi", state = windowState) {
             val scope = rememberCoroutineScope()
             val state = remember {
-                DesktopEnvironment(scope).appState(tab).also { it.lang = lang }
+                DesktopEnvironment(scope, monitor = true).appState(tab).also { it.lang = lang }
             }
             val platform = remember { DesktopPlatformUi { window } }
             remember {
@@ -50,6 +55,20 @@ fun main(args: Array<String>) {
                         state.onDrop(files.map { it.path }) { File(it).isDirectory }
                         e.dropComplete(true)
                     }
+                }
+            }
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                arg("--qa-shots")?.let { dir ->
+                    startQaRecorder(state, scope, File(dir), arg("--qa-interval")?.toLongOrNull() ?: 500L, dark)
+                }
+                arg("--play-file")?.let { path ->
+                    // The file through the same frames, VAD and segments as the microphone, at real-time pace.
+                    kotlinx.coroutines.delay(1500)
+                    state.asr?.transcribeFile(path, paced = true)
+                }
+                if ("--listen" in args) {
+                    kotlinx.coroutines.delay(1500)
+                    state.asr?.startMic()
                 }
             }
             App(state, platform, dark = dark)

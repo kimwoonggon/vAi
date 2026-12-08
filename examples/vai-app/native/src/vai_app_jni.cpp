@@ -15,6 +15,13 @@
                  textGenerate(handle, text, images, temperature, topK, maxTokens, cb)
                                                      JSON: GenStats; tokens stream to
                                                      cb.onToken(byte[]) as they come
+                 vadLoad(dir, gpu)                   Silero VAD handle (> 0): vAi or the CPU fallback
+                 vadProbability(handle, frame)       one 512-sample frame's speech probability
+                 vadReset / vadUnload(handle)        a new stream / frees it
+                 asrLoad(dir, fp16)                  Qwen3-ASR handle (> 0)
+                 asrTranscribe(handle, pcm, lang, cb) one pass; the text so far to cb.onToken
+                 asrStreamBegin/Push/Poll/Finish     incremental streaming of one segment
+                 asrCancel / asrUnload(handle)       ends the running pass / frees it
                  sam3Load(dir, fp16, cb)             SAM 3.1 handle (> 0); dir from prepare-assets.py
                  sam3Unload(handle)                  frees it, then the shared pool's idle buffers
                  sam3SetImage(handle, argb, w, h)    ViT + FPN, cached for the next prompts; ms
@@ -35,10 +42,13 @@
 #include "process_memory.h"
 #include "sam3_engine.h"
 #include "text_engines.h"
+#include "vad_engine.h"
+#include "asr_engine.h"
 #include "vkinfo.h"
 
 #include <jni.h>
 #include <sys/resource.h>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -57,9 +67,34 @@ namespace {
 
 std::atomic<bool> gStop{ false };
 std::mutex gEnginesMutex;
-std::map<jlong, std::unique_ptr<TextEngine>> gEngines;
-std::map<jlong, std::unique_ptr<Sam3Engine>> gSam3Engines;   // same handle counter and mutex
+// Never destroyed: an engine still loaded when the process exits is not torn down by the static
+// destructors, which may run after the Vulkan device is gone (its buffers' handles with it).
+std::map<jlong, std::unique_ptr<TextEngine>>& gEngines = *new std::map<jlong, std::unique_ptr<TextEngine>>;
+std::map<jlong, std::unique_ptr<Sam3Engine>>& gSam3Engines = *new std::map<jlong, std::unique_ptr<Sam3Engine>>;   // same handle counter and mutex
+std::map<jlong, std::unique_ptr<VadEngine>>& gVadEngines = *new std::map<jlong, std::unique_ptr<VadEngine>>;     // same handle counter and mutex
+std::map<jlong, std::unique_ptr<AsrEngine>>& gAsrEngines = *new std::map<jlong, std::unique_ptr<AsrEngine>>;     // same handle counter and mutex
 jlong gNextHandle = 1;
+int gLoadsInFlight = 0;   // under gEnginesMutex: a net being built takes descriptor sets
+
+// While a model loads, the descriptor-set blocks must stay (its nodes take sets from them).
+struct LoadInFlight
+{
+    LoadInFlight() { std::lock_guard lock(gEnginesMutex); ++gLoadsInFlight; }
+    ~LoadInFlight() { std::lock_guard lock(gEnginesMutex); --gLoadsInFlight; }
+};
+
+// After an unload (and on the system's memory pressure): the shared pool's idle buffers, and the
+// descriptor-set blocks once no model is loaded or loading. Returns the pooled bytes freed.
+size_t trimAfterUnload()
+{
+    bool none;
+    {
+        std::lock_guard lock(gEnginesMutex);
+        none = gLoadsInFlight == 0 && gEngines.empty() && gSam3Engines.empty() && gVadEngines.empty() &&
+               gAsrEngines.empty();
+    }
+    return trimGpuMemory(none);
+}
 
 std::string toString(JNIEnv* env, jstring text)
 {
@@ -255,6 +290,47 @@ extern "C"
         }
     }
 
+    // The resource monitor's native numbers, once a second, into [out] (no allocation):
+    // [0] resident MiB, [1] physical footprint MiB (0 where the OS has none), [2] vAi's shared
+    // pool allocated MiB, [3] VK_EXT_memory_budget usage MiB, [4] its budget MiB; [3] and [4]
+    // are NaN without the extension.
+    // The GPU pipelines compiled in earlier launches (a file in the app's own folder): call once,
+    // before the first model loads. Returns the bytes taken in (0: none or another driver).
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_pipelineCacheInit(JNIEnv* env, jobject, jstring jPath)
+    {
+        try
+        {
+            return jlong(initPipelineCache(toString(env, jPath)));
+        }
+        catch (const std::exception&)
+        {
+            return 0;
+        }
+    }
+
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_vaiTrimMemory(JNIEnv*, jobject)
+    {
+        try
+        {
+            return jlong(trimAfterUnload());
+        }
+        catch (const std::exception&)
+        {
+            return 0;
+        }
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_resourceSample(JNIEnv* env, jobject, jdoubleArray out)
+    {
+        if (!out || env->GetArrayLength(out) < 5)
+            return;
+        const ProcessMemory m = processMemory();
+        double usage = std::nan(""), budget = std::nan("");
+        memoryBudgetMiB(usage, budget);
+        const double v[5] = { m.residentMiB, m.footprintMiB, sharedPoolAllocatedMiB(), usage, budget };
+        env->SetDoubleArrayRegion(out, 0, 5, v);
+    }
+
     JNIEXPORT jstring JNICALL Java_ai_vai_app_engine_VaiNative_processMemory(JNIEnv* env, jobject)
     {
         return toJava(env, memoryJson());
@@ -270,6 +346,8 @@ extern "C"
     {
         try
         {
+            const LoadInFlight loading;
+            takePipelineCache();
             gStop = false;
             const Listener cb(env, listener);
             auto engine = createTextEngine(
@@ -312,7 +390,7 @@ extern "C"
             gEngines.erase(it);
         }
         gone.reset();             // outside the lock: freeing GPU memory takes a moment
-        releaseIdleGpuMemory();   // and what the shared pool kept for reuse
+        trimAfterUnload();   // and what the shared pool kept for reuse
     }
 
     JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_textReset(JNIEnv* env, jobject, jlong handle)
@@ -351,6 +429,7 @@ extern "C"
             };
             GenStats stats = e->generate(
                 toString(env, jText), images, params, [&](const std::string& piece) { cb.token(piece); }, gStop);
+            savePipelineCache();   // the first turn built the decoder's pipelines
             return toJava(env, statsJson(stats, e->kind()));
         }
         catch (const std::exception& e)
@@ -360,12 +439,262 @@ extern "C"
         }
     }
 
+    // Silero VAD (vad_engine.h). gpu: on vAi, so the engine thread calls it; CPU: any one thread.
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_vadLoad(JNIEnv* env, jobject, jstring jDir, jboolean gpu)
+    {
+        try
+        {
+            const LoadInFlight loading;
+            takePipelineCache();
+            auto engine = createVadEngine(toString(env, jDir), gpu);
+            std::lock_guard lock(gEnginesMutex);
+            const jlong handle = gNextHandle++;
+            gVadEngines[handle] = std::move(engine);
+            return handle;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0;
+        }
+    }
+
+    JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_vadLoadMs(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gVadEngines.find(handle);
+        return it == gVadEngines.end() ? 0.0 : it->second->loadMs;
+    }
+
+    JNIEXPORT jfloat JNICALL Java_ai_vai_app_engine_VaiNative_vadProbability(
+        JNIEnv* env, jobject, jlong handle, jfloatArray jFrame)
+    {
+        try
+        {
+            VadEngine* engine = nullptr;
+            {
+                std::lock_guard lock(gEnginesMutex);
+                auto it = gVadEngines.find(handle);
+                if (it == gVadEngines.end())
+                    throw std::invalid_argument("vadProbability: no such handle");
+                engine = it->second.get();
+            }
+            if (env->GetArrayLength(jFrame) != 512)
+                throw std::invalid_argument("vadProbability: a frame is 512 samples");
+            float frame[512];
+            env->GetFloatArrayRegion(jFrame, 0, 512, frame);
+            return engine->probability(frame);
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0.0f;
+        }
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_vadReset(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gVadEngines.find(handle);
+        if (it != gVadEngines.end())
+            it->second->reset();
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_vadUnload(JNIEnv*, jobject, jlong handle)
+    {
+        std::unique_ptr<VadEngine> gone;
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gVadEngines.find(handle);
+            if (it == gVadEngines.end())
+                return;
+            gone = std::move(it->second);
+            gVadEngines.erase(it);
+        }
+        gone.reset();
+        trimAfterUnload();
+    }
+
+    // Qwen3-ASR (asr_engine.h), on the engine thread; asrCancel from any thread.
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_asrLoad(JNIEnv* env, jobject, jstring jDir, jboolean fp16)
+    {
+        try
+        {
+            const LoadInFlight loading;
+            takePipelineCache();
+            auto engine = createAsrEngine(toString(env, jDir), fp16);
+            std::lock_guard lock(gEnginesMutex);
+            const jlong handle = gNextHandle++;
+            gAsrEngines[handle] = std::move(engine);
+            return handle;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0;
+        }
+    }
+
+    JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_asrLoadMs(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gAsrEngines.find(handle);
+        return it == gAsrEngines.end() ? 0.0 : it->second->loadMs;
+    }
+
+    // "language\naudioMs,encoderMs,firstTokenMs,firstTextMs,decodeMs,totalMs,generated,stopped\ntext";
+    // the transcript so far goes to listener.onToken (UTF-8) after every token that changes it.
+    JNIEXPORT jstring JNICALL Java_ai_vai_app_engine_VaiNative_asrTranscribe(
+        JNIEnv* env, jobject, jlong handle, jfloatArray jAudio, jstring jLanguage, jobject listener)
+    {
+        try
+        {
+            AsrEngine* engine = nullptr;
+            {
+                std::lock_guard lock(gEnginesMutex);
+                auto it = gAsrEngines.find(handle);
+                if (it == gAsrEngines.end())
+                    throw std::invalid_argument("asrTranscribe: no such handle");
+                engine = it->second.get();
+            }
+            std::vector<float> audio(size_t(env->GetArrayLength(jAudio)));
+            env->GetFloatArrayRegion(jAudio, 0, jsize(audio.size()), audio.data());
+            const Listener cb(env, listener);
+            const AsrPass p = engine->transcribe(audio.data(), audio.size(), toString(env, jLanguage),
+                                                 [&](const std::string& text) { cb.token(text); });
+            savePipelineCache();
+            char stats[256];
+            snprintf(stats, sizeof(stats), "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%d", p.audioMs, p.encoderMs, p.firstTokenMs,
+                     p.firstTextMs, p.decodeMs, p.totalMs, p.generated, p.stopped ? 1 : 0);
+            const std::string out = p.language + "\n" + stats + "\n" + p.text;
+            return toJava(env, out);
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
+    }
+
+    // Streaming (asr_engine.h AsrStreamUpdate): one session per engine, on the engine thread.
+    // poll/finish return "updated,revisions,segmentSec,checked,kept,decoded,windowsEncoded,
+    // windowsReused,melMs,encodeMs,prefillMs,decodeMs\nlanguage\nstats\nstable\x01tentative"
+    // (stats as asrTranscribe's); the listener gets the text so far with \x01 at the stable end.
+    static AsrEngine* asrEngine(jlong handle, const char* what)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gAsrEngines.find(handle);
+        if (it == gAsrEngines.end())
+            throw std::invalid_argument(std::string(what) + ": no such handle");
+        return it->second.get();
+    }
+
+    static std::string streamOut(const AsrStreamUpdate& u)
+    {
+        const AsrPass& p = u.pass;
+        char head[256];
+        snprintf(head, sizeof(head), "%d,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f", u.updated ? 1 : 0, u.revisions,
+                 u.segmentSec, u.checked, u.kept, u.decoded, u.windowsEncoded, u.windowsReused, u.melMs, u.encodeMs,
+                 u.prefillMs, u.decodeMs);
+        char stats[256];
+        snprintf(stats, sizeof(stats), "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%d", p.audioMs, p.encoderMs, p.firstTokenMs,
+                 p.firstTextMs, p.decodeMs, p.totalMs, p.generated, p.stopped ? 1 : 0);
+        return std::string(head) + "\n" + u.language + "\n" + stats + "\n" + u.stableText + "\x01" + u.tentativeText;
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_asrStreamBegin(
+        JNIEnv* env, jobject, jlong handle, jstring jLanguage)
+    {
+        try
+        {
+            asrEngine(handle, "asrStreamBegin")->streamBegin(toString(env, jLanguage));
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+        }
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_asrStreamPush(
+        JNIEnv* env, jobject, jlong handle, jfloatArray jAudio)
+    {
+        try
+        {
+            AsrEngine* engine = asrEngine(handle, "asrStreamPush");
+            std::vector<float> audio(size_t(env->GetArrayLength(jAudio)));
+            env->GetFloatArrayRegion(jAudio, 0, jsize(audio.size()), audio.data());
+            engine->streamPush(audio.data(), audio.size());
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+        }
+    }
+
+    static jstring asrStreamStep(JNIEnv* env, jlong handle, jobject listener, bool final)
+    {
+        try
+        {
+            AsrEngine* engine = asrEngine(handle, final ? "asrStreamFinish" : "asrStreamPoll");
+            const Listener cb(env, listener);
+            const AsrEngine::StreamText onText = [&](const std::string& text, size_t stableBytes) {
+                cb.token(text.substr(0, stableBytes) + "\x01" + text.substr(stableBytes));
+            };
+            const AsrStreamUpdate u = final ? engine->streamFinish(onText) : engine->streamPoll(onText);
+            if (u.updated)
+                savePipelineCache();
+            return toJava(env, streamOut(u));
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
+    }
+
+    JNIEXPORT jstring JNICALL Java_ai_vai_app_engine_VaiNative_asrStreamPoll(
+        JNIEnv* env, jobject, jlong handle, jobject listener)
+    {
+        return asrStreamStep(env, handle, listener, false);
+    }
+
+    JNIEXPORT jstring JNICALL Java_ai_vai_app_engine_VaiNative_asrStreamFinish(
+        JNIEnv* env, jobject, jlong handle, jobject listener)
+    {
+        return asrStreamStep(env, handle, listener, true);
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_asrCancel(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gAsrEngines.find(handle);
+        if (it != gAsrEngines.end())
+            it->second->cancel();
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_asrUnload(JNIEnv*, jobject, jlong handle)
+    {
+        std::unique_ptr<AsrEngine> gone;
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gAsrEngines.find(handle);
+            if (it == gAsrEngines.end())
+                return;
+            gone = std::move(it->second);
+            gAsrEngines.erase(it);
+        }
+        gone.reset();
+        trimAfterUnload();
+    }
+
     // SAM 3.1 (sam3_engine.h). The same engine thread as the chat engines calls these.
     JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_sam3Load(
         JNIEnv* env, jobject, jstring jDir, jboolean fp16, jobject listener)
     {
         try
         {
+            const LoadInFlight loading;
+            takePipelineCache();
             gStop = false;
             const Listener cb(env, listener);
             auto engine = createSam3Engine(toString(env, jDir), fp16,
@@ -401,7 +730,55 @@ extern "C"
             gSam3Engines.erase(it);
         }
         gone.reset();
-        releaseIdleGpuMemory();
+        trimAfterUnload();
+    }
+
+    // sam3SetImage with its stages: listener.onProgress("resize" / "vit_fpn") as each starts;
+    // returns [prepMs, visionMs, totalMs].
+    JNIEXPORT jdoubleArray JNICALL Java_ai_vai_app_engine_VaiNative_sam3SetImageStaged(
+        JNIEnv* env, jobject, jlong handle, jintArray jArgb, jint width, jint height, jobject listener)
+    {
+        try
+        {
+            Sam3Engine* engine = nullptr;
+            {
+                std::lock_guard lock(gEnginesMutex);
+                auto it = gSam3Engines.find(handle);
+                if (it == gSam3Engines.end())
+                    throw std::runtime_error("no SAM 3.1 engine " + std::to_string(handle));
+                engine = it->second.get();
+            }
+            const jsize n = env->GetArrayLength(jArgb);
+            if (width <= 0 || height <= 0 || n != width * height)
+                throw std::invalid_argument("sam3SetImageStaged: " + std::to_string(n) + " pixels for " +
+                                            std::to_string(width) + "x" + std::to_string(height));
+            std::vector<uint8_t> rgba(size_t(n) * 4);
+            {
+                jint* argb = env->GetIntArrayElements(jArgb, nullptr);
+                for (jsize i = 0; i < n; ++i)
+                {
+                    const uint32_t p = uint32_t(argb[i]);
+                    rgba[4 * i + 0] = uint8_t(p >> 16);
+                    rgba[4 * i + 1] = uint8_t(p >> 8);
+                    rgba[4 * i + 2] = uint8_t(p);
+                    rgba[4 * i + 3] = 255;
+                }
+                env->ReleaseIntArrayElements(jArgb, argb, JNI_ABORT);
+            }
+            const Listener cb(env, listener);
+            engine->setImageStaged(rgba.data(), uint32_t(width), uint32_t(height),
+                                   [&](const std::string& stage) { cb.progress(stage); });
+            savePipelineCache();   // the first encode built the encoder's pipelines
+            const double out[3] = { engine->prepMs, engine->visionMs, engine->imageMs };
+            jdoubleArray arr = env->NewDoubleArray(3);
+            env->SetDoubleArrayRegion(arr, 0, 3, out);
+            return arr;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
     }
 
     JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_sam3SetImage(

@@ -38,6 +38,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -60,14 +62,60 @@ class UiScreenshotTest {
         if (VaiNative.available) DesktopDiagnostics()
         else DiagnosticsSource { listOf(DiagSection("vAi native", listOf(DiagRow("libvai_app", VaiNative.loadError!!, false)))) }
 
-    private fun state(tab: Tab, lang: Lang = Lang.KO) = AppState(
+    private fun state(tab: Tab, lang: Lang = Lang.KO, asr: ai.vai.app.asr.AsrEngineProvider? = null) = AppState(
         vision = VisionViewModel(backend, DesktopVisionIo(), ui, worker),
         vlm = ChatViewModel(Task.VLM, provider, ui, worker),
         llm = ChatViewModel(Task.LLM, provider, ui, worker),
         models = ModelsViewModel(store, ui, Dispatchers.IO),
         diagnostics = DiagnosticsViewModel(diagnostics, ui, worker),
+        asr = ai.vai.app.asr.AsrViewModel(asr ?: ai.vai.app.asr.CatalogAsrProvider(store), ai.vai.app.asr.NoAudioInput, ui, worker,
+            readAudio = { speechLike() }),
         initialTab = tab, initialLang = lang,
     )
+
+    /** 0.5 s quiet, 1.6 s loud tone, 1 s quiet, 1.2 s tone, 1 s quiet: two "sentences" to the energy VAD. */
+    private fun speechLike(): FloatArray {
+        val r = ai.vai.app.asr.ASR_SAMPLE_RATE
+        fun tone(s: Double) = FloatArray((s * r).toInt()) { (0.3 * kotlin.math.sin(2 * Math.PI * 300 * it / r)).toFloat() }
+        fun quiet(s: Double) = FloatArray((s * r).toInt())
+        return quiet(0.5) + tone(1.6) + quiet(1.0) + tone(1.2) + quiet(1.0)
+    }
+
+    @Test
+    fun asrTab() = runDesktopComposeUiTest(412, 860) {
+        // A user build without the engines: "not installed", the mic disabled, never fake text.
+        val pending = state(Tab.Asr)
+        setContent { App(pending, FakePlatform()) }
+        waitForIdle()
+        onNodeWithTag("asr_not_installed").assertIsDisplayed()
+        onNodeWithTag("asr_mic").assertIsNotEnabled()
+        shot("12_asr_not_installed")
+    }
+
+    @Test
+    fun asrTabWithTheStub() = runDesktopComposeUiTest(412, 860) {
+        val engine = ai.vai.app.asr.StubAsr(tokenDelayMs = 20, sleep = { Thread.sleep(it) })
+        val s = state(Tab.Asr, asr = ai.vai.app.asr.StubAsrProvider(asr = { engine }))
+        setContent { App(s, FakePlatform()) }
+        onNodeWithTag("asr_stub_badge").assertIsDisplayed()
+        onNodeWithTag("asr_empty").assertIsDisplayed()
+        s.asr!!.transcribeFile("speech.wav", paced = true)
+        waitFor(what = "partial") { s.asr!!.partial != null }
+        waitForIdle()
+        shot("12b_asr_partial")
+        waitFor(what = "two final lines") { s.asr!!.lines.size == 2 && !s.asr!!.recording }
+        waitForIdle()
+        onNodeWithTag("asr_line_1").assertIsDisplayed()
+        assertTrue(onAllNodesWithTag("asr_stats").fetchSemanticsNodes().size == 2)
+        shot("12c_asr_final")
+        onNodeWithTag("asr_settings_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("asr_lang_ko").performClick()
+        onNodeWithTag("asr_silence_400").performClick()
+        waitForIdle()
+        shot("12d_asr_settings")
+        assertEquals("ko", s.asr!!.language); assertEquals(400, s.asr!!.silenceMs)
+    }
 
     @Test
     fun visionTab() = runDesktopComposeUiTest(1360, 880) {
@@ -127,15 +175,29 @@ class UiScreenshotTest {
         val s = state(Tab.Vlm)
         setContent { App(s, platform) }
         shot("06_vlm_empty")
+        // An example chip fills the field; the bar folds the settings away until the gear opens them.
+        onNodeWithTag("chat_example_1").performClick()
+        assertEquals("Describe this photo.", s.vlm.input)
+        s.vlm.input = ""
+        onNodeWithTag("chat_model_chip").assertIsDisplayed()
+        onNodeWithTag("chat_status").assertIsDisplayed()
+        onNodeWithTag("chat_fp16").assertDoesNotExist()
         onNodeWithTag("chat_attach").performClick()
         waitForIdle()
         assertEquals(listOf(TestEnv.dogJpg.path), s.vlm.attachments.toList())
+        s.vlm.load(); waitFor(what = "vlm load") { s.vlm.isLoaded }
         onNodeWithTag("chat_input").performTextInput("이 사진을 한 문장으로 설명해 줘.")
         onNodeWithTag("chat_send").performClick()
         waitFor(what = "reply") { s.vlm.messages.size == 2 && !s.vlm.generating }
         waitForIdle()
         assertEquals(provider.reply, s.vlm.messages[1].text)
         assertEquals(listOf(TestEnv.dogJpg.path), provider.engines.last().turns.single().second)
+        onNodeWithTag("chat_stats").assertIsDisplayed()
+        onNodeWithTag("chat_thumb_0").performClick()
+        waitForIdle()
+        onNodeWithTag("chat_image_viewer").assertExists()
+        onNodeWithTag("chat_image_close").performClick()
+        waitForIdle()
         shot("07_vlm_reply")
     }
 
@@ -144,6 +206,7 @@ class UiScreenshotTest {
         provider.reply = "The capital of France is Paris. 프랑스의 수도는 파리입니다."
         val s = state(Tab.Llm)
         setContent { App(s, FakePlatform()) }
+        s.llm.load(); waitFor(what = "llm load") { s.llm.isLoaded }
         onNodeWithTag("chat_input").performTextInput("What is the capital of France?")
         onNodeWithTag("chat_send").performClick()
         waitFor(what = "reply") { s.llm.messages.size == 2 && !s.llm.generating }
@@ -151,8 +214,13 @@ class UiScreenshotTest {
         onNodeWithTag("chat_send").performClick()
         waitFor(what = "second reply") { s.llm.messages.size == 4 && !s.llm.generating }
         waitForIdle()
-        onNodeWithTag("chat_ready").assertIsDisplayed()
+        onNodeWithTag("chat_status").assertIsDisplayed()
         shot("08_llm_chat")
+        // The settings are folded away by default; the gear opens them (a side panel on a wide window).
+        onNodeWithTag("chat_settings_toggle").performClick()
+        waitForIdle()
+        onNodeWithTag("chat_ready").assertIsDisplayed()
+        shot("08b_llm_settings")
         onNodeWithTag("chat_new").performClick()
         waitFor(what = "cleared and reset") { s.llm.messages.isEmpty() && provider.engines.last().resets == 1 }
     }

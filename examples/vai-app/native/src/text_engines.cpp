@@ -7,6 +7,9 @@
 
 #include "text_engines.h"
 
+#include <fstream>
+#include <mutex>
+#include <iterator>
 #include "vai/engine/tensor.h"
 #include "vai/nodes/common.h"
 
@@ -481,6 +484,86 @@ protected:
 size_t releaseIdleGpuMemory()
 {
     return vai::Tensor::trimReadbackPool();
+}
+
+namespace {
+std::mutex gCacheMutex;
+std::string gCachePath;
+size_t gCacheSaved = 0;
+}
+
+namespace {
+bool gCacheTaken = false;
+}
+
+size_t initPipelineCache(const std::string& path)
+{
+    std::lock_guard lock(gCacheMutex);
+    gCachePath = path;
+    gCacheTaken = false;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    return ec ? 0 : size_t(size);
+}
+
+size_t takePipelineCache()
+{
+    std::lock_guard lock(gCacheMutex);
+    if (gCacheTaken || gCachePath.empty())
+        return 0;
+    gCacheTaken = true;
+    std::ifstream in(gCachePath, std::ios::binary);
+    if (!in)
+        return 0;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    eva::Device device = vai::getVaiDevice();
+    if (!device || !device.mergePipelineCache(data.data(), data.size()))
+        return 0;   // another driver or version: compiled again, and saved over
+    gCacheSaved = data.size();
+    return data.size();
+}
+
+size_t savePipelineCache()
+{
+    std::lock_guard lock(gCacheMutex);
+    if (gCachePath.empty() || !gCacheTaken)
+        return 0;
+    const std::vector<uint8_t> data = vai::getVaiDevice().pipelineCacheData();
+    if (data.size() <= gCacheSaved)
+        return 0;
+    const std::string tmp = gCachePath + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+        if (!out)
+            return 0;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, gCachePath, ec);
+    if (ec)
+        return 0;
+    gCacheSaved = data.size();
+    return data.size();
+}
+
+size_t trimGpuMemory(bool noEngineAlive)
+{
+    const size_t freed = vai::Tensor::trimReadbackPool();
+    if (noEngineAlive)
+    {
+        // vkDeviceWaitIdle, queue by queue (eva has no device-level wait): no set in use, then gone.
+        eva::Device device = vai::getVaiDevice();
+        for (auto type : { eva::queue_compute, eva::queue_transfer, eva::queue_graphics })
+            for (uint32_t i = 0, n = device.queueCount(type); i < n; ++i)
+                device.queue(type, i).waitIdle();
+        vai::gVaiDestSetPool.reset();
+    }
+    return freed;
+}
+
+double sharedPoolAllocatedMiB()
+{
+    return vai::Tensor::readbackPoolStats().allocatedBytes / 1048576.0;
 }
 
 std::string gpuPoolJson()

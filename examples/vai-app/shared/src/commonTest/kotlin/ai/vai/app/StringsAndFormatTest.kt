@@ -81,5 +81,8 @@ class StringsAndFormatTest {
             chatTimingLine(Lang.EN, s))
         assertEquals("첫 토큰 1.1 s · 100.0 tok/s · 토큰 37개 · 총 1.5 s · ${Strings.get(Lang.KO, "chat.stop.eos")}",
             chatTimingLine(Lang.KO, s))
+        // A one-token answer ("Paris") has no decode rate: no "0.0 tok/s".
+        val one = GenStats(newTokens = 1, decodeMs = 0.0, firstTokenMs = 330.0, totalMs = 380.0, stopReason = "eos")
+        assertEquals("첫 토큰 0.33 s · 토큰 1개 · 총 0.38 s · ${Strings.get(Lang.KO, "chat.stop.eos")}", chatTimingLine(Lang.KO, one))
     }
 }

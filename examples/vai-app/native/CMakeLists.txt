@@ -56,7 +56,7 @@ else()
     find_package(Vulkan REQUIRED)
 endif()
 
-set(ENGINE_SOURCES src/text_engines.cpp src/sam3_engine.cpp src/vkinfo.cpp)
+set(ENGINE_SOURCES src/text_engines.cpp src/sam3_engine.cpp src/vad_engine.cpp src/asr_engine.cpp src/vkinfo.cpp)
 
 # The JNI bridge. Only the JNI headers are needed (the JVM is already running).
 if(NOT ANDROID)
@@ -89,6 +89,11 @@ add_executable(vai-engine-memory-test tests/engine_memory_test.cpp)
 target_link_libraries(vai-engine-memory-test PRIVATE vAi Vulkan::Vulkan)
 enable_testing()
 add_test(NAME vai_engine_memory COMMAND vai-engine-memory-test)
+
+# The kernel GPU table's parser (the harness's GPU column), no device needed.
+add_executable(vai-app-meminfo-test tests/meminfo_test.cpp)
+target_include_directories(vai-app-meminfo-test PRIVATE src)
+add_test(NAME vai_app_meminfo COMMAND vai-app-meminfo-test)
 
 foreach(target vai_app vai-app-cli vai-app-load-cycles vai-engine-memory-test)
     if(ANDROID)

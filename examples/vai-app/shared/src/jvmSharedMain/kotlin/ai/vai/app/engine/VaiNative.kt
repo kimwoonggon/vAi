@@ -30,6 +30,21 @@ object VaiNative {
     external fun vaiDeviceInfo(): String
     external fun processMemory(): String
 
+    /** The resource monitor's native numbers into [out] (5): resident MiB, footprint MiB, vAi pool MiB, VK budget usage MiB, budget MiB (NaN: no extension). */
+    external fun resourceSample(out: DoubleArray)
+    /**
+     * Gives idle GPU memory back to the system: the buffers vAi's shared pool keeps for reuse
+     * and, when no model is loaded or loading, the descriptor-set blocks; the device idle first.
+     * Every unload already does this; for the system's memory pressure. Returns the bytes freed.
+     */
+    external fun vaiTrimMemory(): Long
+    /**
+     * Seeds the GPU pipeline cache from [path] (compiled shaders from earlier launches; another
+     * driver's or version's data is ignored) and saves it there after each run that compiled
+     * new ones (merged at the first load). Call once at start. Returns the file's size.
+     */
+    external fun pipelineCacheInit(path: String): Long
+
     /** Asks a running load / generation to stop at its next token or phase (any thread). */
     external fun stop(on: Boolean)
 
@@ -58,6 +73,9 @@ object VaiNative {
     /** ViT + FPN on the image (cached for the next prompts); milliseconds. */
     external fun sam3SetImage(handle: Long, argb: IntArray, width: Int, height: Int): Double
 
+    /** The same encode in stages: listener.onProgress("resize" / "vit_fpn") as each starts; [prepMs, visionMs, totalMs]. */
+    external fun sam3SetImageStaged(handle: Long, argb: IntArray, width: Int, height: Int, listener: NativeListener?): DoubleArray
+
     /**
      * One prompt on the current image: presence, maskSize, n, promptMs, then n x (query, score,
      * x0, y0, x1, y1) in image pixels, then n x maskSize^2 mask probabilities; score >= floor.
@@ -67,4 +85,33 @@ object VaiNative {
     /** K, maskSize, objectScore, ms, iou[K], logits[K * maskSize^2]; box / maskInput may be null. */
     external fun sam3Click(handle: Long, points: FloatArray, labels: IntArray, box: FloatArray?,
                            multimask: Boolean, maskInput: FloatArray?): FloatArray
+
+    /** Silero VAD from a folder with model.safetensors; gpu: vAi (this engine thread), else the CPU fallback. */
+    external fun vadLoad(modelDir: String, gpu: Boolean): Long
+    external fun vadLoadMs(handle: Long): Double
+    /** One 512-sample 16 kHz frame's speech probability (context and state kept inside). */
+    external fun vadProbability(handle: Long, frame: FloatArray): Float
+    external fun vadReset(handle: Long)
+    external fun vadUnload(handle: Long)
+
+    /** Qwen3-ASR from a folder with model.safetensors and tokenizer.json; handle > 0. */
+    external fun asrLoad(modelDir: String, fp16: Boolean): Long
+    external fun asrLoadMs(handle: Long): Double
+    /**
+     * One pass over 16 kHz mono samples; language "Korean", "English" or "" (detect). The
+     * transcript so far goes to listener.onToken (UTF-8). Returns "language\nstats\ntext", stats
+     * audioMs,encoderMs,firstTokenMs,firstTextMs,decodeMs,totalMs,generated,stopped.
+     */
+    external fun asrTranscribe(handle: Long, audio: FloatArray, language: String, listener: NativeListener?): String
+    /**
+     * Incremental streaming of one segment (qwen3asr::StreamingSession). Poll and finish return
+     * "updated,revisions,segmentSec\nlanguage\nstats\nstable\u0001tentative" (stats as
+     * [asrTranscribe]'s); listener.onToken gets the text so far with \u0001 where stable ends.
+     */
+    external fun asrStreamBegin(handle: Long, language: String)
+    external fun asrStreamPush(handle: Long, audio: FloatArray)
+    external fun asrStreamPoll(handle: Long, listener: NativeListener?): String
+    external fun asrStreamFinish(handle: Long, listener: NativeListener?): String
+    external fun asrCancel(handle: Long)
+    external fun asrUnload(handle: Long)
 }

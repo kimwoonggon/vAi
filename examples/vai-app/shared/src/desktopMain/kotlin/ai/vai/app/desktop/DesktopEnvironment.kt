@@ -11,6 +11,7 @@
 
 package ai.vai.app.desktop
 
+import kotlinx.coroutines.launch
 import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.chat.TextEngineProvider
 import ai.vai.app.diag.DesktopDiagnostics
@@ -23,6 +24,7 @@ import ai.vai.app.model.ModelsViewModel
 import ai.vai.app.model.Task
 import ai.vai.app.ui.AppState
 import ai.vai.app.ui.PlatformUi
+import ai.vai.app.ui.watch
 import ai.vai.app.ui.Tab
 import ai.vai.app.ui.argbToImageBitmap
 import ai.vai.app.vision.DesktopVisionIo
@@ -87,6 +89,15 @@ class DesktopPlatformUi(private val window: () -> Frame? = { null }) : PlatformU
 
     override fun exportDir(): String = DesktopPaths.exports.path
 
+    override fun saveMonitorCsv(csv: String): String? = ai.vai.app.monitor.writeMonitorCsv(File(exportDir()), csv)
+
+    override fun pickAudioAsync(onPicked: (String?) -> Unit) {
+        val d = FileDialog(window(), "Audio", FileDialog.LOAD)
+        d.setFilenameFilter { _, name -> name.substringAfterLast('.').lowercase() in setOf("wav", "aiff", "aif", "au") }
+        d.isVisible = true
+        onPicked(d.files.firstOrNull()?.path)
+    }
+
     override fun reveal(path: String) {
         runCatching { Desktop.getDesktop().browseFileDirectory(File(path)) }
             .recoverCatching { Desktop.getDesktop().open(File(path).parentFile) }
@@ -103,6 +114,10 @@ class DesktopEnvironment(
     val diagnostics: DiagnosticsSource = DesktopDiagnostics(),
     val worker: CoroutineDispatcher = engineDispatcher,
     val io: CoroutineDispatcher = Dispatchers.IO,
+    val asrProvider: ai.vai.app.asr.AsrEngineProvider = ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener),
+    val audio: ai.vai.app.asr.AudioInput = ai.vai.app.asr.DesktopAudioInput(),
+    /** The resource monitor (the app turns it on; tests leave it off: its loop never ends). */
+    val monitor: Boolean = false,
 ) {
     fun appState(tab: Tab = Tab.Vision): AppState = AppState(
         vision = VisionViewModel(segmentation, visionIo, scope, worker),
@@ -110,8 +125,20 @@ class DesktopEnvironment(
         llm = ChatViewModel(Task.LLM, textProvider, scope, worker),
         models = ModelsViewModel(store, scope, io, prefs = DesktopPrefs),
         diagnostics = DiagnosticsViewModel(diagnostics, scope, worker),
+        asr = ai.vai.app.asr.AsrViewModel(asrProvider, audio, scope, worker, readAudio = { p -> ai.vai.app.asr.readAudioFileDesktop(p) }),
+        monitor = if (monitor) ai.vai.app.monitor.ResourceMonitor(ai.vai.app.monitor.JvmResourceProbe(), io) else null,
+        // Tracked on the desktop too; macOS "free" is not "available", so only the measured footprints count.
+        residency = if (monitor) ai.vai.app.monitor.MemReader(useAvail = false).let { reader ->
+            ai.vai.app.residency.ModelResidency(scope, memNow = { kotlinx.coroutines.withContext(io) { reader.read() } }, prefs = DesktopPrefs)
+        } else null,
         initialTab = tab,
-    )
+    ).also { s ->
+        s.monitor?.let { it.start(scope); it.watch(s, scope) }
+        // The app (not the tests): the GPU pipelines compiled in earlier launches, first on the engine thread.
+        if (monitor) scope.launch(worker) {
+            runCatching { ai.vai.app.engine.VaiNative.pipelineCacheInit(File(DesktopPaths.home, "vk_pipeline_cache.bin").path) }
+        }
+    }
 }
 
 /** Remembered choices (the Models tab's category and model): java.util.prefs, per user. */

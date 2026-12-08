@@ -105,8 +105,29 @@ std::string jsonString(const std::string& text);
 // back with its net. Call on the engine thread (it waits the GPU idle). Bytes freed.
 size_t releaseIdleGpuMemory();
 
+// After an unload: what the shared pool kept for reuse (vkDestroyBuffer + vkFreeMemory each),
+// and, when [noEngineAlive] (no net holds a descriptor set any more), the descriptor-set blocks;
+// then the device idle. Every model's own buffers are already freed when its net is destroyed
+// (its BufferPool frees all it holds; one VkDeviceMemory per buffer, no sub-allocator).
+// Returns the pooled bytes freed.
+size_t trimGpuMemory(bool noEngineAlive);
+
+// The driver's compiled pipelines kept across launches (VkPipelineCache): seeds the device's
+// cache from [path] (data from another driver, device or driver version is ignored) and keeps
+// the path for savePipelineCache. Returns the bytes taken in, 0 when none.
+size_t initPipelineCache(const std::string& path);
+// Merges the file into the device's cache once, before the first model is built (each load
+// calls it; the device is made by then). Returns the bytes taken in.
+size_t takePipelineCache();
+// Writes the cache to the path (temp file, then rename) when it holds more than the file did:
+// after a run that compiled new pipelines. Returns the bytes written, 0 when unchanged or unset.
+size_t savePipelineCache();
+
 // {"sharedPoolPooledMiB":..,"sharedPoolAllocatedMiB":..,"descriptorSets":..,"descriptorBlocks":..}
 std::string gpuPoolJson();
+
+// What vAi's shared readback pool has allocated on the device and not freed, MiB.
+double sharedPoolAllocatedMiB();
 
 }   // namespace vai_app
 

@@ -14,6 +14,7 @@
 
 package ai.vai.app.android
 
+import kotlinx.coroutines.launch
 import ai.vai.app.chat.ChatViewModel
 import ai.vai.app.diag.DiagRow
 import ai.vai.app.diag.DiagnosticsViewModel
@@ -27,6 +28,7 @@ import ai.vai.app.model.Sam3Preparer
 import ai.vai.app.model.Task
 import ai.vai.app.ui.AppState
 import ai.vai.app.ui.Tab
+import ai.vai.app.ui.watch
 import ai.vai.app.ui.mib
 import ai.vai.app.vision.AndroidVisionIo
 import ai.vai.app.vision.InstalledSam3Backend
@@ -77,14 +79,48 @@ class AndroidEnvironment(private val context: Context) {
         InstalledSam3Backend(sam3Dir, if (debugStub) StubSegmentationBackend(delayMillis = 350, sleep = { Thread.sleep(it) }) else null)
     }
 
-    fun appState(scope: CoroutineScope, tab: Tab = Tab.Vision): AppState = AppState(
+    /** Debug only (am start ... --ez stubAsr true): the stub VAD/ASR while the native engines are missing. */
+    var debugStubAsr = false
+
+    private val vadDispatcher by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "vai-vad") }.asCoroutineDispatcher()
+    }
+
+    fun asrProvider(): ai.vai.app.asr.AsrEngineProvider =
+        if (debugStubAsr) ai.vai.app.asr.StubAsrProvider(asr = { ai.vai.app.asr.StubAsr(tokenDelayMs = 60, sleep = { Thread.sleep(it) }) })
+        else ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener)
+
+    /** The models in memory across the tabs: checked against what the system has (1.5 GB kept free) and the 4.5 GB GPU budget. */
+    val memReader by lazy { ai.vai.app.monitor.MemReader(useAvail = true) }
+    fun residency(scope: CoroutineScope) = ai.vai.app.residency.ModelResidency(
+        scope, memNow = { kotlinx.coroutines.withContext(Dispatchers.IO) { memReader.read() } }, prefs = prefs,
+        reserveMb = 1536.0, gpuBudgetMb = ai.vai.app.model.MemoryBudget.PHONE_SAFE_BYTES / 1048576.0)
+
+    fun appState(scope: CoroutineScope, audio: ai.vai.app.asr.AudioInput, tab: Tab = Tab.Vision): AppState = AppState(
         vision = VisionViewModel(segmentation, io, scope, engineDispatcher),
         vlm = ChatViewModel(Task.VLM, textProvider, scope, engineDispatcher),
         llm = ChatViewModel(Task.LLM, textProvider, scope, engineDispatcher),
         models = ModelsViewModel(store, scope, Dispatchers.IO, prefs = prefs),
         diagnostics = DiagnosticsViewModel(AndroidDiagnostics(context), scope, engineDispatcher),
+        asr = ai.vai.app.asr.AsrViewModel(asrProvider(), audio, scope, engineDispatcher, vadDispatcher,
+            readAudio = { p ->
+                // A picked file was copied into cache/audio/ to be read: the copy goes once it is decoded.
+                val f = java.io.File(p)
+                try { readAudioFileAndroid(p) } finally {
+                    if (f.parentFile?.parentFile == java.io.File(context.cacheDir, "audio")) f.parentFile?.deleteRecursively()
+                }
+            }),
+        monitor = ai.vai.app.monitor.ResourceMonitor(AndroidResourceProbe(context), Dispatchers.IO),
+        residency = residency(scope),
         initialTab = tab,
-    )
+    ).also { s ->
+        s.monitor?.let { it.start(scope); it.watch(s, scope) }
+        // The GPU pipelines compiled in earlier launches, first on the engine thread (before any load).
+        scope.launch(engineDispatcher) {
+            runCatching { ai.vai.app.engine.VaiNative.pipelineCacheInit(File(context.filesDir, "vk_pipeline_cache.bin").path) }
+                .onSuccess { android.util.Log.i("vai-qa", "{\"pipelineCacheBytes\":$it}") }
+        }
+    }
 
     /**
      * Copies the APK's shaders (assets/shaders, listed in assets/shaders.txt) to files/shaders

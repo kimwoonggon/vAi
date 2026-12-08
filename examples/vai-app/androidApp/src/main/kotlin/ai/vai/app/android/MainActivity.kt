@@ -25,6 +25,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -48,6 +49,7 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private lateinit var env: AndroidEnvironment
     private lateinit var platform: AndroidPlatform
+    private lateinit var audio: AndroidAudioInput
     private var state by mutableStateOf<AppState?>(null)
     private var startError by mutableStateOf<String?>(null)
 
@@ -56,12 +58,22 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         env = AndroidEnvironment(applicationContext)
         platform = AndroidPlatform(this, env)
+        audio = AndroidAudioInput(this)
         setContent {
             val s = state
-            Box(Modifier.fillMaxSize().safeDrawingPadding().semantics { testTagsAsResourceId = true }) {
+            val dark = androidx.compose.foundation.isSystemInDarkTheme()   // light / dark as the system
+            // Behind the system bars: the theme's background, not the manifest theme's white.
+            Box(Modifier.fillMaxSize().background(if (dark) androidx.compose.ui.graphics.Color(0xFF121318) else androidx.compose.ui.graphics.Color(0xFFFBF8FF))
+                .safeDrawingPadding().semantics { testTagsAsResourceId = true }) {
                 when {
                     s != null -> {
-                        App(s, platform)
+                        androidx.compose.runtime.SideEffect {
+                            // The bar icons follow the theme (the manifest's Light theme would keep them dark).
+                            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                                isAppearanceLightStatusBars = !dark; isAppearanceLightNavigationBars = !dark
+                            }
+                        }
+                        App(s, platform, dark = dark)
                         platform.cameraRequest?.let { deliver ->
                             CompositionLocalProvider(LocalLang provides s.lang) {
                                 CameraPanel(platform, onDone = { paths, folder ->
@@ -85,9 +97,14 @@ class MainActivity : ComponentActivity() {
                 }
                 Log.i(TAG, "shaders: ${if (copied < 0) "already installed" else "$copied copied"}")
                 VaiNative.loadError?.let { Log.e(TAG, it) }
-                env.debugStub = intent?.getBooleanExtra("stubVision", false) == true &&
-                    (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                state = env.appState(lifecycleScope)
+                val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                env.debugStub = intent?.getBooleanExtra("stubVision", false) == true && debuggable
+                if (debuggable) {
+                    platform.debugStillCapture = intent?.getBooleanExtra("stillCapture", false) == true
+                    platform.debugCaptureTimeoutMs = intent?.getLongExtra("captureTimeoutMs", 0L) ?: 0L
+                    env.debugStubAsr = intent?.getBooleanExtra("stubAsr", false) == true
+                }
+                state = env.appState(lifecycleScope, audio)
                 intent?.getStringExtra("selftest")?.let { runSelfTest(it) }
                 intent?.let { openFromIntent(it) }
                 if (debuggable) startQaLog(state!!)
@@ -96,6 +113,39 @@ class MainActivity : ComponentActivity() {
                 Log.e(TAG, "start failed", e)
             }
         }
+    }
+
+    /**
+     * The system is short of memory: idle models go, least recently used first (never one that
+     * is running); in the background (COMPLETE) every idle one. The app says which.
+     */
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val r = state?.residency ?: return
+        when {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> r.trim(all = true)
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> r.trim(all = false)
+        }
+        // vAi's pooled idle buffers too, when no model is in memory (the trim waits the GPU queues
+        // idle, which must not race a submit or an unload; each unload trims as well).
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && r.residents.isEmpty())
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { ai.vai.app.engine.VaiNative.vaiTrimMemory() }
+                    .onSuccess { Log.i("vai-qa", "{\"vaiTrimMemory\":$it}") }
+            }
+    }
+
+    /** Voice input is foreground only: leaving the app stops the microphone. */
+    override fun onStop() {
+        super.onStop()
+        state?.asr?.stop()
+        state?.monitor?.paused = true   // the resource monitor samples only while the app is seen
+    }
+
+    override fun onStart() {
+        super.onStart()
+        state?.monitor?.paused = false
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -116,6 +166,56 @@ class MainActivity : ComponentActivity() {
      */
     private fun startQaLog(s: AppState) {
         val qaDir = File(filesDir, "qa").apply { mkdirs() }
+        // Vision: each photo encode's stages in ms (resize on the CPU, ViT + FPN on the GPU).
+        s.vision.debugLog = { Log.i("vai-qa", buildJsonObject { put("visionEncode", it) }.toString()) }
+        s.residency?.debugLog = { Log.i("vai-qa", buildJsonObject { put("residency", it) }.toString()) }
+        s.asr?.debugLog = { Log.i("vai-qa", it) }
+        // Voice tab: each run's segments (sample-exact seconds) with the VAD backend and its ms per frame.
+        s.asr?.let { asr ->
+            lifecycleScope.launch {
+                var logged = 0
+                androidx.compose.runtime.snapshotFlow { asr.lines.size }.collect { n ->
+                    if (n < logged) logged = 0
+                    for (l in asr.lines.drop(logged)) Log.i("vai-qa", buildJsonObject {
+                        put("asrLine", "%.3f-%.3f".format(l.startS, l.endS))
+                        put("language", l.language); put("text", l.text)
+                        l.latencyMs?.let { put("latencyMs", Math.round(it).toInt()) }
+                        l.meanAgeMs?.let { put("meanAgeMs", Math.round(it).toInt()) }
+                        l.revisedFrom?.let { put("revisedFrom", it) }
+                        put("t", android.os.SystemClock.elapsedRealtime())
+                        l.stats?.let { st ->
+                            put("audioMs", Math.round(st.audioMs).toInt()); put("encoderMs", Math.round(st.encoderMs).toInt())
+                            put("ttftMs", Math.round(st.firstTokenMs).toInt()); put("tokPerS", Math.round(st.tokensPerSecond * 10) / 10.0)
+                            put("rtf", Math.round(st.rtf * 1000) / 1000.0); put("cancelled", st.cancelled)
+                        }
+                    }.toString())
+                    logged = n
+                }
+            }
+            // Streaming: each partial as the screen shows it (stable | tentative), with the clock.
+            lifecycleScope.launch {
+                androidx.compose.runtime.snapshotFlow { asr.partial }.collect { p ->
+                    if (p == null || p.vadOnly) return@collect
+                    Log.i("vai-qa", buildJsonObject {
+                        put("asrPartial", p.segment); put("t", android.os.SystemClock.elapsedRealtime())
+                        put("streaming", p.streaming); put("finalizing", p.finalizing); put("stable", p.stableText); put("tentative", p.tentativeText)
+                        p.meanAgeMs?.let { put("meanAgeMs", Math.round(it).toInt()) }
+                        p.stats?.let { put("segmentS", Math.round(p.endS * 1000 - p.startS * 1000) / 1000.0); put("updateMs", Math.round(it.totalMs).toInt()) }
+                    }.toString())
+                }
+            }
+            lifecycleScope.launch {
+                androidx.compose.runtime.snapshotFlow { asr.recording }.collect { rec ->
+                    if (rec || asr.lines.isEmpty()) return@collect
+                    Log.i("vai-qa", buildJsonObject {
+                        put("asrSegments", asr.lines.joinToString("; ") { "%.3f-%.3f".format(it.startS, it.endS) })
+                        put("vad", asr.vadBackend.name)
+                        put("vadFrameMs", Math.round(asr.vadFrameMs * 1000) / 1000.0)
+                        put("vadLoadMs", asr.vadLoadMs ?: -1.0)
+                    }.toString())
+                }
+            }
+        }
         lifecycleScope.launch {
             androidx.compose.runtime.snapshotFlow { s.vision.result }.collect { r ->
                 if (r == null) {
@@ -160,17 +260,35 @@ class MainActivity : ComponentActivity() {
     /**
      * Debug builds (the E2E runner): --es openImage <file> [--es prompt <concept>] opens that
      * image in the Vision tab exactly as the Open button does, then segments the concept;
-     * --es prompt alone segments it on the image already open.
+     * --es prompt alone segments it on the image already open. Nothing loads by itself:
+     * --ez loadModel true presses "Load model" first (as the runner's user would).
      */
     private fun openFromIntent(intent: android.content.Intent) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        // Debug only: a WAV through the voice tab's frame pipeline (repeatable QA without a microphone);
+        // --ei asrCapMs N sets the longest segment first.
+        intent.getStringExtra("asrWav")?.let { wav ->
+            val s = state ?: return
+            s.tab = ai.vai.app.ui.Tab.Asr
+            intent.getIntExtra("asrCapMs", 0).takeIf { it > 0 }?.let { s.asr?.capMs = it }
+            s.asr?.transcribeFile(wav, paced = intent.getBooleanExtra("asrPaced", true))
+            return
+        }
+        // Debug only: N load / unload cycles SAM 3.1 <-> Gemma 3 1B, memory logged after each step (leak check).
+        intent.getIntExtra("residencyCycles", 0).takeIf { it > 0 }?.let { n ->
+            val s = state ?: return
+            lifecycleScope.launch { residencyCycles(s, n) }
+            return
+        }
         val path = intent.getStringExtra("openImage")
         val prompt = intent.getStringExtra("prompt")
-        if (path == null && prompt == null) return
+        val load = intent.getBooleanExtra("loadModel", false)
+        if (path == null && prompt == null && !load) return
         val s = state ?: return
         s.tab = ai.vai.app.ui.Tab.Vision
         s.vision.mode = ai.vai.app.vision.VisionMode.Single
         lifecycleScope.launch {
+            if (load) s.vision.loadModel()?.join()
             // No openImage: the prompt on the image already open (text the shell cannot type).
             if (path != null) s.vision.openImage(path).join()
             if (prompt != null) {
@@ -181,6 +299,25 @@ class MainActivity : ComponentActivity() {
             Log.i(TAG, "opened $path, prompt=$prompt, error=${s.vision.error}, presence=${r?.presenceScore}, " +
                 "instances=" + r?.instances?.joinToString(";") { i -> "%.6f@%.2f,%.2f,%.2f,%.2f".format(i.score, i.box.x0, i.box.y0, i.box.x1, i.box.y1) })
         }
+    }
+
+    private suspend fun residencyCycles(s: AppState, n: Int) {
+        val r = s.residency ?: return
+        fun mem(step: String, i: Int) {
+            val m = env.memReader.read()
+            Log.i("vai-qa", buildJsonObject {
+                put("cycle", i); put("step", step); put("rssMb", m.appRssMb); put("gpuMb", m.appGpuMb); put("availMb", m.availMb)
+            }.toString())
+        }
+        mem("start", 0)
+        for (i in 1..n) {
+            s.vision.loadModel()?.join(); mem("sam3 loaded", i)
+            r.unloadNow(ai.vai.app.residency.Slot.Vision); mem("sam3 unloaded", i)
+            if (s.llm.selectedId != "gemma3-1b") s.llm.select("gemma3-1b")
+            s.llm.load().join(); mem("gemma loaded", i)
+            r.unloadNow(ai.vai.app.residency.Slot.Llm); kotlinx.coroutines.delay(500); mem("gemma unloaded", i)
+        }
+        Log.i("vai-qa", "{\"cyclesDone\":$n}")
     }
 
     private fun runSelfTest(name: String) {
