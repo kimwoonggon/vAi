@@ -5,7 +5,8 @@
                a model would run, and a screenshot at each step into
                <vai.resultDir>/screenshots/ for the HTML report:
                  Vision       open (picker), concept, run, sliders, toggle,
-                              export (files checked), batch on a folder, English
+                              export (files checked), batch on a folder, English;
+                              on a phone: empty photo + sheet, + / − / box tools
                  VLM / LLM    attach, type, send, the streamed reply
                  Models       cards, delete -> confirmation dialog -> gone
                  Diagnostics  the real libvai_app device rows when it loads
@@ -38,6 +39,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.runDesktopComposeUiTest
@@ -158,7 +164,7 @@ class UiScreenshotTest {
         onNodeWithTag("vision_open_folder").performScrollTo().performClick()
         waitFor(what = "folder") { s.vision.mode == VisionMode.Batch && s.vision.batch.size == 3 }
         waitForIdle()
-        onNodeWithTag("vision_batch_run").performScrollTo().performClick()
+        onNodeWithTag("vision_batch_run").performClick()
         waitFor(what = "batch") { s.vision.batchDone == 3 && !s.vision.busy }
         shot("04_vision_batch")
 
@@ -166,6 +172,84 @@ class UiScreenshotTest {
         s.vision.openBatchItem(0)
         waitFor(what = "reopen") { s.vision.mode == VisionMode.Single }
         shot("05_vision_english")
+    }
+
+    /** The Vision tab on a phone-sized window: empty, the add sheet, Text, Click with + / − points, a box, thresholds. */
+    @Test
+    fun visionPhone() = runDesktopComposeUiTest(390, 844) {
+        val files = FakePlatform(images = listOf(TestEnv.dogJpg.path))
+        val platform = object : ai.vai.app.ui.PlatformUi by files { override val canCapture = true }
+        val s = state(Tab.Vision)
+        val vm = s.vision
+        setContent { App(s, platform) }
+        onNodeWithTag("vision_empty").assertIsDisplayed()
+        onNodeWithTag("vision_camera").assertIsDisplayed()
+        shot("13_vision_phone_empty")
+
+        // The empty photo is tappable: Photos / Camera / batch in a sheet.
+        onNodeWithTag("vision_empty").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_sheet_camera").assertExists()
+        shot("14_vision_phone_add_sheet")
+        onNodeWithTag("vision_sheet_library").performClick()
+        waitFor(what = "image") { vm.preview != null && !vm.busy }
+        waitForIdle()
+
+        // Text: the concept, Segment; the example boxes are there but disabled.
+        onNodeWithTag("vision_exemplar_pos").assertIsNotEnabled()
+        onNodeWithTag("vision_prompt").performTextInput("dog")
+        onNodeWithTag("vision_run").performClick()
+        waitFor(what = "result") { vm.result != null && !vm.busy }
+        waitForIdle()
+        shot("15_vision_phone_text")
+
+        // Click: + point by a tap, − point with the − tool, a long-press is always −.
+        onNodeWithTag("vision_input_Click").performClick()
+        waitForIdle()
+        val canvas = onNodeWithTag("vision_click_canvas")
+        canvas.performTouchInput { click(Offset(width * 0.48f, height * 0.40f)) }
+        waitFor(what = "+ point") { vm.points.size == 1 && !vm.clicking }
+        onNodeWithTag("vision_tool_Negative").performClick()
+        waitForIdle()
+        canvas.performTouchInput { click(Offset(width * 0.20f, height * 0.62f)) }
+        waitFor(what = "- point") { vm.points.size == 2 && !vm.clicking }
+        onNodeWithTag("vision_tool_Positive").performClick()
+        waitForIdle()
+        canvas.performTouchInput { click(Offset(width * 0.52f, height * 0.72f)) }
+        waitFor(what = "2nd + point") { vm.points.size == 3 && !vm.clicking }
+        assertEquals(listOf(true, false, true), vm.points.map { it.positive })
+        waitForIdle()
+        shot("16_vision_phone_click")
+        canvas.performTouchInput { longClick(Offset(width * 0.80f, height * 0.30f)) }
+        waitFor(what = "long-press") { vm.points.size == 4 && !vm.clicking }
+        assertEquals(false, vm.points.last().positive, "a long-press is a - point with any tool")
+        onNodeWithTag("vision_click_undo").performClick()
+        waitFor(what = "undo") { vm.points.size == 3 && !vm.clicking }
+
+        // Box: the box tool, then a drag.
+        onNodeWithTag("vision_tool_Box").performClick()
+        waitForIdle()
+        canvas.performTouchInput { swipe(Offset(width * 0.25f, height * 0.10f), Offset(width * 0.75f, height * 0.90f), 300) }
+        waitFor(what = "box") { vm.clickBox != null && !vm.clicking }
+        assertEquals(3, vm.points.size, "a drag with the box tool places no point")
+        waitForIdle()
+        shot("17_vision_phone_box")
+
+        // Thresholds: folded; open, +0.05.
+        onNodeWithTag("vision_thresholds_toggle").performScrollTo().performClick()
+        waitForIdle()
+        onNodeWithTag("vision_confidence_up").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(0.55f, vm.confidence, 0.001f)
+        shot("18_vision_phone_thresholds")
+
+        // Change photo: the sheet with Close.
+        onNodeWithTag("vision_change_photo").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_close_image").assertExists()
+        shot("19_vision_phone_change_sheet")
+        onNodeWithTag("vision_close_image").performClick()
+        waitFor(what = "closed") { vm.preview == null }
     }
 
     @Test

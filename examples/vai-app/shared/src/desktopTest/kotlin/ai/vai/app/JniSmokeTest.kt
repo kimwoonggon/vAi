@@ -385,7 +385,7 @@ class JniSmokeTest {
                 onNodeWithTag("vision_open_folder").performScrollTo().performClick()
                 waitFor(what = "folder") { s.vision.mode == VisionMode.Batch && s.vision.batch.size == 4 }
                 val t1 = System.nanoTime()
-                onNodeWithTag("vision_batch_run").performScrollTo().performClick()
+                onNodeWithTag("vision_batch_run").performClick()
                 waitFor(300_000, "batch") { s.vision.batchDone == 4 && !s.vision.busy }
                 timings["batchWallMs"] = kotlinx.serialization.json.JsonPrimitive((System.nanoTime() - t1) / 1e6)
                 assertEquals(listOf(1, 0, 0, 0), s.vision.batch.map { it.found }, "shoe: only cam_high")

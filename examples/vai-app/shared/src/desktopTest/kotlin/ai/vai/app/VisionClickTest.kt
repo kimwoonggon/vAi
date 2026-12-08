@@ -13,6 +13,7 @@ package ai.vai.app
 
 import ai.vai.app.vision.Box
 import ai.vai.app.vision.ClickPoint
+import ai.vai.app.vision.ClickTool
 import ai.vai.app.vision.ClickResult
 import ai.vai.app.vision.InputMode
 import ai.vai.app.vision.RgbImage
@@ -150,6 +151,43 @@ class VisionClickTest {
             assertEquals(0, vm.kept.size)
             assertNull(vm.result)
             assertNotNull(vm.image)
+        } finally {
+            worker.close()
+            uiThread.close()
+        }
+    }
+
+    @Test
+    fun tapFollowsTheSelectedTool() = runBlocking<Unit> {
+        val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val uiThread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val ui = CoroutineScope(SupervisorJob() + uiThread)
+        val backend = RecordingBackend()
+        val vm = VisionViewModel(backend, MemoryVisionIo(mapOf("/a.png" to MemoryVisionIo.gradient(320, 240))), ui, worker, previewMax = 160)
+        suspend fun onUi(block: () -> Unit) = withContext(uiThread) { block() }
+        suspend fun idle() = until("click idle") { !vm.clicking }
+        try {
+            vm.openImage("/a.png").join()
+            onUi { vm.changeInputMode(InputMode.Click) }
+            assertEquals(ClickTool.Positive, vm.clickTool)
+            onUi { vm.tap(100f, 80f) }; idle()
+            // The - tool: a tap is a negative point, refining the shown mask.
+            onUi { vm.clickTool = ClickTool.Negative; vm.tap(120f, 90f) }; idle()
+            assertEquals(listOf(true, false), vm.points.map { it.positive })
+            assertTrue(backend.calls.last().refined)
+            // The box tool: a plain tap places nothing; a long-press / right-click is still negative.
+            var placed = true
+            onUi { vm.clickTool = ClickTool.Box; placed = vm.tap(10f, 10f) }
+            assertTrue(!placed)
+            assertEquals(2, vm.points.size)
+            onUi { vm.clickTool = ClickTool.Positive; vm.tap(30f, 30f, negative = true) }; idle()
+            assertEquals(listOf(true, false, false), vm.points.map { it.positive })
+            // Undo takes back the last point; Clear empties everything.
+            onUi { vm.undoClick() }; idle()
+            assertEquals(2, vm.points.size)
+            onUi { vm.clearClicks() }
+            assertEquals(0, vm.points.size)
+            assertNull(vm.result)
         } finally {
             worker.close()
             uiThread.close()

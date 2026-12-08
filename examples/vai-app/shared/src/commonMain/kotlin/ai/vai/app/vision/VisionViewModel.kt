@@ -61,6 +61,9 @@ enum class VisionMode { Single, Batch }
 /** How the single image is prompted: a text concept or clicks (points / a box). */
 enum class InputMode { Text, Click }
 
+/** What a tap on the photo places in Click mode: a positive point, a negative point, or (dragged) a box. */
+enum class ClickTool { Positive, Negative, Box }
+
 data class BatchItem(
     val path: String,
     val state: String = "pending",   // pending | running | done | failed | cancelled
@@ -149,6 +152,8 @@ class VisionViewModel(
         private set
     /** The current object's points, in image pixels, in the order placed. */
     val points = mutableStateListOf<ClickPoint>()
+    /** The tool the click mode's selector has on (kept across photos). */
+    var clickTool by mutableStateOf(ClickTool.Positive)
     var clickBox by mutableStateOf<Box?>(null)
         private set
     /** The click head's last answer for the current inputs (null: none yet / cleared). */
@@ -496,6 +501,22 @@ class VisionViewModel(
         inputs += 'p'
         refineNext = clickResult != null
         requestClick()
+    }
+
+    /**
+     * A tap at image pixels with the selected [clickTool]: a point of its polarity; [negative]
+     * (a long-press or a right-click) is a negative point with any tool. A plain tap with the
+     * Box tool places nothing (a box is dragged). True when a point was placed.
+     */
+    fun tap(x: Float, y: Float, negative: Boolean = false): Boolean {
+        val positive = when {
+            negative -> false
+            clickTool == ClickTool.Box -> return false
+            else -> clickTool == ClickTool.Positive
+        }
+        if (image == null) return false
+        addPoint(x, y, positive)
+        return true
     }
 
     /** A dragged box (image pixels, any corner order); a new box replaces the old one. */

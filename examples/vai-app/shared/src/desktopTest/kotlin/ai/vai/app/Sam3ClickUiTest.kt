@@ -2,10 +2,11 @@
   Written by   (contributor)
   Test         SAM 3.1 click mode in the real Vision tab (real weights, GPU):
                dog.jpg opened, Click mode, then four cases placed with the
-               mouse on the image (tap = positive, right-click = negative,
-               drag = box): nose point, blanket point, box around the dog,
-               nose + a negative paw. Each: a screenshot, and the best mask
-               at image size (PNG, 0 / 255) with its IoU and time, so
+               tool selector and the mouse on the image (+ / − point tool
+               then a tap, box tool then a drag): nose point, blanket
+               point, box around the dog, nose + a negative paw. Each: a
+               screenshot, and the best mask at image size (PNG, 0 / 255)
+               with its IoU and time, so
                tools/sam3_click_compare.py can hold it against demo-sam3.
                Runs only with -Pvai.click=OUT_DIR.
 =============================================================================*/
@@ -117,6 +118,8 @@ class Sam3ClickUiTest {
                     val before = vm.clickRuns
                     var expected = 0
                     c.box?.let { b ->
+                        onNodeWithTag("vision_tool_Box").performClick()
+                        waitForIdle()
                         canvas.performMouseInput {
                             moveTo(view(b[0], b[1])); press(MouseButton.Primary)
                             moveTo(view((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)); moveTo(view(b[2], b[3]))
@@ -126,8 +129,10 @@ class Sam3ClickUiTest {
                         waitFor(120_000, "${c.name}: box") { vm.clickRuns >= before + expected && !vm.clicking }
                     }
                     for ((x, y, positive) in c.points) {
-                        if (positive) canvas.performMouseInput { moveTo(view(x, y)); press(MouseButton.Primary); release(MouseButton.Primary) }
-                        else canvas.performMouseInput { moveTo(view(x, y)); press(MouseButton.Secondary); release(MouseButton.Secondary) }
+                        // The tool selector: + point or − point, then a plain tap.
+                        onNodeWithTag(if (positive) "vision_tool_Positive" else "vision_tool_Negative").performClick()
+                        waitForIdle()
+                        canvas.performMouseInput { moveTo(view(x, y)); press(MouseButton.Primary); release(MouseButton.Primary) }
                         expected++
                         waitFor(120_000, "${c.name}: point") { vm.clickRuns >= before + expected && !vm.clicking }
                     }
