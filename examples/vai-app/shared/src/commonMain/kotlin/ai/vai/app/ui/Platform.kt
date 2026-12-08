@@ -51,6 +51,9 @@ interface PlatformUi {
      */
     fun pickSavePath(suggestedName: String): String? = exportDir().trimEnd('/') + "/" + suggestedName
 
+    /** A file with one of [extensions] the user picks, or null (none where there is no picker). */
+    fun pickFile(title: String, extensions: Set<String>): String? = null
+
     /** An audio file the user picks (a local copy on Android), or null. */
     fun pickAudioAsync(onPicked: (String?) -> Unit) = onPicked(null)
 

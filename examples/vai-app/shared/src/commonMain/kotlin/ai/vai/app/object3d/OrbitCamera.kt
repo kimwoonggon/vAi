@@ -80,7 +80,22 @@ data class OrbitCamera(
         const val DEFAULT_PITCH = 15f
         const val MAX_PITCH = 85f
 
-        fun framing(b: SplatBounds) = OrbitCamera(b.center.copyOf(), b.radius.coerceAtLeast(1e-3f))
+        /** SAM 3D Objects puts its object in [-0.5, 0.5]^3: seen from this far, about the origin. */
+        const val SAM3D_DISTANCE = 2.0f
+
+        /**
+         * The first framing of [b]: a SAM 3D object (inside the unit cube, a little slack)
+         * about the origin at [SAM3D_DISTANCE], like the reference renders; anything else
+         * about its box's centre, far enough to fit.
+         */
+        fun framing(b: SplatBounds): OrbitCamera {
+            val unitCube = (0 until 3).all { b.lo[it] >= -0.55f && b.hi[it] <= 0.55f }
+            if (unitCube) {
+                val r = SAM3D_DISTANCE * sin((40f / 2f).toRad()) / 1.05f   // fitDistance == SAM3D_DISTANCE
+                return OrbitCamera(floatArrayOf(0f, 0f, 0f), r)
+            }
+            return OrbitCamera(b.center.copyOf(), b.radius.coerceAtLeast(1e-3f))
+        }
 
         private fun Float.toRad() = (this * PI / 180.0).toFloat()
         private fun wrap(d: Float): Float { var x = d % 360f; if (x > 180f) x -= 360f; if (x <= -180f) x += 360f; return x }

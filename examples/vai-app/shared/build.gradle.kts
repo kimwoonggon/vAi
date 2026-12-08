@@ -99,6 +99,7 @@ tasks.named<Test>("desktopTest") {
     // Native smoke tests keep one GPU context; never run classes in parallel.
     maxParallelForks = 1
     outputs.upToDateWhen { false }
-    // A hung UI or GPU test must not hang the runner.
-    timeout.set(Duration.ofMinutes(40))
+    // A hung UI or GPU test must not hang the runner. The SAM 3D end-to-end run (the interim
+    // CPU backend) takes longer than everything else together: more time when it is asked for.
+    timeout.set(Duration.ofMinutes(if (providers.gradleProperty("vai.sam3dE2e").isPresent) 180L else 40L))
 }

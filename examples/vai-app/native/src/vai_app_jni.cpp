@@ -1048,18 +1048,21 @@ extern "C"
         return it == gSplatEngines.end() ? 0.0 : it->second->lastMs;
     }
 
-    // [last ms, sessions built, capacity, pairs the last view needed]
+    // [last ms, sessions built, capacity, pairs the last view needed, gpu ms, host ms, build ms]
     JNIEXPORT jdoubleArray JNICALL Java_ai_vai_app_engine_VaiNative_splatStats(JNIEnv* env, jobject, jlong handle)
     {
-        double v[4] = { 0, 0, 0, 0 };
+        double v[7] = { 0, 0, 0, 0, 0, 0, 0 };
         {
             std::lock_guard lock(gEnginesMutex);
             auto it = gSplatEngines.find(handle);
             if (it != gSplatEngines.end())
-                v[0] = it->second->lastMs, v[1] = it->second->rebuilds, v[2] = it->second->capacity, v[3] = it->second->pairs;
+            {
+                const SplatEngine& e = *it->second;
+                v[0] = e.lastMs, v[1] = e.rebuilds, v[2] = e.capacity, v[3] = e.pairs, v[4] = e.gpuMs, v[5] = e.hostMs, v[6] = e.buildMs;
+            }
         }
-        jdoubleArray out = env->NewDoubleArray(4);
-        env->SetDoubleArrayRegion(out, 0, 4, v);
+        jdoubleArray out = env->NewDoubleArray(7);
+        env->SetDoubleArrayRegion(out, 0, 7, v);
         return out;
     }
 

@@ -1014,7 +1014,7 @@ private fun Panel(vm: VisionViewModel, onOpenModels: (() -> Unit)?, compact: Boo
         else ExemplarHelp(vm)
     }
     // Photo + the masks shown -> a 3D object (desktop for now).
-    LocalObject3d.current?.let { if (single && hasPhoto) Object3dCard(it, vm) }
+    LocalObject3d.current?.let { if (single) Object3dCard(it, vm) }   // also without a photo: "PLY 열기"
     if (hasPhoto || !single) ThresholdsCard(vm, startOpen = !compact)
     if (single && vm.result != null) ResultsCard(vm)
     if (single && !hasPhoto) Text(tr("vision.footer"), Modifier.fillMaxWidth().padding(top = 8.dp), style = MaterialTheme.typography.bodySmall,

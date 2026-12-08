@@ -105,6 +105,11 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                         }
                         if (o.result != null) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                             modifier = Modifier.testTag("obj3d_view")) { Text(tr("obj3d.view")) }
+                        // A PLY from before (a saved result, the reference harness's): straight into the viewer.
+                        val platform = LocalPlatform.current
+                        val pickTitle = tr("obj3d.openPly")
+                        TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
+                            modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
                     }
                     when (o.phase) {
                         Object3dViewModel.Phase.Done -> o.result?.let { r ->

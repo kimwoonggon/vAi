@@ -72,6 +72,13 @@ class DesktopPlatformUi(private val window: () -> Frame? = { null }) : PlatformU
         cameraRequest = onCaptured
     }
 
+    override fun pickFile(title: String, extensions: Set<String>): String? {
+        val d = FileDialog(window(), title, FileDialog.LOAD)
+        d.setFilenameFilter { _, name -> name.substringAfterLast('.').lowercase() in extensions }
+        d.isVisible = true
+        return d.files.firstOrNull()?.path
+    }
+
     override fun pickSavePath(suggestedName: String): String? {
         val d = FileDialog(window(), "Save", FileDialog.SAVE)
         d.directory = DesktopPaths.exports.apply { mkdirs() }.path

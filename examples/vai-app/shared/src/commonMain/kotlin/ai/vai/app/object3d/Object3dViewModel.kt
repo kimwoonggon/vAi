@@ -141,7 +141,8 @@ class Object3dViewModel(
     var saved by mutableStateOf<String?>(null)
         private set
 
-    private var scene: SplatScene? = null
+    var scene: SplatScene? = null   // the loaded object (the drawer's), for stats
+        private set
     private var viewW = 0
     private var viewH = 0
     private val requests = Channel<Unit>(Channel.CONFLATED)

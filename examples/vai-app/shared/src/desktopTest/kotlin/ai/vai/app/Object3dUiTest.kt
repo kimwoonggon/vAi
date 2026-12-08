@@ -39,6 +39,7 @@ import ai.vai.app.vision.DesktopVisionIo
 import ai.vai.app.vision.StubSegmentationBackend
 import ai.vai.app.vision.VisionViewModel
 import androidx.compose.ui.geometry.Offset
+import ai.vai.app.object3d.OrbitCamera
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -102,6 +103,44 @@ class Object3dUiTest {
         object3d = o,
         initialTab = Tab.Vision, initialLang = Lang.KO,
     )
+
+    /**
+     * A real SAM 3D object in the viewer (-Pvai.splatPly=PLY, e.g. the harness's shoe): opened
+     * with "PLY 열기" before any photo, drawn by vAi, turned with the mouse; a view after the
+     * first is only a new camera (no session built). Shots 36 (first view) and 37 (turned).
+     */
+    @Test
+    fun realObjectInTheViewer() = runDesktopComposeUiTest(1280, 820) {
+        val ply = System.getProperty("vai.splatPly")?.takeIf { it.isNotBlank() }
+        assumeTrue("-Pvai.splatPly=PLY", ply != null)
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val o = Object3dViewModel(ScriptedObjectTo3d(ply!!), NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs")), ui, worker, Dispatchers.IO)
+        setContent { App(state(o), FakePlatform(file = ply)) }
+        waitForIdle()
+        onNodeWithTag("obj3d_open_ply").performClick()
+        waitUntil(timeoutMillis = 60_000) { o.viewerError != null || (o.viewerOpen && o.frame != null && o.frame!!.width >= 512) }
+        assertEquals(null, o.viewerError)
+        Thread.sleep(300); waitForIdle()
+        assertEquals(OrbitCamera.SAM3D_DISTANCE, o.camera!!.currentDistance, 1e-3f, "SAM 3D framing")
+        println("real ply: ${o.bounds?.count} Gaussians, first frame ${o.frame!!.width}x${o.frame!!.height} ${o.frame!!.ms} ms")
+        shot("36_real_object_viewer")
+
+        // Turn it about 135 degrees with the mouse (yaw: 180 degrees per view height of drag).
+        val built = (o.scene as NativeSplatRenderer.Stats).stats()[1]
+        onNodeWithTag("obj3d_canvas").performMouseInput {
+            val step = height * 135f / 180f / 6f
+            moveTo(center); press()
+            for (i in 1..6) moveTo(center + Offset(-step * i, 0f))
+            release()
+        }
+        waitUntil(timeoutMillis = 30_000) { o.frame != null && !o.dragging && o.frame!!.width >= 512 }
+        Thread.sleep(300); waitForIdle()
+        val st = (o.scene as NativeSplatRenderer.Stats).stats()
+        println("real ply: turned to yaw ${o.camera!!.yawDeg}, frames ${o.frames}, last ${o.frame!!.ms} ms, " +
+            "sessions built ${st[1]} (was $built), gpu ${st[4]} ms, host ${st[5]} ms")
+        assertTrue(st[1] - built <= 1.0, "dragging rebuilt per frame: ${st[1] - built}")   // at most the half-size one
+        shot("37_real_object_viewer_turned")
+    }
 
     @Test
     fun cardJobAndViewer() = runDesktopComposeUiTest(1280, 820) {

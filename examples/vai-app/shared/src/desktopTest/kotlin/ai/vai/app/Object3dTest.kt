@@ -97,6 +97,11 @@ class Object3dTest {
         assertTrue(above < 50f, "z up is image up")
         assertTrue(c.eye()[0] > 1f + c.currentDistance * 0.9f, "the eye is on +x")
         assertEquals(m[16], m[17]); assertEquals(0.5f * 100 / kotlin.math.tan(Math.toRadians(20.0)).toFloat(), m[16], 0.01f)
+        // A SAM 3D object (the shoe's box): about the origin, 2.0 away, like the reference renders.
+        val shoe = OrbitCamera.framing(SplatBounds(609568, floatArrayOf(-0.25f, -0.5f, -0.3f), floatArrayOf(0.25f, 0.5f, 0.3f),
+            floatArrayOf(0f, 0f, 0f), 0.63f))
+        assertEquals(OrbitCamera.SAM3D_DISTANCE, shoe.currentDistance, 1e-4f)
+        assertTrue(shoe.center.all { it == 0f })
 
         // Drag: yaw by half a turn per view height; pitch stays off the poles.
         val turned = c.drag(50f, 0f, 100f)

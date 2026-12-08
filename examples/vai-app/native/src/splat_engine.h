@@ -40,7 +40,10 @@ public:
     // width x height ARGB (0xAARRGGBB, opaque) for camera[20] on bg.
     virtual std::vector<uint32_t> render(const std::array<float, 20>& camera, uint32_t width, uint32_t height,
                                          SplatBackground bg) = 0;
-    double lastMs = 0;   // the last render (GPU wait included), ms
+    double lastMs = 0;   // the last view: gpuMs + hostMs (a session build not included), ms
+    double gpuMs = 0;    // the renderer's run and the image's download
+    double hostMs = 0;   // the blend on the background
+    double buildMs = 0;  // a session built for the last view (a new size, more pairs), else 0
     uint32_t rebuilds = 0;   // sessions built (size changes, capacity growth)
     uint32_t capacity = 0;   // tile pairs the session holds (0: the renderer's default)
     uint32_t pairs = 0;      // tile pairs the last view needed

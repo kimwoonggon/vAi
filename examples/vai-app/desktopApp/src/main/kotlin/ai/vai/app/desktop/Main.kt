@@ -6,6 +6,7 @@
                (the Swing EDT); vAi work runs on the engine thread.
 
     ./gradlew :desktopApp:run [-Pvai.args="--tab LLM --lang EN --dark"]
+    3D: --ply FILE opens the 3D viewer on a 3DGS PLY (e.g. a SAM 3D Objects result)
     QA: --listen (the voice tab starts the microphone once the window is up),
         --play-file PATH (the voice tab transcribes the file at real-time pace),
         --qa-shots DIR [--qa-interval MS] (QaRecorder.kt)
@@ -58,6 +59,7 @@ fun main(cliArgs: Array<String>) {
                 }
             }
             androidx.compose.runtime.LaunchedEffect(Unit) {
+                arg("--ply")?.let { ply -> state.object3d?.openViewer(File(ply).absolutePath) }
                 arg("--qa-shots")?.let { dir ->
                     startQaRecorder(state, scope, File(dir), arg("--qa-interval")?.toLongOrNull() ?: 500L, dark)
                 }

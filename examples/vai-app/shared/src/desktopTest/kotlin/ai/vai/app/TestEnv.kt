@@ -66,8 +66,10 @@ class FakePlatform(
     var images: List<String> = emptyList(),
     var folder: String? = null,
     val export: String = File(TestEnv.resultDir, "exports").path,
+    var file: String? = null,
 ) : PlatformUi {
     override fun pickImages(multiple: Boolean) = images
+    override fun pickFile(title: String, extensions: Set<String>) = file
     override fun pickFolder() = folder
     override fun thumbnail(path: String, maxSide: Int): ImageBitmap? = runCatching {
         val s = VisionViewModel.downscale(DesktopVisionIo().loadImage(path), maxSide)

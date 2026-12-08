@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace vai_app {
 
@@ -53,20 +55,39 @@ public:
     {
         if (width == 0 || height == 0 || width > 4096 || height > 4096)
             throw std::invalid_argument("splat: image size " + std::to_string(width) + "x" + std::to_string(height));
-        const auto start = std::chrono::steady_clock::now();
-        if (!session_ || session_->width != width || session_->height != height)
+        using clock = std::chrono::steady_clock;
+        auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        buildMs = 0;
+        if (!use(width, height))
+        {
+            const auto b0 = clock::now();
             build(width, height, capacity_);
+            buildMs += ms(b0, clock::now());
+        }
+        // From here on a view is only a new camera input: the recorded commands replay.
+        auto start = clock::now();
         session_->render(camera);
         const uint32_t* stats = session_->stats.getData<uint32_t>();
-        if (stats[0] < stats[1])   // more tile pairs than it holds: larger, then again
+        // More tile pairs than it holds: larger, then again. The first session's automatic
+        // capacity (8 pairs a Gaussian) is far more than an object needs (about 2), and the
+        // sort's passes go over all of it: once, it shrinks to what this view needed.
+        const bool overflow = stats[0] < stats[1];
+        const bool oversized = capacity_ == 0 && uint64_t(stats[1]) * 2 < stats[2];
+        if (overflow || oversized)
         {
             capacity_ = uint32_t(std::min<uint64_t>(uint64_t(stats[1]) * 3 / 2, 0x3fffffffu));   // room for the next views too
+            const auto b0 = clock::now();
             build(width, height, capacity_);
+            buildMs += ms(b0, clock::now());
+            start = clock::now();
             session_->render(camera);
+            stats = session_->stats.getData<uint32_t>();
         }
-        pairs = session_->stats.getData<uint32_t>()[1];
-        capacity = session_->stats.getData<uint32_t>()[2];
+        pairs = stats[1];
+        capacity = stats[2];
         const float* rgba = session_->image.getData<float>();
+        gpuMs = ms(start, clock::now());
+        const auto h0 = clock::now();
         std::vector<uint32_t> out(size_t(width) * height);
         for (uint32_t y = 0; y < height; ++y)
             for (uint32_t x = 0; x < width; ++x)
@@ -88,7 +109,8 @@ public:
                 }
                 out[i] = px;
             }
-        lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        hostMs = ms(h0, clock::now());
+        lastMs = ms(start, clock::now());
         return out;
     }
 
@@ -97,11 +119,12 @@ private:
     {
         std::unique_ptr<splat::Net> net;
         vai::Tensor means, scales, quats, opacities, colors, camera, image, stats;
-        uint32_t width = 0, height = 0;
+        uint32_t width = 0, height = 0, capacity = 0;
 
         Session(const splat::Gaussians& g, uint32_t w, uint32_t h, uint32_t capacity)
         : width(w)
         , height(h)
+        , capacity(capacity)
         {
             const vai::NeuralNetConfig netCfg{ .wDefaultDtype = vai::Dtype::Fp32, .oDefaultDtype = vai::Dtype::Fp32 };
             // Drawn on black: the colour comes out premultiplied, the alpha is the coverage.
@@ -129,16 +152,37 @@ private:
         }
     };
 
+    // The viewer alternates sizes (half while dragging, full when it stops): a few sessions
+    // stay, each recorded once, so a view at any of them is only a new camera input.
+    static constexpr size_t kSessions = 3;
+
+    // Makes the session for w x h current (most recent first); false when there is none.
+    bool use(uint32_t w, uint32_t h)
+    {
+        for (size_t i = 0; i < sessions_.size(); ++i)
+            if (sessions_[i]->width == w && sessions_[i]->height == h)
+            {
+                std::rotate(sessions_.begin(), sessions_.begin() + i, sessions_.begin() + i + 1);
+                session_ = sessions_.front().get();
+                return session_->capacity >= capacity_;   // grown since: build it again
+            }
+        return false;
+    }
+
     void build(uint32_t w, uint32_t h, uint32_t capacity)
     {
-        session_.reset();
-        session_ = std::make_unique<Session>(g_, w, h, capacity);
+        std::erase_if(sessions_, [&](const auto& s) { return s->width == w && s->height == h; });
+        if (sessions_.size() >= kSessions)
+            sessions_.pop_back();   // the least recent
+        sessions_.insert(sessions_.begin(), std::make_unique<Session>(g_, w, h, capacity));
+        session_ = sessions_.front().get();
         ++rebuilds;
     }
 
     splat::Gaussians g_;
     SplatBounds bounds_;
-    std::unique_ptr<Session> session_;
+    std::vector<std::unique_ptr<Session>> sessions_;   // most recent first
+    Session* session_ = nullptr;
     uint32_t capacity_ = 0;
 };
 

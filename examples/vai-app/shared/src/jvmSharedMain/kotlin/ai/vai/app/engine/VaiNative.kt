@@ -132,7 +132,7 @@ object VaiNative {
     /** ARGB [height * width] for camera[20] (world-to-camera 4x4 row-major, OpenCV axes; fx, fy, cx, cy); background 0 white, 1 black, 2 checker. */
     external fun splatRender(handle: Long, camera: FloatArray, width: Int, height: Int, background: Int): IntArray
     external fun splatLastMs(handle: Long): Double
-    /** [last ms, sessions built, tile-pair capacity, pairs the last view needed]. */
+    /** [last ms, sessions built, tile-pair capacity, pairs the last view needed, gpu ms, host ms, build ms]. */
     external fun splatStats(handle: Long): DoubleArray
     external fun splatUnload(handle: Long)
 }
