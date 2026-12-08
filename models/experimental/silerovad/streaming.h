@@ -159,7 +159,7 @@ public:
 class VaiScorer : public FrameScorer
 {
     Net& net_;
-    vai::Tensor windows_, state_, prob_;
+    vai::Tensor windows_, batch_, state_, prob_;
 
     static vai::Tensor zeroState()
     {
@@ -182,12 +182,14 @@ public:
     }
 
     // N frames in one submission: windows [N * 576] -> probs [N]. The LSTM still
-    // steps through them in order, so the result equals N score() calls.
+    // steps through them in order, so the result equals N score() calls. The batch
+    // tensor is kept while N stays put, so a steady N replays the recorded commands.
     void scoreBatch(const float* windows, uint32_t count, float* probs)
     {
-        vai::Tensor batch({ count, 1, ModelConfig::windowSamples });
-        batch.setFloats(windows);
-        net_.forward(batch, state_, &prob_, &state_);
+        if (!batch_.validShape() || batch_.shape()[0] != count)
+            batch_ = vai::Tensor({ count, 1, ModelConfig::windowSamples });
+        batch_.setFloats(windows);
+        net_.forward(batch_, state_, &prob_, &state_);
         const std::vector<float> values = readAll(prob_);
         std::copy_n(values.begin(), count, probs);
     }
