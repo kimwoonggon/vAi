@@ -104,12 +104,10 @@ class Sam3dEndToEndTest {
             } else {
                 // The 3D tab with SAM 3.1: load it, find the object by text, Make 3D with its masks.
                 onNodeWithTag("tab_Object3d").performClick()
-                onNodeWithTag("obj3d_pick_Sam").performClick()
+                onNodeWithTag("obj3d_pick_Text").performClick()   // loads SAM 3.1 by itself
                 onNodeWithTag("obj3d_tab_open").performClick()
                 waitFor(120_000, "photo") { (o.photo != null && vm.preview != null) || o.photoError != null }
                 assertNull(o.photoError)
-                waitForIdle()
-                onNodeWithTag("vision_load").performClick()
                 waitFor(600_000, "SAM 3.1 load") { vm.modelLoaded }
                 waitForIdle()
                 onNodeWithTag("vision_prompt").performTextInput(prompt)

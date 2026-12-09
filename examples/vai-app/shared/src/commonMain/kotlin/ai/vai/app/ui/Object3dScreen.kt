@@ -20,6 +20,9 @@ import ai.vai.app.object3d.Obj3dStage
 import ai.vai.app.object3d.Object3dViewModel
 import ai.vai.app.object3d.SplatBackground
 import ai.vai.app.vision.VisionViewModel
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -132,7 +135,7 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
         if (maxWidth < 840.dp) {
             // A phone: the controls take the screen; the 3D object opens over them (back closes it).
             if (o.viewerOpen) Object3dViewer(o)
-            else Object3dControls(o, vision, Modifier.fillMaxSize())
+            else Object3dControls(o, vision, Modifier.fillMaxSize().verticalScroll(rememberScrollState()), compact = true)
         } else Row(Modifier.fillMaxSize()) {
             Object3dControls(o, vision, Modifier.width(500.dp).fillMaxHeight())
             androidx.compose.material3.VerticalDivider()
@@ -150,8 +153,9 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
 /** The tab's left side: how to pick the object, the photo, the job. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, modifier: Modifier) {
+private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, modifier: Modifier, compact: Boolean = false) {
     val platform = LocalPlatform.current
+    val jobScope = androidx.compose.runtime.rememberCoroutineScope()
     run {
         Column(modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -168,17 +172,16 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
             val photo = o.photo
-            val sam = o.pick == ai.vai.app.object3d.Pick3d.Sam
+            val sam = o.pick.usesSam
             val samMask = if (sam && vision.imagePath == photo?.path) vision.objectMask() else null
             val canMake = unavailable == null && !o.running && !o.opening &&
                 (if (sam) samMask != null && !vision.busy && !vision.clicking else o.photoMask() != null)
-            // How to pick the object: a dragged box, or SAM 3.1 by text or clicks.
+            // How to pick the object: SAM 3.1 by text or by clicks (as in the Vision tab), or a dragged box.
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().testTag("obj3d_pick")) {
                 ai.vai.app.object3d.Pick3d.entries.forEachIndexed { i, m ->
-                    SegmentedButton(selected = o.pick == m, onClick = {
-                        o.pick = m
-                        if (m == ai.vai.app.object3d.Pick3d.Sam) photo?.let { if (vision.imagePath != it.path) open3dPhoto(o, vision, it.path, photoToo = false) }
-                    }, enabled = !o.running, shape = SegmentedButtonDefaults.itemShape(i, ai.vai.app.object3d.Pick3d.entries.size),
+                    SegmentedButton(selected = o.pick == m, onClick = { choosePick(o, vision, m) },
+                        enabled = !o.running && (m != ai.vai.app.object3d.Pick3d.Click || !vision.modelLoaded || vision.supportsClicks),
+                        shape = SegmentedButtonDefaults.itemShape(i, ai.vai.app.object3d.Pick3d.entries.size),
                         modifier = Modifier.testTag("obj3d_pick_${m.name}")) { Text(tr("obj3d.pick.${m.name}"), maxLines = 1) }
                 }
             }
@@ -188,7 +191,10 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } } },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
                 Button(onClick = {
-                    if (sam) { val img = vision.image; if (img != null && samMask != null) o.start(img, samMask.bits) } else o.startPhoto()
+                    // SAM 3.1 goes first: its GPU memory and SAM 3D's together do not fit a phone (nor the emulator's
+                    // mappable memory). Its masks stay on the photo; picking again loads it again.
+                    if (sam) { val img = vision.image; val bits = samMask?.bits
+                        if (img != null && bits != null) jobScope.launch { vision.releaseModel(); o.start(img, bits) } } else o.startPhoto()
                 }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
@@ -201,8 +207,9 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 o.opening -> "obj3d.tab.opening"
                 o.running -> null
                 photo == null -> null
+                sam && vision.modelLoading -> "obj3d.tab.samLoading"
                 sam && !vision.modelLoaded -> "obj3d.tab.samLoad"
-                sam && samMask == null -> "obj3d.tab.samPick"
+                sam && samMask == null -> if (o.pick == ai.vai.app.object3d.Pick3d.Click) "obj3d.tab.clickPick" else "obj3d.tab.textPick"
                 sam -> "obj3d.tab.samReady"
                 photo.cutout != null -> "obj3d.tab.cutout"
                 o.box == null -> "obj3d.tab.dragBox"
@@ -219,9 +226,11 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             }
             o.photoError?.let { Text(tr("obj3d.tab.badPhoto", it), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_error")) }
-            if (sam && photo != null) SamPicker(vision, Modifier.weight(1f).fillMaxWidth())
-            else if (photo != null) PhotoWithBox(o, photo, Modifier.weight(1f).fillMaxWidth())
-            else Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
+            // A phone scrolls the controls: the photo gets a fixed height there.
+            val photoMod = if (compact) Modifier.fillMaxWidth().height(440.dp) else Modifier.weight(1f).fillMaxWidth()
+            if (sam && photo != null) SamPicker(vision, photoMod, showModes = false)
+            else if (photo != null) PhotoWithBox(o, photo, photoMod)
+            else Box(photoMod.background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
                 .testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
                 Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
             }
@@ -404,8 +413,17 @@ private fun fixed1(x: Double) = ((x * 10).roundToInt() / 10.0).toString()
 /** Opens a photo in the 3D tab; picking with SAM 3.1 opens it in SAM 3.1's photo too (one model, shared with the Vision tab). */
 fun open3dPhoto(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, path: String, photoToo: Boolean = true) {
     if (photoToo) o.openPhoto(path)
-    if (o.pick == ai.vai.app.object3d.Pick3d.Sam) {
+    if (o.pick.usesSam) {
         vision.mode = ai.vai.app.vision.VisionMode.Single
         vision.openImage(path)
     }
+}
+
+/** Text or Click: SAM 3.1 in that input mode, loaded now if it is not (and the 3D photo opened in it). */
+fun choosePick(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, m: ai.vai.app.object3d.Pick3d) {
+    o.pick = m
+    if (!m.usesSam) return
+    vision.changeInputMode(if (m == ai.vai.app.object3d.Pick3d.Click) ai.vai.app.vision.InputMode.Click else ai.vai.app.vision.InputMode.Text)
+    if (!vision.modelLoaded && !vision.modelLoading) vision.loadModel()
+    o.photo?.let { if (vision.imagePath != it.path) open3dPhoto(o, vision, it.path, photoToo = false) }
 }

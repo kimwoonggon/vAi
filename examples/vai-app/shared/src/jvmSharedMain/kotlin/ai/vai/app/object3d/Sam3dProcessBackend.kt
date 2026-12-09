@@ -56,7 +56,8 @@ class Sam3dProcessBackend(
                 process = p
                 if (cancelled) p.destroy()
                 p.outputStream.close()   // the vAi tools ask for a GPU on stdin when there are several
-                p.inputStream.bufferedReader().useLines { lines ->
+                // Cancel destroys the process: its closed output is a cancel, not a failure.
+                try { p.inputStream.bufferedReader().useLines { lines ->
                     for (line in lines) {
                         log.write(line); log.write("\n"); log.flush()
                         if (line.isNotBlank()) onLog(line.take(300))
@@ -68,7 +69,7 @@ class Sam3dProcessBackend(
                             null -> {}
                         }
                     }
-                }
+                } } catch (e: java.io.IOException) { if (cancelled) throw Obj3dCancelled() else throw e }
                 val code = p.waitFor()
                 process = null
                 if (cancelled) throw Obj3dCancelled()

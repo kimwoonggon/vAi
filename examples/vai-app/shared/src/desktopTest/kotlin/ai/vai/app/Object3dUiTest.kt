@@ -208,16 +208,13 @@ class Object3dUiTest {
         val s = state(o, seg)
         setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
         onNodeWithTag("tab_Object3d").performClick()
-        onNodeWithTag("obj3d_pick_Sam").performClick()
+        // Text: SAM 3.1 loads by itself, the photo opens in it.
+        onNodeWithTag("obj3d_pick_Text").performClick()
         onNodeWithTag("obj3d_tab_open").performClick()
-        waitUntil(timeoutMillis = 30_000) { o.photo != null && s.vision.preview != null }
+        waitUntil(timeoutMillis = 30_000) { o.photo != null && s.vision.preview != null && s.vision.modelLoaded }
         waitForIdle()
-        assertTrue(!s.vision.modelLoaded, "SAM 3.1 is not loaded by itself")
-        onNodeWithTag("obj3d_tab_step").assertTextContains("SAM 3.1", substring = true)
         onNodeWithTag("obj3d_tab_make").assertIsNotEnabled()
-        // Load it, then find the object by text.
-        onNodeWithTag("vision_load").performClick()
-        waitUntil(timeoutMillis = 30_000) { s.vision.modelLoaded }
+        onNodeWithTag("obj3d_tab_step").assertTextContains(ai.vai.app.i18n.Strings.get(ai.vai.app.i18n.Lang.KO, "obj3d.tab.textPick"))
         waitForIdle()
         onNodeWithTag("vision_prompt").performTextInput("dog")
         onNodeWithTag("vision_run").performClick()
@@ -226,7 +223,7 @@ class Object3dUiTest {
         shot("35_obj3d_tab_sam_text")
         onNodeWithTag("obj3d_tab_make").assertIsEnabled()
         // Clicks too.
-        onNodeWithTag("obj3d_sam_input_Click").performClick()
+        onNodeWithTag("obj3d_pick_Click").performClick()
         waitForIdle()
         onNodeWithTag("vision_canvas").performMouseInput { moveTo(center); press(); release() }
         waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.objectMask() != null }

@@ -331,4 +331,7 @@ class Object3dViewModel(
 }
 
 /** How the 3D tab picks the object on a photo. */
-enum class Pick3d { Box, Sam }
+/** How the 3D tab picks the object: SAM 3.1 by text or by clicks (as in the Vision tab), or a dragged box (no other model). */
+enum class Pick3d { Text, Click, Box;
+    val usesSam: Boolean get() = this != Box
+}

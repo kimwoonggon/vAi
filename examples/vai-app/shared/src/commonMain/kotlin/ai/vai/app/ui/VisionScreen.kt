@@ -483,7 +483,10 @@ private fun PromptRow(vm: VisionViewModel, batch: Boolean) {
     val hasPrompt = vm.prompt.isNotBlank() || (!batch && vm.supportsExemplars && vm.exemplars.isNotEmpty())
     val canRun = !vm.busy && hasPrompt && vm.backendUnavailable == null && vm.modelLoaded &&
         (if (batch) vm.batch.isNotEmpty() else vm.image != null)
-    val run = { if (batch) vm.runBatch(platform.exportDir()) else vm.run() }
+    // Running closes the keyboard (on a phone it hides the photo and the masks).
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    val run = { keyboard?.hide(); focus.clearFocus(); if (batch) vm.runBatch(platform.exportDir()) else vm.run() }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
             value = vm.prompt,
@@ -1321,7 +1324,7 @@ private fun EncodeStages(vm: VisionViewModel, modifier: Modifier = Modifier) {
 
 /** SAM 3.1 inside the 3D tab: its model line and Load, text or clicks, and the photo with its masks. */
 @Composable
-internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier) {
+internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier, showModes: Boolean = true) {
     // Loaded: one line (the photo needs the room); otherwise the card with Load.
     if (vm.modelLoaded && !vm.modelLoading) Row(verticalAlignment = Alignment.CenterVertically) {
         Text("SAM 3.1", style = MaterialTheme.typography.titleSmall); Spacer(Modifier.width(10.dp))
@@ -1330,7 +1333,7 @@ internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier) {
             modifier = Modifier.testTag("vision_card_unload")) { Text(tr("vision.model.unload")) }
     } else ModelCard(vm, null, title = "SAM 3.1")
     if (vm.modelLoaded && vm.preview != null) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        if (showModes) Row(verticalAlignment = Alignment.CenterVertically) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 InputMode.entries.forEachIndexed { i, m ->
                     SegmentedButton(
