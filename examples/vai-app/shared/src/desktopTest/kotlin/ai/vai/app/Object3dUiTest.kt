@@ -77,7 +77,9 @@ class ScriptedObjectTo3d(private val ply: String) : ObjectTo3d {
     override val unavailableReason: String? = null
     val gate = CountDownLatch(1)
     @Volatile var cancelled = false
+    @Volatile var started = false
     override fun run(rgbaPng: String, workDir: String, onProgress: (Obj3dProgress) -> Unit, onLog: (String) -> Unit): Obj3dResult {
+        started = true
         for (line in RECORDED_SAM3D_LOG.lines().take(11)) {
             onLog(line)
             Sam3dLog.parse(line)?.let { if (it is Sam3dLog.Progress) onProgress(it.progress) }
@@ -94,8 +96,8 @@ class Object3dUiTest {
     private val ui = TestEnv.uiScope("ui-3d")
     private val worker = TestEnv.workerDispatcher("engine-3d")
 
-    private fun state(o: Object3dViewModel) = AppState(
-        vision = VisionViewModel(StubSegmentationBackend(), DesktopVisionIo(), ui, worker),
+    private fun state(o: Object3dViewModel, seg: ai.vai.app.vision.SegmentationBackend = StubSegmentationBackend()) = AppState(
+        vision = VisionViewModel(seg, DesktopVisionIo(), ui, worker),
         vlm = ChatViewModel(Task.VLM, ScriptedProvider(reply = "", pieces = 1), ui, worker),
         llm = ChatViewModel(Task.LLM, ScriptedProvider(reply = "", pieces = 1), ui, worker),
         models = ModelsViewModel(FakeStore(), ui, Dispatchers.IO),
@@ -186,6 +188,61 @@ class Object3dUiTest {
         assertEquals(cut.width * cut.height / 4, m.count { it }, "the cutout's alpha is the object")
         waitForIdle()
         shot("34_obj3d_tab_cutout_running")
+        backend.gate.countDown()
+        waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
+        assertEquals(null, o.viewerError)
+    }
+
+    @Test
+    fun theTabPicksWithSam31ByTextAndClick() = runDesktopComposeUiTest(1280, 900) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-sam.ply").apply { parentFile.mkdirs() }
+        SyntheticCloud(n = 2000).writePly(ply)
+        val backend = ScriptedObjectTo3d(ply.path)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-sam").apply { deleteRecursively() }), ui, worker, Dispatchers.IO)
+        val seg = object : ai.vai.app.vision.SegmentationBackend by StubSegmentationBackend() {
+            @Volatile var on = false
+            override val loaded get() = on
+            override fun load(fp16: Boolean, onProgress: (String) -> Unit) { on = true }
+        }
+        val s = state(o, seg)
+        setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+        onNodeWithTag("tab_Object3d").performClick()
+        onNodeWithTag("obj3d_pick_Sam").performClick()
+        onNodeWithTag("obj3d_tab_open").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.photo != null && s.vision.preview != null }
+        waitForIdle()
+        assertTrue(!s.vision.modelLoaded, "SAM 3.1 is not loaded by itself")
+        onNodeWithTag("obj3d_tab_step").assertTextContains("SAM 3.1", substring = true)
+        onNodeWithTag("obj3d_tab_make").assertIsNotEnabled()
+        // Load it, then find the object by text.
+        onNodeWithTag("vision_load").performClick()
+        waitUntil(timeoutMillis = 30_000) { s.vision.modelLoaded }
+        waitForIdle()
+        onNodeWithTag("vision_prompt").performTextInput("dog")
+        onNodeWithTag("vision_run").performClick()
+        waitUntil(timeoutMillis = 30_000) { !s.vision.busy && s.vision.objectMask() != null }
+        waitForIdle()
+        shot("35_obj3d_tab_sam_text")
+        onNodeWithTag("obj3d_tab_make").assertIsEnabled()
+        // Clicks too.
+        onNodeWithTag("obj3d_sam_input_Click").performClick()
+        waitForIdle()
+        onNodeWithTag("vision_canvas").performMouseInput { moveTo(center); press(); release() }
+        waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.objectMask() != null }
+        waitForIdle()
+        shot("35b_obj3d_tab_sam_click")
+        val mask = s.vision.objectMask()!!
+        onNodeWithTag("obj3d_tab_make").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.running }
+        // The job got SAM 3.1's mask as the photo's alpha.
+        val jobs = File(TestEnv.resultDir, "sam3d-jobs-sam")
+        waitUntil(timeoutMillis = 30_000) { jobs.walkTopDown().any { it.name == "input.png" } && backend.started }
+        val png = javax.imageio.ImageIO.read(jobs.walkTopDown().first { it.name == "input.png" })
+        assertEquals(mask.width, png.width)
+        var same = 0
+        for (i in mask.bits.indices) if (((png.getRGB(i % mask.width, i / mask.width) ushr 24) >= 128) == mask.bits[i]) same++
+        assertEquals(mask.bits.size, same, "the alpha is SAM 3.1's mask")
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)

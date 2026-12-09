@@ -1266,9 +1266,9 @@ private fun fixed1s(x: Double) = (kotlin.math.round(x * 10) / 10).toString()
 
 /** The model's state, with Load / Unload and the Models tab (the tab never loads by itself). */
 @Composable
-private fun ModelCard(vm: VisionViewModel, onOpenModels: (() -> Unit)?) {
+private fun ModelCard(vm: VisionViewModel, onOpenModels: (() -> Unit)?, title: String? = null) {
     VCard(Modifier.testTag("vision_model_card")) {
-        Text(tr("vision.model.title"), style = MaterialTheme.typography.titleMedium)
+        Text(title ?: tr("vision.model.title"), style = MaterialTheme.typography.titleMedium)
         ModelStateLine(vm)
         if (vm.modelLoading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp))
         else if (!vm.modelLoaded) Text(tr("vision.model.hint"), style = MaterialTheme.typography.bodySmall,
@@ -1317,4 +1317,34 @@ private fun EncodeStages(vm: VisionViewModel, modifier: Modifier = Modifier) {
         }
         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
     }
+}
+
+/** SAM 3.1 inside the 3D tab: its model line and Load, text or clicks, and the photo with its masks. */
+@Composable
+internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier) {
+    // Loaded: one line (the photo needs the room); otherwise the card with Load.
+    if (vm.modelLoaded && !vm.modelLoading) Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("SAM 3.1", style = MaterialTheme.typography.titleSmall); Spacer(Modifier.width(10.dp))
+        Box(Modifier.weight(1f)) { ModelStateLine(vm) }
+        TextButton(onClick = { vm.unloadModel() }, enabled = !vm.busy && !vm.clicking,
+            modifier = Modifier.testTag("vision_card_unload")) { Text(tr("vision.model.unload")) }
+    } else ModelCard(vm, null, title = "SAM 3.1")
+    if (vm.modelLoaded && vm.preview != null) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                InputMode.entries.forEachIndexed { i, m ->
+                    SegmentedButton(
+                        selected = vm.inputMode == m,
+                        onClick = { vm.changeInputMode(m) },
+                        enabled = m == InputMode.Text || vm.supportsClicks,
+                        shape = SegmentedButtonDefaults.itemShape(i, InputMode.entries.size),
+                        modifier = Modifier.testTag("obj3d_sam_input_${m.name}"),
+                    ) { Text(tr(if (m == InputMode.Text) "vision.input.text" else "vision.input.click"), maxLines = 1) }
+                }
+            }
+        }
+        ToolRow(vm, compact = false)
+        StatusRow(vm)
+    }
+    Box(photoModifier.testTag("obj3d_sam_photo")) { if (vm.preview != null) OverlayView(vm) }
 }

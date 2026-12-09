@@ -69,6 +69,8 @@ class Object3dViewModel(
     /** The photo shown in the 3D tab. */
     var photo by mutableStateOf<Photo3d?>(null)
         private set
+    /** How the object is picked on a photo: a dragged box (no other model) or SAM 3.1 (text / clicks). */
+    var pick by mutableStateOf(Pick3d.Box)
     /** The object as a box (image pixels), dragged on a photo without a cutout. */
     var box by mutableStateOf<ai.vai.app.vision.Box?>(null)
     /** Why the last photo could not be opened. */
@@ -326,3 +328,6 @@ class Object3dViewModel(
         const val MAX_SIDE = 1024
     }
 }
+
+/** How the 3D tab picks the object on a photo. */
+enum class Pick3d { Box, Sam }

@@ -127,10 +127,10 @@ fun clock(seconds: Double): String {
  * the object, then "3D로 만들기". The viewer opens when the job is done.
  */
 @Composable
-fun Object3dTab(o: Object3dViewModel) {
+fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel) {
     val platform = LocalPlatform.current
     Row(Modifier.fillMaxSize()) {
-        Column(Modifier.width(460.dp).fillMaxHeight().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.width(500.dp).fillMaxHeight().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
@@ -145,12 +145,27 @@ fun Object3dTab(o: Object3dViewModel) {
             if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
             val photo = o.photo
-            val canMake = unavailable == null && !o.running && !o.opening && o.photoMask() != null
+            val sam = o.pick == ai.vai.app.object3d.Pick3d.Sam
+            val samMask = if (sam && vision.imagePath == photo?.path) vision.objectMask() else null
+            val canMake = unavailable == null && !o.running && !o.opening &&
+                (if (sam) samMask != null && !vision.busy && !vision.clicking else o.photoMask() != null)
+            // How to pick the object: a dragged box, or SAM 3.1 by text or clicks.
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().testTag("obj3d_pick")) {
+                ai.vai.app.object3d.Pick3d.entries.forEachIndexed { i, m ->
+                    SegmentedButton(selected = o.pick == m, onClick = {
+                        o.pick = m
+                        if (m == ai.vai.app.object3d.Pick3d.Sam) photo?.let { if (vision.imagePath != it.path) open3dPhoto(o, vision, it.path, photoToo = false) }
+                    }, enabled = !o.running, shape = SegmentedButtonDefaults.itemShape(i, ai.vai.app.object3d.Pick3d.entries.size),
+                        modifier = Modifier.testTag("obj3d_pick_${m.name}")) { Text(tr("obj3d.pick.${m.name}"), maxLines = 1) }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 // The picker straight from the click: a modal file dialog inside a coroutine breaks Compose's dispatcher.
-                OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { o.openPhoto(it) } } },
+                OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } } },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
-                Button(onClick = { o.startPhoto() }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
+                Button(onClick = {
+                    if (sam) { val img = vision.image; if (img != null && samMask != null) o.start(img, samMask.bits) } else o.startPhoto()
+                }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
                 val pickTitle = tr("obj3d.openPly")
@@ -163,6 +178,9 @@ fun Object3dTab(o: Object3dViewModel) {
                 o.running -> null
                 photo == null -> null
                 photo.cutout != null -> "obj3d.tab.cutout"
+                sam && !vision.modelLoaded -> "obj3d.tab.samLoad"
+                sam && samMask == null -> "obj3d.tab.samPick"
+                sam -> "obj3d.tab.samReady"
                 o.box == null -> "obj3d.tab.dragBox"
                 else -> "obj3d.tab.boxReady"
             }
@@ -177,7 +195,8 @@ fun Object3dTab(o: Object3dViewModel) {
             }
             o.photoError?.let { Text(tr("obj3d.tab.badPhoto", it), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_error")) }
-            if (photo != null) PhotoWithBox(o, photo, Modifier.weight(1f).fillMaxWidth())
+            if (sam && photo != null) SamPicker(vision, Modifier.weight(1f).fillMaxWidth())
+            else if (photo != null) PhotoWithBox(o, photo, Modifier.weight(1f).fillMaxWidth())
             else Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
                 .testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
                 Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
@@ -362,3 +381,12 @@ private fun SplatView(o: Object3dViewModel, modifier: Modifier) {
 }
 
 private fun fixed1(x: Double) = ((x * 10).roundToInt() / 10.0).toString()
+
+/** Opens a photo in the 3D tab; picking with SAM 3.1 opens it in SAM 3.1's photo too (one model, shared with the Vision tab). */
+fun open3dPhoto(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, path: String, photoToo: Boolean = true) {
+    if (photoToo) o.openPhoto(path)
+    if (o.pick == ai.vai.app.object3d.Pick3d.Sam) {
+        vision.mode = ai.vai.app.vision.VisionMode.Single
+        vision.openImage(path)
+    }
+}
