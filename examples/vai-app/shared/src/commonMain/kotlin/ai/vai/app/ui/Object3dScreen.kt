@@ -22,7 +22,6 @@ import ai.vai.app.object3d.SplatBackground
 import ai.vai.app.vision.VisionViewModel
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -223,21 +222,26 @@ private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3
             Triple(sc, (size.width - img.width * sc) / 2f, (size.height - img.height * sc) / 2f)
         }
     }
-    var dragFrom by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
     fun toImage(p: androidx.compose.ui.geometry.Offset): androidx.compose.ui.geometry.Offset? = fit?.let { (sc, ox, oy) ->
         androidx.compose.ui.geometry.Offset(((p.x - ox) / sc).coerceIn(0f, img.width.toFloat()), ((p.y - oy) / sc).coerceIn(0f, img.height.toFloat()))
     }
     Box(modifier.onSizeChanged { size = it }.testTag("obj3d_tab_photo")
         .pointerInput(photo, o.running) {
             if (photo.cutout != null || o.running) return@pointerInput
-            detectDragGestures(
-                onDragStart = { p -> dragFrom = toImage(p) },
-                onDrag = { change, _ ->
-                    val a = dragFrom; val b = toImage(change.position)
-                    if (a != null && b != null) o.box = ai.vai.app.vision.Box(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y))
-                },
-                onDragEnd = { dragFrom = null },
-            )
+            // From the press itself (detectDragGestures starts after the touch slop, so the box began late).
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val from = toImage(down.position) ?: return@awaitEachGesture
+                while (true) {
+                    val ev = awaitPointerEvent()
+                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                    val to = toImage(ch.position)
+                    if (to != null && (kotlin.math.abs(to.x - from.x) > 1f || kotlin.math.abs(to.y - from.y) > 1f))
+                        o.box = ai.vai.app.vision.Box(minOf(from.x, to.x), minOf(from.y, to.y), maxOf(from.x, to.x), maxOf(from.y, to.y))
+                    ch.consume()
+                    if (!ch.pressed) break
+                }
+            }
         }) {
         Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         val b = o.box
