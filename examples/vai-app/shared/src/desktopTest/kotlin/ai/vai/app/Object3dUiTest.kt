@@ -165,6 +165,32 @@ class Object3dUiTest {
     }
 
     @Test
+    fun theTabMakesAnObjectFromAPhoto() = runDesktopComposeUiTest(1280, 820) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-tab.ply").apply { parentFile.mkdirs() }
+        SyntheticCloud(n = 2000).writePly(ply)
+        val backend = ScriptedObjectTo3d(ply.path)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-tab")), ui, worker, Dispatchers.IO)
+        val s = state(o)
+        val vm = s.vision
+        setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+
+        onNodeWithTag("tab_Object3d").performClick()
+        waitForIdle()
+        onNodeWithTag("obj3d_tab_title").assertTextContains("SAM 3D Objects")
+        shot("33_obj3d_tab_empty")
+        onNodeWithTag("obj3d_tab_open").performClick()
+        waitUntil(timeoutMillis = 120_000) { o.running || vm.error != null }
+        assertEquals(null, vm.error)
+        waitForIdle()
+        onNodeWithTag("obj3d_tab_photo").assertIsDisplayed()
+        shot("34_obj3d_tab_running")
+        backend.gate.countDown()
+        waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
+        assertEquals(null, o.viewerError)
+    }
+
+    @Test
     fun cardJobAndViewer() = runDesktopComposeUiTest(1280, 820) {
         assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
         val ply = File(TestEnv.resultDir, "synthetic-3d.ply").apply { parentFile.mkdirs() }

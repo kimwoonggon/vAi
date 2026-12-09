@@ -64,6 +64,9 @@ class Object3dViewModel(
 
     val running get() = phase == Phase.Running
 
+    /** A photo was dropped on the 3D tab: the tab starts on it once it is open. */
+    var pendingDrop by mutableStateOf(false)
+
     /** The photo with [mask] (true: the object, image pixels) to a 3D object. */
     fun start(image: RgbImage, mask: BooleanArray): Job? {
         if (running) return null

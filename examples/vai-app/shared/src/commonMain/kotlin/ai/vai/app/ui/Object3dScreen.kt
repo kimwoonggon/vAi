@@ -101,26 +101,7 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
             // One press from a photo: no photo -> pick one; no object -> the one at the photo's centre.
             fun autoMake() = scope.launch {
                 auto = true; autoNote = null
-                try {
-                    if (vm.image == null) {
-                        val picked = kotlinx.coroutines.CompletableDeferred<String?>()
-                        platform.pickImagesAsync(false) { picked.complete(it.firstOrNull()) }
-                        val path = picked.await() ?: return@launch
-                        vm.openImage(path).join()
-                    }
-                    if (!vm.modelLoaded) vm.loadModel()?.join()
-                    val img = vm.image ?: return@launch
-                    if (vm.objectMask() == null) {
-                        vm.changeInputMode(InputMode.Click)
-                        vm.addPoint(img.width / 2f, img.height / 2f, positive = true)
-                        snapshotFlow { vm.clicking }.first { !it }
-                        // A centre point is ambiguous (part / object / whole): 3D wants the whole object, the largest mask.
-                        vm.clickResult?.let { r -> r.logits.indices.maxByOrNull { k -> r.logits[k].count { it > 0f } }?.let(vm::pickCandidate) }
-                    }
-                    val m = vm.objectMask()
-                    if (m == null) { autoNote = "obj3d.autoNoObject"; return@launch }
-                    o.start(img, m.bits)
-                } finally { auto = false }
+                try { autoNote = photoTo3d(o, vm, newPhoto = vm.image == null) { pickPhoto(platform) } } finally { auto = false }
             }
             when {
                 o.running -> Running(o)
@@ -205,6 +186,100 @@ fun clock(seconds: Double): String {
     val s = seconds.roundToInt().coerceAtLeast(0)
     val h = s / 3600; val m = (s / 60) % 60; val r = s % 60
     return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${r.toString().padStart(2, '0')}" else "$m:${r.toString().padStart(2, '0')}"
+}
+
+/** One photo from the platform's picker; null: none picked. */
+suspend fun pickPhoto(platform: PlatformUi): String? {
+    val picked = kotlinx.coroutines.CompletableDeferred<String?>()
+    platform.pickImagesAsync(false) { picked.complete(it.firstOrNull()) }
+    return picked.await()
+}
+
+/**
+ * Photo -> SAM 3D Objects in one go: [newPhoto] opens one from [pick]; with no object picked,
+ * the one at the photo's centre (SAM 3.1, the largest of its candidates: the whole object).
+ * Returns a string key to show when it could not start, else null.
+ */
+suspend fun photoTo3d(o: Object3dViewModel, vm: VisionViewModel, newPhoto: Boolean, pick: suspend () -> String?): String? {
+    if (newPhoto) {
+        val path = pick() ?: return null
+        vm.openImage(path).join()
+    }
+    if (!vm.modelLoaded) vm.loadModel()?.join()
+    val img = vm.image ?: return null
+    if (vm.objectMask() == null) {
+        if (!vm.modelLoaded) return "obj3d.autoNoModel"
+        vm.changeInputMode(InputMode.Click)
+        vm.addPoint(img.width / 2f, img.height / 2f, positive = true)
+        snapshotFlow { vm.clicking }.first { !it }
+        // A centre point is ambiguous (part / object / whole): 3D wants the whole object, the largest mask.
+        vm.clickResult?.let { r -> r.logits.indices.maxByOrNull { k -> r.logits[k].count { it > 0f } }?.let(vm::pickCandidate) }
+    }
+    val m = vm.objectMask() ?: return "obj3d.autoNoObject"
+    o.start(img, m.bits)
+    return null
+}
+
+/**
+ * The 3D tab: SAM 3D Objects on its own. Open a photo and it starts; the object is the one in
+ * the middle (found by SAM 3.1), shown on the photo; the viewer opens when it is done.
+ */
+@Composable
+fun Object3dTab(o: Object3dViewModel, vm: VisionViewModel) {
+    val platform = LocalPlatform.current
+    val scope = rememberCoroutineScope()
+    var auto by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun go(newPhoto: Boolean) = scope.launch {
+        auto = true; note = null
+        try { note = photoTo3d(o, vm, newPhoto) { pickPhoto(platform) } } finally { auto = false }
+    }
+    // A photo dropped on the window (AppState.onDrop) arrives with no object: start it.
+    LaunchedEffect(vm.imagePath) {
+        if (vm.image != null && vm.objectMask() == null && !o.running && !auto && o.pendingDrop) { o.pendingDrop = false; go(newPhoto = false) }
+    }
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Text("SAM 3D Objects", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.testTag("obj3d_tab_title"))
+            }
+            Text(tr("obj3d.tab.intro"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),
+                modifier = Modifier.background(Color(0x1AA63C00), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
+            val unavailable = o.backend.unavailableReason
+            if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { go(newPhoto = true) }, enabled = unavailable == null && !o.running && !auto && !vm.busy && !vm.clicking,
+                    modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
+                if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
+                    modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
+                val pickTitle = tr("obj3d.openPly")
+                TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } }) { Text(pickTitle) }
+            }
+            when {
+                auto -> Text(tr(if (vm.busy) "obj3d.tab.loading" else "obj3d.autoWorking"), style = MaterialTheme.typography.bodyMedium)
+                o.running -> Running(o)
+                o.phase == Object3dViewModel.Phase.Done -> o.result?.let { r ->
+                    Text(tr("obj3d.done", clock(o.elapsedSeconds ?: r.seconds), r.gaussians), style = MaterialTheme.typography.bodyMedium) }
+                o.phase == Object3dViewModel.Phase.Failed -> Text(tr("obj3d.failed", o.error ?: ""), color = MaterialTheme.colorScheme.error)
+                o.phase == Object3dViewModel.Phase.Cancelled -> Text(tr("obj3d.cancelled"))
+                else -> {}
+            }
+            note?.let { Text(tr(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+            vm.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error) }
+            // The photo with the object SAM 3D gets (the mask), as the Vision tab shows it.
+            val p = vm.preview
+            if (p != null) {
+                val bmp = remember(vm.overlay, p) { argbToImageBitmap(vm.overlay ?: p.argb, p.width, p.height) }
+                Image(bmp, null, Modifier.weight(1f).fillMaxWidth().testTag("obj3d_tab_photo"), contentScale = ContentScale.Fit)
+            } else Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center) { Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+        if (o.viewerOpen) Object3dViewer(o)
+    }
 }
 
 /** The viewer, over the whole Vision tab. */

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,7 +60,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 enum class Tab(val key: String, val icon: ImageVector) {
-    Vision("tab.vision", Icons.Outlined.ViewInAr),
+    Vision("tab.vision", Icons.Outlined.CenterFocusStrong),
+    Object3d("tab.obj3d", Icons.Outlined.ViewInAr),
     Vlm("tab.vlm", Icons.Outlined.Image),
     Llm("tab.llm", Icons.Outlined.ChatBubbleOutline),
     Asr("tab.asr", Icons.Outlined.Mic),
@@ -109,7 +111,7 @@ class AppState(
         current = t
         return true
     }
-    val tabs: List<Tab> get() = Tab.entries.filter { it != Tab.Asr || asr != null }
+    val tabs: List<Tab> get() = Tab.entries.filter { (it != Tab.Asr || asr != null) && (it != Tab.Object3d || object3d != null) }
     var lang by mutableStateOf(initialLang)
 
     init {
@@ -136,6 +138,7 @@ class AppState(
                 val dir = paths.firstOrNull(isDirectory)
                 if (dir != null) vision.openFolder(dir) else vision.openImage(paths.first())
             }
+            Tab.Object3d -> paths.firstOrNull { !isDirectory(it) }?.let { object3d?.pendingDrop = true; vision.mode = ai.vai.app.vision.VisionMode.Single; vision.openImage(it) }
             Tab.Vlm -> vlm.attach(paths.filterNot(isDirectory))
             Tab.Asr -> paths.firstOrNull { !isDirectory(it) }?.let { asr?.transcribeFile(it) }
             else -> {
@@ -182,6 +185,7 @@ private fun TabContent(state: AppState) {
         Tab.Vlm -> ChatScreen(state.vlm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
         Tab.Llm -> ChatScreen(state.llm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
         Tab.Asr -> state.asr?.let { a -> AsrScreen(a) { id -> state.models.selectModel(id); state.tab = Tab.Models } }
+        Tab.Object3d -> state.object3d?.let { Object3dTab(it, state.vision) }
         Tab.Models -> ModelsScreen(state.models)
         Tab.Diagnostics -> DiagnosticsScreen(state.diagnostics)
     }
