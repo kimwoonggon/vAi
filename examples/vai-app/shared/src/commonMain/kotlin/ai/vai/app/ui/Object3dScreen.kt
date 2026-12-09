@@ -128,9 +128,32 @@ fun clock(seconds: Double): String {
  */
 @Composable
 fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (maxWidth < 840.dp) {
+            // A phone: the controls take the screen; the 3D object opens over them (back closes it).
+            if (o.viewerOpen) Object3dViewer(o)
+            else Object3dControls(o, vision, Modifier.fillMaxSize())
+        } else Row(Modifier.fillMaxSize()) {
+            Object3dControls(o, vision, Modifier.width(500.dp).fillMaxHeight())
+            androidx.compose.material3.VerticalDivider()
+            // The 3D object, rendered by vAi right here when the job is done (or a saved PLY is opened).
+            if (o.viewerOpen) Object3dViewer(o, inline = true, modifier = Modifier.weight(1f).fillMaxHeight())
+            else Box(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainerLow).testTag("obj3d_tab_render_empty"),
+                contentAlignment = Alignment.Center) {
+                Text(tr(if (o.running) "obj3d.tab.renderSoon" else "obj3d.tab.renderHere"), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
+}
+
+/** The tab's left side: how to pick the object, the photo, the job. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, modifier: Modifier) {
     val platform = LocalPlatform.current
-    Row(Modifier.fillMaxSize()) {
-        Column(Modifier.width(500.dp).fillMaxHeight().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    run {
+        Column(modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
@@ -159,7 +182,8 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
                         modifier = Modifier.testTag("obj3d_pick_${m.name}")) { Text(tr("obj3d.pick.${m.name}"), maxLines = 1) }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically) {
                 // The picker straight from the click: a modal file dialog inside a coroutine breaks Compose's dispatcher.
                 OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } } },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
@@ -201,14 +225,6 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
                 .testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
                 Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
             }
-        }
-        androidx.compose.material3.VerticalDivider()
-        // The 3D object, rendered by vAi right here when the job is done (or a saved PLY is opened).
-        if (o.viewerOpen) Object3dViewer(o, inline = true, modifier = Modifier.weight(1f).fillMaxHeight())
-        else Box(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainerLow).testTag("obj3d_tab_render_empty"),
-            contentAlignment = Alignment.Center) {
-            Text(tr(if (o.running) "obj3d.tab.renderSoon" else "obj3d.tab.renderHere"), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.titleMedium)
         }
     }
 }
@@ -277,7 +293,7 @@ private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3
 }
 
 /** The viewer, over the whole Vision tab. */
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modifier = Modifier.fillMaxSize()) {
     val platform = LocalPlatform.current
@@ -296,6 +312,10 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
                         .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag("obj3d_info"))
                 }
+            }
+            // The background and the saves: beside the title on a wide window, wrapped under it on a phone.
+            androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 SingleChoiceSegmentedButtonRow(Modifier.testTag("obj3d_bg")) {
                     SplatBackground.entries.forEachIndexed { i, bg ->
                         SegmentedButton(selected = o.background == bg, onClick = { o.changeBackground(bg) },
@@ -303,7 +323,6 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
                             modifier = Modifier.testTag("obj3d_bg_$bg")) { Text(tr("obj3d.bg.$bg")) }
                     }
                 }
-                Spacer(Modifier.width(8.dp))
                 TextButton(onClick = {
                     platform.pickSavePath("object.ply")?.let { o.savePly(it) }
                 }, modifier = Modifier.testTag("obj3d_save_ply")) { Text(tr("obj3d.savePly")) }

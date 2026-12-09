@@ -73,6 +73,22 @@ for dir in "$BUILD"/vai/models/*/*/shaders; do
     cp -p "$dir"/*.spv "$STAGE/assets/shaders/models/$impl/$model/"
 done
 (cd "$STAGE/assets/shaders" && find . -name '*.spv' | sed 's#^\./##' | sort > ../shaders.txt)
+# SAM 3D Objects (optional): its two programs and their shaders from the SAM 3D port's Android
+# build, configured with -DVAI_SHADER_DIR=/data/data/$APP_ID/files/shaders-sam3d. Weights stay out.
+if [ -n "${SAM3D_ANDROID_BUILD:-}" ]; then
+    for prog in sam3d-preprocess-run sam3d-objects-run; do
+        [ -x "$SAM3D_ANDROID_BUILD/bin/$prog" ] || fail "missing $SAM3D_ANDROID_BUILD/bin/$prog"
+    done
+    grep -q "VAI_SHADER_DIR:PATH=/data/data/$APP_ID/files/shaders-sam3d" "$SAM3D_ANDROID_BUILD/CMakeCache.txt" \
+        || fail "$SAM3D_ANDROID_BUILD was not configured with VAI_SHADER_DIR=/data/data/$APP_ID/files/shaders-sam3d"
+    strip="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)"
+    "$strip" -o "$STAGE/jniLibs/arm64-v8a/libsam3d_preprocess_run.so" "$SAM3D_ANDROID_BUILD/bin/sam3d-preprocess-run"
+    "$strip" -o "$STAGE/jniLibs/arm64-v8a/libsam3d_objects_run.so" "$SAM3D_ANDROID_BUILD/bin/sam3d-objects-run"
+    mkdir -p "$STAGE/assets/shaders-sam3d"
+    cp -p "$SAM3D_ANDROID_BUILD"/shaders/*.spv "$STAGE/assets/shaders-sam3d/"
+    (cd "$STAGE/assets/shaders-sam3d" && find . -name '*.spv' | sed 's#^\./##' | sort > ../shaders-sam3d.txt)
+    echo "build_android.sh: staged SAM 3D ($(wc -l < "$STAGE/assets/shaders-sam3d.txt" | tr -d ' ') shaders)"
+fi
 # The sample photos the app puts into the gallery once (the repo's own data/images).
 mkdir -p "$STAGE/assets/samples"
 for img in dog.jpg cam_high.jpg cam_left_wrist.jpg cam_right_wrist.jpg; do cp -p "$ROOT/data/images/$img" "$STAGE/assets/samples/"; done

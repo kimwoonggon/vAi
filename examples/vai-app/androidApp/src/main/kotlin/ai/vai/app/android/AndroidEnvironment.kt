@@ -58,6 +58,22 @@ class AndroidEnvironment(private val context: Context) {
     val importDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "import/sam3")
     val exportDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "exports")
     val resultsDir = File(context.filesDir, "results")
+
+    /** SAM 3D Objects: its two programs ship in the APK (lib*.so), its shaders apart from libvai_app's
+     *  (the programs were built against the SAM 3D port), its FP16 weights in the app's external
+     *  files (adb push; never in the APK). */
+    val sam3dShaderDir = File(context.filesDir, "shaders-sam3d")
+    val sam3dDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "sam3d")
+    val object3dBackend by lazy {
+        val lib = File(context.applicationInfo.nativeLibraryDir)
+        ai.vai.app.object3d.Sam3dProcessBackend(
+            preprocess = File(lib, "libsam3d_preprocess_run.so"),
+            objects = File(lib, "libsam3d_objects_run.so"),
+            ckpt = File(sam3dDir, "ckpts/sam3d-objects"),
+            mogeCkpt = File(sam3dDir, "ckpts/moge-vitl"),
+            weightsHint = "adb push the FP16 weights to ${'$'}sam3dDir/ckpts/",
+        )
+    }
     val io = AndroidVisionIo()
 
     val store = FileModelStore(modelsDir, sam3 = Sam3Preparer(python = "", importFrom = null, importDir = { importDir }))
@@ -112,6 +128,8 @@ class AndroidEnvironment(private val context: Context) {
             }),
         monitor = ai.vai.app.monitor.ResourceMonitor(AndroidResourceProbe(context), Dispatchers.IO),
         residency = residency(scope),
+        object3d = ai.vai.app.object3d.Object3dViewModel(object3dBackend, ai.vai.app.object3d.NativeSplatRenderer,
+            ai.vai.app.object3d.AndroidObject3dIo(File(context.filesDir, "sam3d/jobs")), scope, engineDispatcher, Dispatchers.IO),
         initialTab = tab,
     ).also { s ->
         s.monitor?.let { it.start(scope); it.watch(s, scope) }
@@ -127,15 +145,22 @@ class AndroidEnvironment(private val context: Context) {
      * when this APK has not done so yet. libvai_app reads them from there (VAI_SHADER_DIR).
      */
     fun installShaders(): Int {
-        val stamp = File(shaderDir, ".installed")
+        val n = installAssets("shaders", shaderDir)
+        if (runCatching { context.assets.open("shaders-sam3d.txt").close() }.isSuccess) installAssets("shaders-sam3d", sam3dShaderDir)
+        return n
+    }
+
+    /** assets/<name> (listed in assets/<name>.txt) to [dir], once per APK. */
+    private fun installAssets(name: String, dir: File): Int {
+        val stamp = File(dir, ".installed")
         val version = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
         if (stamp.isFile && stamp.readText() == version) return -1
-        shaderDir.deleteRecursively()
-        val names = context.assets.open("shaders.txt").bufferedReader().readLines().filter { it.isNotBlank() }
-        for (name in names) {
-            val out = File(shaderDir, name)
+        dir.deleteRecursively()
+        val names = context.assets.open("$name.txt").bufferedReader().readLines().filter { it.isNotBlank() }
+        for (n in names) {
+            val out = File(dir, n)
             out.parentFile?.mkdirs()
-            context.assets.open("shaders/$name").use { input -> out.outputStream().use { input.copyTo(it) } }
+            context.assets.open("$name/$n").use { input -> out.outputStream().use { input.copyTo(it) } }
         }
         stamp.writeText(version)
         return names.size

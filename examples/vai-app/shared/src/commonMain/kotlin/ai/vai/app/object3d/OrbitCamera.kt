@@ -62,7 +62,8 @@ data class OrbitCamera(
             m[4 * r + 3] = -(row[0] * eye[0] + row[1] * eye[1] + row[2] * eye[2])
         }
         m[15] = 1f
-        val f = 0.5f * height / tan((fovYDeg / 2f).toRad())
+        // The field of view spans the shorter side, so the object fits a portrait phone too (landscape: unchanged).
+        val f = 0.5f * minOf(width, height) / tan((fovYDeg / 2f).toRad())
         m[16] = f; m[17] = f; m[18] = width / 2f; m[19] = height / 2f
         return m
     }
