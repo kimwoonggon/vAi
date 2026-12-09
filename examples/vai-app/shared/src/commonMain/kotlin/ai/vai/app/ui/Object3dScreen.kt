@@ -59,11 +59,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import ai.vai.app.vision.InputMode
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,15 +90,7 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                     .testTag("obj3d_backend_label"))
             val unavailable = o.backend.unavailableReason
             val hasMask = vm.shown.isNotEmpty()
-            val scope = rememberCoroutineScope()
             val platform = LocalPlatform.current
-            var auto by remember { mutableStateOf(false) }
-            var autoNote by remember { mutableStateOf<String?>(null) }
-            // One press from a photo: no photo -> pick one; no object -> the one at the photo's centre.
-            fun autoMake() = scope.launch {
-                auto = true; autoNote = null
-                try { autoNote = photoTo3d(o, vm, newPhoto = vm.image == null) { pickPhoto(platform) } } finally { auto = false }
-            }
             when {
                 o.running -> Running(o)
                 else -> {
@@ -114,9 +101,9 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(onClick = {
                             val img = vm.image; val m = vm.objectMask()
-                            if (img != null && m != null) o.start(img, m.bits) else autoMake()
-                        }, enabled = unavailable == null && !vm.busy && !vm.clicking && !auto, modifier = Modifier.testTag("obj3d_make")) {
-                            Text(tr(when { auto -> "obj3d.autoWorking"; vm.image == null -> "obj3d.makeFromPhoto"; else -> "obj3d.make" }))
+                            if (img != null && m != null) o.start(img, m.bits)
+                        }, enabled = hasMask && unavailable == null && !vm.busy && !vm.clicking, modifier = Modifier.testTag("obj3d_make")) {
+                            Text(tr("obj3d.make"))
                         }
                         if (o.result != null) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                             modifier = Modifier.testTag("obj3d_view")) { Text(tr("obj3d.view")) }
@@ -125,7 +112,6 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                         TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
                             modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
                     }
-                    autoNote?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                     when (o.phase) {
                         Object3dViewModel.Phase.Done -> o.result?.let { r ->
                             Text(tr("obj3d.done", clock(o.elapsedSeconds ?: r.seconds), r.gaussians), style = MaterialTheme.typography.bodySmall,
@@ -189,38 +175,6 @@ fun clock(seconds: Double): String {
     return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${r.toString().padStart(2, '0')}" else "$m:${r.toString().padStart(2, '0')}"
 }
 
-/** One photo from the platform's picker; null: none picked. */
-suspend fun pickPhoto(platform: PlatformUi): String? {
-    val picked = kotlinx.coroutines.CompletableDeferred<String?>()
-    platform.pickImagesAsync(false) { picked.complete(it.firstOrNull()) }
-    return picked.await()
-}
-
-/**
- * Photo -> SAM 3D Objects in one go: [newPhoto] opens one from [pick]; with no object picked,
- * the one at the photo's centre (SAM 3.1, the largest of its candidates: the whole object).
- * Returns a string key to show when it could not start, else null.
- */
-suspend fun photoTo3d(o: Object3dViewModel, vm: VisionViewModel, newPhoto: Boolean, pick: suspend () -> String?): String? {
-    if (newPhoto) {
-        val path = pick() ?: return null
-        vm.openImage(path).join()
-    }
-    if (!vm.modelLoaded) vm.loadModel()?.join()
-    val img = vm.image ?: return null
-    if (vm.objectMask() == null) {
-        if (!vm.modelLoaded) return "obj3d.autoNoModel"
-        vm.changeInputMode(InputMode.Click)
-        vm.addPoint(img.width / 2f, img.height / 2f, positive = true)
-        snapshotFlow { vm.clicking }.first { !it }
-        // A centre point is ambiguous (part / object / whole): 3D wants the whole object, the largest mask.
-        vm.clickResult?.let { r -> r.logits.indices.maxByOrNull { k -> r.logits[k].count { it > 0f } }?.let(vm::pickCandidate) }
-    }
-    val m = vm.objectMask() ?: return "obj3d.autoNoObject"
-    o.start(img, m.bits)
-    return null
-}
-
 /**
  * The 3D tab: SAM 3D Objects on its own, no other model. A cutout photo (transparent background:
  * macOS "Remove Background" / "Copy Subject") starts at once; a plain photo: drag a box around
@@ -229,7 +183,6 @@ suspend fun photoTo3d(o: Object3dViewModel, vm: VisionViewModel, newPhoto: Boole
 @Composable
 fun Object3dTab(o: Object3dViewModel) {
     val platform = LocalPlatform.current
-    val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -247,7 +200,8 @@ fun Object3dTab(o: Object3dViewModel) {
             val photo = o.photo
             val canMake = unavailable == null && !o.running && !o.opening && o.photoMask() != null
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { scope.launch { pickPhoto(platform)?.let { o.openPhoto(it) } } },
+                // The picker straight from the click: a modal file dialog inside a coroutine breaks Compose's dispatcher.
+                OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { o.openPhoto(it) } } },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
                 Button(onClick = { o.startPhoto() }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
