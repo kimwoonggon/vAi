@@ -2,8 +2,9 @@
   Written by   (contributor)
   Test         The whole desktop pipeline once, for real: the app's screen
                with SAM 3.1 on vAi (the installed model) finds the object by
-               text, "3D로 만들기" runs SAM 3D Objects (the interim PyTorch
-               CPU reference, tools/sam3d_reference_job.py, tens of minutes),
+               text, "3D로 만들기" runs SAM 3D Objects (on vAi via
+               sam3d-objects-run when built, else the PyTorch CPU reference;
+               -Pvai.sam3dBackend=reference forces the latter),
                and the viewer draws the result with vAi's splat renderer.
                Off unless asked:
 
@@ -64,7 +65,9 @@ class Sam3dEndToEndTest {
         val ui = TestEnv.uiScope("ui-e2e")
         val worker = TestEnv.workerDispatcher("engine-e2e")
         val store = FileModelStore(DesktopPaths.models)
-        val backend = ReferenceHarnessBackend(out)
+        // vAi (sam3d-objects-run) when built, unless -Pvai.sam3dBackend=reference.
+        val backend: ai.vai.app.object3d.ObjectTo3d = ai.vai.app.object3d.VaiSam3dBackend(out)
+            .takeIf { it.installed && System.getProperty("vai.sam3dBackend") != "reference" } ?: ReferenceHarnessBackend(out)
         assertNull(backend.unavailableReason)
         val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(out, "sam3d-jobs")), ui, worker, Dispatchers.IO)
         val s = AppState(

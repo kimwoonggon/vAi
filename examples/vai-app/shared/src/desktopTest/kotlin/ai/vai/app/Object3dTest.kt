@@ -267,4 +267,14 @@ class Object3dTest {
             assertEquals(ReferenceHarnessBackend.Schedule(25, false, 25), backend().schedule)
         } finally { home.deleteRecursively() }
     }
+
+    @Test fun vaiBackendReportsWhatIsMissing() {
+        val home = java.io.File(System.getProperty("java.io.tmpdir"), "vai-vaibk-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val b = ai.vai.app.object3d.VaiSam3dBackend(home) { k -> if (k == "VAI_SAM3D_RUN") "/nonexistent/bin/sam3d-objects-run" else null }
+            assertTrue(!b.installed)
+            assertTrue(b.unavailableReason!!.contains("sam3d-objects-run"))
+            assertEquals("obj3d.backend.vai", b.labelKey)
+        } finally { home.deleteRecursively() }
+    }
 }

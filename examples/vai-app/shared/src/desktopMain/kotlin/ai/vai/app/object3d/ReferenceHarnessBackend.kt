@@ -43,7 +43,7 @@ class ReferenceHarnessBackend(private val home: File, private val env: (String) 
         Properties().apply { File(home, "sam3d.properties").takeIf { it.isFile }?.reader()?.use { load(it) } }
     }
 
-    private fun setting(key: String): String? =
+    internal fun setting(key: String): String? =
         System.getProperty("vai.sam3d.$key")?.takeIf { it.isNotBlank() }
             ?: env("VAI_SAM3D_" + key.uppercase())?.takeIf { it.isNotBlank() }
             ?: props.getProperty(key)?.takeIf { it.isNotBlank() }
@@ -67,7 +67,7 @@ class ReferenceHarnessBackend(private val home: File, private val env: (String) 
     }
     val threads: Int get() = setting("threads")?.toIntOrNull() ?: (Runtime.getRuntime().availableProcessors() - 2).coerceAtLeast(2)
 
-    private fun findUp(rel: String): File? {
+    internal fun findUp(rel: String): File? {
         var dir: File? = File(System.getProperty("user.dir")).absoluteFile
         while (dir != null) {
             for (candidate in listOf(File(dir, rel), File(dir, "examples/vai-app/$rel"))) if (candidate.isFile) return candidate

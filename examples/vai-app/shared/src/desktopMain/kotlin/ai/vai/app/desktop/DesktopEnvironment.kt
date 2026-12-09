@@ -148,8 +148,9 @@ class DesktopEnvironment(
     val audio: ai.vai.app.asr.AudioInput = ai.vai.app.asr.DesktopAudioInput(),
     /** The resource monitor (the app turns it on; tests leave it off: its loop never ends). */
     val monitor: Boolean = false,
-    /** Photo + mask to 3D (interim: the PyTorch reference harness) and vAi's splat viewer. */
-    val object3dBackend: ai.vai.app.object3d.ObjectTo3d = ai.vai.app.object3d.ReferenceHarnessBackend(DesktopPaths.home),
+    /** Photo + mask to 3D (vAi when sam3d-objects-run is built, else the PyTorch reference) and vAi's splat viewer. */
+    val object3dBackend: ai.vai.app.object3d.ObjectTo3d = ai.vai.app.object3d.VaiSam3dBackend(DesktopPaths.home)
+        .let { if (it.installed) it else ai.vai.app.object3d.ReferenceHarnessBackend(DesktopPaths.home) },
     val splatRenderer: ai.vai.app.object3d.SplatRenderer = ai.vai.app.object3d.NativeSplatRenderer,
 ) {
     fun appState(tab: Tab = Tab.Vision): AppState = AppState(
