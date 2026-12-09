@@ -91,7 +91,7 @@ class Object3dViewModel(
         return BooleanArray(w * h) { i -> val x = i % w; val y = i / w; x in x0 until x1 && y in y0 until y1 }
     }
 
-    /** Opens a photo; a cutout starts the job at once. */
+    /** Opens a photo; a cutout starts the job at once (box picking). */
     fun openPhoto(path: String): Job = scope.launch {
         if (running) return@launch
         opening = true; photoError = null
@@ -99,7 +99,8 @@ class Object3dViewModel(
             val p = withContext(jobs) { io.loadPhoto(path) }
             photo = p; box = null
             phase = Phase.Idle; result = null; error = null
-            if (p.cutout != null) startPhoto()
+            // A cutout is the object already; picking with SAM 3.1 waits for its masks.
+            if (p.cutout != null && pick == Pick3d.Box) startPhoto()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

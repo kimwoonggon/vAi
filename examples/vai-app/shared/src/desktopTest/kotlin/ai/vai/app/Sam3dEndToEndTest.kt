@@ -82,6 +82,7 @@ class Sam3dEndToEndTest {
         val vm = s.vision
         runDesktopComposeUiTest(1280, 820, testTimeout = 150.minutes) {
             setContent { App(s, FakePlatform(images = listOf(image!!), export = out.path)) }
+            if (prompt == "box") {
                 // The 3D tab alone (no SAM 3.1): open the photo, drag a box over its middle 80 %, Make 3D.
                 onNodeWithTag("tab_Object3d").performClick()
                 onNodeWithTag("obj3d_tab_open").performClick()
@@ -100,6 +101,39 @@ class Sam3dEndToEndTest {
                 waitForIdle()
                 shot("40_e2e_segmented")
                 onNodeWithTag("obj3d_tab_make").performClick()
+            } else {
+                // The 3D tab with SAM 3.1: load it, find the object by text, Make 3D with its masks.
+                onNodeWithTag("tab_Object3d").performClick()
+                onNodeWithTag("obj3d_pick_Sam").performClick()
+                onNodeWithTag("obj3d_tab_open").performClick()
+                waitFor(120_000, "photo") { (o.photo != null && vm.preview != null) || o.photoError != null }
+                assertNull(o.photoError)
+                waitForIdle()
+                onNodeWithTag("vision_load").performClick()
+                waitFor(600_000, "SAM 3.1 load") { vm.modelLoaded }
+                waitForIdle()
+                onNodeWithTag("vision_prompt").performTextInput(prompt)
+                waitFor(300_000, "encode") { !vm.busy }
+                onNodeWithTag("vision_run").performClick()
+                waitFor(300_000, "segment") { !vm.busy && vm.objectMask() != null }
+                waitForIdle()
+                // The best mask only: the 3D object is one thing.
+                val best = vm.candidates.maxBy { it.score }
+                runOnIdle { vm.candidates.filter { it.id != best.id }.forEach { vm.toggle(it.id) } }
+                waitForIdle()
+                shot("40_e2e_segmented")
+                val samArea = vm.objectMask()!!.area
+                println("SAM 3.1 '$prompt': ${vm.candidates.size} masks, kept ${best.label} ${best.score}, $samArea px")
+                assertTrue(!o.running, "nothing started before Make")
+                onNodeWithTag("obj3d_tab_make").performClick()
+                // The job's alpha is SAM 3.1's mask.
+                waitFor(60_000, "job input") { File(out, "sam3d-jobs").walkTopDown().any { it.name == "input.png" && it.length() > 0 } }
+                Thread.sleep(500)
+                val png = javax.imageio.ImageIO.read(File(out, "sam3d-jobs").walkTopDown().first { it.name == "input.png" })
+                var alpha = 0
+                for (y in 0 until png.height) for (x in 0 until png.width) if ((png.getRGB(x, y) ushr 24) >= 128) alpha++
+                assertEquals(samArea, alpha, "the job's alpha is SAM 3.1's mask")
+            }
             val t0 = System.currentTimeMillis()
             var lastStage = ""
             var runningShot = false

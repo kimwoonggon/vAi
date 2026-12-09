@@ -177,10 +177,10 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
                 o.opening -> "obj3d.tab.opening"
                 o.running -> null
                 photo == null -> null
-                photo.cutout != null -> "obj3d.tab.cutout"
                 sam && !vision.modelLoaded -> "obj3d.tab.samLoad"
                 sam && samMask == null -> "obj3d.tab.samPick"
                 sam -> "obj3d.tab.samReady"
+                photo.cutout != null -> "obj3d.tab.cutout"
                 o.box == null -> "obj3d.tab.dragBox"
                 else -> "obj3d.tab.boxReady"
             }
