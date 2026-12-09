@@ -82,7 +82,6 @@ class Sam3dEndToEndTest {
         val vm = s.vision
         runDesktopComposeUiTest(1280, 820, testTimeout = 150.minutes) {
             setContent { App(s, FakePlatform(images = listOf(image!!), export = out.path)) }
-            if (prompt == "tab") {
                 // The 3D tab alone (no SAM 3.1): open the photo, drag a box over its middle 80 %, Make 3D.
                 onNodeWithTag("tab_Object3d").performClick()
                 onNodeWithTag("obj3d_tab_open").performClick()
@@ -101,23 +100,6 @@ class Sam3dEndToEndTest {
                 waitForIdle()
                 shot("40_e2e_segmented")
                 onNodeWithTag("obj3d_tab_make").performClick()
-            } else {
-            onNodeWithTag("vision_load").performClick()
-            waitFor(300_000, "SAM 3.1 loaded") { vm.modelLoaded && !vm.busy }
-            onNodeWithTag("vision_open").performClick()
-            waitFor(300_000, "encoded") { vm.image != null && !vm.busy }
-            onNodeWithTag("vision_prompt").performTextInput(prompt)
-            onNodeWithTag("vision_run").performClick()
-            waitFor(120_000, "segmented") { vm.result != null && !vm.busy }
-            assertTrue(vm.shown.isNotEmpty(), "SAM 3.1 found '$prompt'")
-            // Only the best instance: the object for SAM 3D.
-            val best = vm.shown.maxBy { it.instance.score }.instance.id
-            for (i in vm.shown.map { it.instance.id }) if (i != best) runOnIdle { vm.toggle(i) }
-            waitForIdle()
-            shot("40_e2e_segmented")
-
-            onNodeWithTag("obj3d_make").performClick()
-            }
             val t0 = System.currentTimeMillis()
             var lastStage = ""
             var runningShot = false

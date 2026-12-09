@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -73,60 +74,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
-
-/** "3D로 만들기" and its job, in the Vision panel. */
-@Composable
-fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
-    Surface(Modifier.fillMaxWidth().testTag("obj3d_card"), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.ViewInAr, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text(tr("obj3d.title"), style = MaterialTheme.typography.titleMedium)
-            }
-            // What runs, plainly: the interim backend is slow and not vAi yet.
-            Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),
-                modifier = Modifier.background(Color(0x1AA63C00), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp)
-                    .testTag("obj3d_backend_label"))
-            val unavailable = o.backend.unavailableReason
-            val hasMask = vm.shown.isNotEmpty()
-            val platform = LocalPlatform.current
-            when {
-                o.running -> Running(o)
-                else -> {
-                    if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("obj3d_unavailable"))
-                    else Text(tr(if (hasMask) "obj3d.uses" else "obj3d.needMask"), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(onClick = {
-                            val img = vm.image; val m = vm.objectMask()
-                            if (img != null && m != null) o.start(img, m.bits)
-                        }, enabled = hasMask && unavailable == null && !vm.busy && !vm.clicking, modifier = Modifier.testTag("obj3d_make")) {
-                            Text(tr("obj3d.make"))
-                        }
-                        if (o.result != null) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
-                            modifier = Modifier.testTag("obj3d_view")) { Text(tr("obj3d.view")) }
-                        // A PLY from before (a saved result, the reference harness's): straight into the viewer.
-                        val pickTitle = tr("obj3d.openPly")
-                        TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
-                            modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
-                    }
-                    when (o.phase) {
-                        Object3dViewModel.Phase.Done -> o.result?.let { r ->
-                            Text(tr("obj3d.done", clock(o.elapsedSeconds ?: r.seconds), r.gaussians), style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.testTag("obj3d_done"))
-                        }
-                        Object3dViewModel.Phase.Failed -> Text(tr("obj3d.failed", o.error ?: ""), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("obj3d_error"))
-                        Object3dViewModel.Phase.Cancelled -> Text(tr("obj3d.cancelled"), style = MaterialTheme.typography.bodySmall)
-                        else -> {}
-                    }
-                }
-            }
-        }
-    }
-}
 
 @Composable
 private fun Running(o: Object3dViewModel) {
@@ -183,13 +130,14 @@ fun clock(seconds: Double): String {
 @Composable
 fun Object3dTab(o: Object3dViewModel) {
     val platform = LocalPlatform.current
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Row(Modifier.fillMaxSize()) {
+        Column(Modifier.width(460.dp).fillMaxHeight().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
                 Text("SAM 3D Objects", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.testTag("obj3d_tab_title"))
-                Spacer(Modifier.width(12.dp))
+            }
+            Row {
                 Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),
                     modifier = Modifier.background(Color(0x1AA63C00), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
             }
@@ -207,7 +155,8 @@ fun Object3dTab(o: Object3dViewModel) {
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
                 val pickTitle = tr("obj3d.openPly")
-                TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } }) { Text(pickTitle) }
+                TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
+                    modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
             }
             // What to do next, in one line.
             val step = when {
@@ -235,7 +184,14 @@ fun Object3dTab(o: Object3dViewModel) {
                 Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
             }
         }
-        if (o.viewerOpen) Object3dViewer(o)
+        androidx.compose.material3.VerticalDivider()
+        // The 3D object, rendered by vAi right here when the job is done (or a saved PLY is opened).
+        if (o.viewerOpen) Object3dViewer(o, inline = true, modifier = Modifier.weight(1f).fillMaxHeight())
+        else Box(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainerLow).testTag("obj3d_tab_render_empty"),
+            contentAlignment = Alignment.Center) {
+            Text(tr(if (o.running) "obj3d.tab.renderSoon" else "obj3d.tab.renderHere"), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.titleMedium)
+        }
     }
 }
 
@@ -300,14 +256,14 @@ private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3
 /** The viewer, over the whole Vision tab. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-fun Object3dViewer(o: Object3dViewModel) {
+fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modifier = Modifier.fillMaxSize()) {
     val platform = LocalPlatform.current
     @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-    androidx.compose.ui.backhandler.BackHandler { o.closeViewer() }
-    Surface(Modifier.fillMaxSize().testTag("obj3d_viewer"), color = MaterialTheme.colorScheme.background) {
+    if (!inline) androidx.compose.ui.backhandler.BackHandler { o.closeViewer() }
+    Surface(modifier.testTag("obj3d_viewer"), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { o.closeViewer() }, modifier = Modifier.testTag("obj3d_close")) {
+                if (!inline) IconButton(onClick = { o.closeViewer() }, modifier = Modifier.testTag("obj3d_close")) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, tr("obj3d.viewer.close"))
                 }
                 Column(Modifier.weight(1f)) {

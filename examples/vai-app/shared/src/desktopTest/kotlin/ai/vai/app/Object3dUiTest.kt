@@ -117,6 +117,7 @@ class Object3dUiTest {
         val o = Object3dViewModel(ScriptedObjectTo3d(ply!!), NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs")), ui, worker, Dispatchers.IO)
         setContent { App(state(o), FakePlatform(file = ply)) }
         waitForIdle()
+        onNodeWithTag("tab_Object3d").performClick()
         onNodeWithTag("obj3d_open_ply").performClick()
         waitUntil(timeoutMillis = 60_000) { o.viewerError != null || (o.viewerOpen && o.frame != null && o.frame!!.width >= 512) }
         assertEquals(null, o.viewerError)
@@ -222,116 +223,6 @@ class Object3dUiTest {
     }
 
     @Test
-    fun cardJobAndViewer() = runDesktopComposeUiTest(1280, 820) {
-        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
-        val ply = File(TestEnv.resultDir, "synthetic-3d.ply").apply { parentFile.mkdirs() }
-        SyntheticCloud(n = 20000).writePly(ply)
-        val backend = ScriptedObjectTo3d(ply.path)
-        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs")), ui, worker, Dispatchers.IO)
-        val s = state(o)
-        val vm = s.vision
-        setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
-
-        // A photo without a mask: the card says to pick an object first.
-        onNodeWithTag("vision_open").performClick()
-        waitFor(what = "image") { vm.preview != null && !vm.busy }
-        waitForIdle()
-        onNodeWithTag("obj3d_backend_label").assertTextContains("임시: PyTorch CPU (느림) · vAi 이식 중")
-        onNodeWithTag("obj3d_make").assertIsNotEnabled()
-        onNodeWithTag("vision_prompt").performTextInput("dog")
-        onNodeWithTag("vision_run").performClick()
-        waitFor(what = "result") { vm.result != null && !vm.busy }
-        waitForIdle()
-        onNodeWithTag("obj3d_make").assertIsEnabled()
-        shot("30_obj3d_card")
-
-        // The job: stage, step, elapsed time, Cancel.
-        onNodeWithTag("obj3d_make").performClick()
-        waitFor(what = "texture") { o.progress?.stage == ai.vai.app.object3d.Obj3dStage.Texture }
-        waitForIdle()
-        onNodeWithTag("obj3d_stage").assertTextContains("텍스처 1/2")
-        onNodeWithTag("obj3d_cancel").assertIsDisplayed()
-        shot("31_obj3d_running")
-        val input = File(TestEnv.resultDir, "sam3d-jobs").walkTopDown().first { it.name == "input.png" }
-        val png = ImageIO.read(input)
-        assertEquals(vm.image!!.width, png.width)
-        assertTrue(png.colorModel.hasAlpha(), "the mask is the alpha")
-
-        // Done: the viewer opens on the cloud, drawn by vAi.
-        backend.gate.countDown()
-        waitUntil(timeoutMillis = 30_000) { o.viewerError != null || (o.viewerOpen && o.frame != null) }
-        assertEquals(null, o.viewerError)
-        waitUntil(timeoutMillis = 30_000) { o.frame!!.width >= 512 }
-        waitForIdle()
-        onNodeWithTag("obj3d_viewer").assertIsDisplayed()
-        onNodeWithTag("obj3d_info").assertTextContains("Gaussian 20000개", substring = true)
-        shot("32_obj3d_viewer")
-
-        val cam0 = o.camera!!
-        onNodeWithTag("obj3d_canvas").performMouseInput {
-            moveTo(center); press(); moveTo(center + Offset(120f, 40f)); moveTo(center + Offset(240f, 60f)); release()
-        }
-        waitForIdle()
-        assertNotEquals(cam0.yawDeg, o.camera!!.yawDeg, "drag orbits")
-        assertTrue(o.camera!!.pitchDeg > cam0.pitchDeg)
-        onNodeWithTag("obj3d_canvas").performMouseInput { scroll(-3f) }
-        waitForIdle()
-        assertTrue(o.camera!!.currentDistance < cam0.currentDistance, "wheel up: nearer")
-        onNodeWithTag("obj3d_bg_Checker").performClick()
-        waitUntil(timeoutMillis = 30_000) { o.frame != null && !o.dragging && o.background == SplatBackground.Checker }
-        Thread.sleep(300); waitForIdle()
-        waitForIdle()
-        shot("33_obj3d_viewer_turned_checker")
-        onNodeWithTag("obj3d_canvas").performMouseInput { doubleClick(center) }
-        waitForIdle()
-        assertEquals(cam0, o.camera, "double-click: the first view")
-        onNodeWithTag("obj3d_close").performClick()
-        waitForIdle()
-        assertTrue(!o.viewerOpen)
-        onNodeWithTag("obj3d_done").assertExists()
-        onNodeWithTag("obj3d_view").assertExists()
-    }
-
-    /** A fake vai-camera: ready, gradient frames, and a shot written where asked. */
-    private class FakeHelper(val status: String) {
-        val toApp = PipedOutputStream(); val appReads = PipedInputStream(toApp, 1 shl 20)
-        val fromApp = PipedInputStream(1 shl 16); val appWrites = PipedOutputStream(fromApp)
-        @Volatile var running = true
-
-        fun frame(k: Int): ByteArray {
-            val img = BufferedImage(640, 360, BufferedImage.TYPE_INT_RGB)
-            for (y in 0 until 360) for (x in 0 until 640) img.setRGB(x, y, ((x + k * 8) and 255 shl 16) or ((y * 255 / 360) shl 8) or 160)
-            return ByteArrayOutputStream().also { ImageIO.write(img, "jpg", it) }.toByteArray()
-        }
-
-        fun endpoint(): DesktopCamera.Endpoint {
-            Thread {
-                runCatching {
-                    toApp.write(CameraMessages.encode('S', status.toByteArray())); toApp.flush()
-                    if (!status.startsWith("ready")) { toApp.close(); return@Thread }
-                    Thread {
-                        val r = fromApp.bufferedReader()
-                        while (running) {
-                            val line = r.readLine() ?: break
-                            if (line.startsWith("shot ")) {
-                                val path = line.removePrefix("shot ")
-                                File(path).writeBytes(frame(0))
-                                synchronized(toApp) { toApp.write(CameraMessages.encode('P', path.toByteArray())); toApp.flush() }
-                            }
-                        }
-                    }.apply { isDaemon = true; start() }
-                    var k = 0
-                    while (running && k < 40) {
-                        synchronized(toApp) { toApp.write(CameraMessages.encode('F', frame(k++))); toApp.flush() }
-                        Thread.sleep(30)
-                    }
-                }
-            }.apply { isDaemon = true; start() }
-            return DesktopCamera.Endpoint(appReads, appWrites) { running = false }
-        }
-    }
-
-    @Test
     fun cameraMessages() {
         val bytes = CameraMessages.encode('S', "ready 1920x1080".toByteArray()) + CameraMessages.encode('F', byteArrayOf(1, 2, 3))
         val input = java.io.DataInputStream(bytes.inputStream())
@@ -377,5 +268,43 @@ class Object3dUiTest {
         waitForIdle()
         onNodeWithTag("camera_denied").assertTextContains("시스템 설정", substring = true)
         shot("35_camera_denied")
+    }
+
+    private class FakeHelper(val status: String) {
+        val toApp = PipedOutputStream(); val appReads = PipedInputStream(toApp, 1 shl 20)
+        val fromApp = PipedInputStream(1 shl 16); val appWrites = PipedOutputStream(fromApp)
+        @Volatile var running = true
+
+        fun frame(k: Int): ByteArray {
+            val img = BufferedImage(640, 360, BufferedImage.TYPE_INT_RGB)
+            for (y in 0 until 360) for (x in 0 until 640) img.setRGB(x, y, ((x + k * 8) and 255 shl 16) or ((y * 255 / 360) shl 8) or 160)
+            return ByteArrayOutputStream().also { ImageIO.write(img, "jpg", it) }.toByteArray()
+        }
+
+        fun endpoint(): DesktopCamera.Endpoint {
+            Thread {
+                runCatching {
+                    toApp.write(CameraMessages.encode('S', status.toByteArray())); toApp.flush()
+                    if (!status.startsWith("ready")) { toApp.close(); return@Thread }
+                    Thread {
+                        val r = fromApp.bufferedReader()
+                        while (running) {
+                            val line = r.readLine() ?: break
+                            if (line.startsWith("shot ")) {
+                                val path = line.removePrefix("shot ")
+                                File(path).writeBytes(frame(0))
+                                synchronized(toApp) { toApp.write(CameraMessages.encode('P', path.toByteArray())); toApp.flush() }
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                    var k = 0
+                    while (running && k < 40) {
+                        synchronized(toApp) { toApp.write(CameraMessages.encode('F', frame(k++))); toApp.flush() }
+                        Thread.sleep(30)
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            return DesktopCamera.Endpoint(appReads, appWrites) { running = false }
+        }
     }
 }

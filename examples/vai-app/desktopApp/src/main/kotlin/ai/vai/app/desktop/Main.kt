@@ -75,7 +75,7 @@ fun main(cliArgs: Array<String>) {
                 }
             }
             androidx.compose.runtime.LaunchedEffect(Unit) {
-                arg("--ply")?.let { ply -> state.object3d?.openViewer(File(ply).absolutePath) }
+                arg("--ply")?.let { ply -> state.tab = Tab.Object3d; state.object3d?.openViewer(File(ply).absolutePath) }
                 arg("--qa-shots")?.let { dir ->
                     startQaRecorder(state, scope, File(dir), arg("--qa-interval")?.toLongOrNull() ?: 500L, dark)
                 }

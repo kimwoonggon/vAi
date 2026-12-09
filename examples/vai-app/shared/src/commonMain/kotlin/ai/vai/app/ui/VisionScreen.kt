@@ -177,11 +177,9 @@ fun VisionScreen(vm: VisionViewModel, onOpenModels: (() -> Unit)? = null) {
         if (snackbar.showSnackbar(message, action, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed)
             vm.noticeAction(notice)
     }
-    val object3d = LocalObject3d.current
     Box(Modifier.fillMaxSize()) {
         VisionContent(vm, onOpenModels, onPhotoSheet = { photoSheet = true }, onModelSheet = { modelSheet = true })
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp).testTag("vision_snackbar"))
-        if (object3d?.viewerOpen == true) Object3dViewer(object3d)
     }
     if (photoSheet) PhotoSheet(vm) { photoSheet = false }
     if (modelSheet) ModelSheet(vm, onOpenModels) { modelSheet = false }
@@ -1013,8 +1011,6 @@ private fun Panel(vm: VisionViewModel, onOpenModels: (() -> Unit)?, compact: Boo
         if (vm.inputMode == InputMode.Click) { if (vm.supportsClicks) ClickDetails(vm) }
         else ExemplarHelp(vm)
     }
-    // Photo + the masks shown -> a 3D object (desktop for now).
-    LocalObject3d.current?.let { if (single) Object3dCard(it, vm) }   // also without a photo: "PLY 열기"
     if (hasPhoto || !single) ThresholdsCard(vm, startOpen = !compact)
     if (single && vm.result != null) ResultsCard(vm)
     if (single && !hasPhoto) Text(tr("vision.footer"), Modifier.fillMaxWidth().padding(top = 8.dp), style = MaterialTheme.typography.bodySmall,
