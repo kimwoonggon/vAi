@@ -274,6 +274,28 @@ class Object3dTest {
             val b = ai.vai.app.object3d.VaiSam3dBackend(home) { k -> if (k == "VAI_SAM3D_RUN") "/nonexistent/bin/sam3d-objects-run" else null }
             assertTrue(!b.installed)
             assertTrue(b.unavailableReason!!.contains("sam3d-objects-run"))
+            assertEquals("obj3d.backend.vaiTorchFront", b.labelKey)
+        } finally { home.deleteRecursively() }
+    }
+
+    @Test fun vaiBackendNeedsNoPythonWithTheVaiFrontEnd() {
+        val home = java.io.File(System.getProperty("java.io.tmpdir"), "vai-vaifront-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val bin = java.io.File(home, "repo/build-release/bin").apply { mkdirs() }
+            for (n in listOf("sam3d-objects-run", "sam3d-preprocess-run"))
+                java.io.File(bin, n).apply { writeText("#!/bin/sh\n"); setExecutable(true) }
+            java.io.File(home, "repo/data/ckpts/sam3d-objects").mkdirs()
+            java.io.File(home, "repo/data/ckpts/moge-vitl").mkdirs()
+            val b = ai.vai.app.object3d.VaiSam3dBackend(home) { k ->
+                when (k) {
+                    "VAI_SAM3D_RUN" -> java.io.File(bin, "sam3d-objects-run").path
+                    "VAI_SAM3D_PYTHON" -> "/nonexistent/python"
+                    else -> null
+                }
+            }
+            assertTrue(b.installed)
+            assertTrue(b.vaiFrontEnd)
+            assertEquals(null, b.unavailableReason)
             assertEquals("obj3d.backend.vai", b.labelKey)
         } finally { home.deleteRecursively() }
     }

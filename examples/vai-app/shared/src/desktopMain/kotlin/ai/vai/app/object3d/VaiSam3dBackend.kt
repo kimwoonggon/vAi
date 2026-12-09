@@ -1,17 +1,19 @@
 /*=============================================================================
   Written by   (contributor)
-  3D           ObjectTo3d on vAi: SAM 3D Objects' condition encoder, geometry
-               and texture flows and Gaussian decoder run in vAi on the GPU
-               (sam3d-objects-run, feat/sam3d-port). Only the front end is
-               still PyTorch CPU: MoGe's pointmap and the official crop/resize
-               (tools/sam3d_preprocess_job.py, ~10 s), until the vAi MoGe port
-               lands.
+  3D           ObjectTo3d on vAi: the whole of SAM 3D Objects runs in vAi on
+               the GPU (feat/sam3d-port). sam3d-preprocess-run makes MoGe's
+               pointmap and the official crop/resize (~4 s); sam3d-objects-run
+               does condition, geometry, texture and the Gaussian decoder.
+               When the vAi front end or MoGe's weights are missing, the
+               PyTorch front end (tools/sam3d_preprocess_job.py) is used.
 
   Settings     as ReferenceHarnessBackend (python, reference, ckpt, dinov2,
                official, quality, steps, threads), plus:
                  vai.sam3d.run        VAI_SAM3D_RUN        ~/vai-sam3d-port/build-release/bin/sam3d-objects-run
                  vai.sam3d.vaiCkpt    VAI_SAM3D_VAICKPT    <run's repo>/data/ckpts/sam3d-objects
-                 vai.sam3d.preprocess VAI_SAM3D_PREPROCESS tools/sam3d_preprocess_job.py found upwards
+                 vai.sam3d.prerun     VAI_SAM3D_PRERUN     sam3d-preprocess-run next to run
+                 vai.sam3d.mogeCkpt   VAI_SAM3D_MOGECKPT   <run's repo>/data/ckpts/moge-vitl
+                 vai.sam3d.preprocess VAI_SAM3D_PREPROCESS tools/sam3d_preprocess_job.py found upwards (fallback)
 =============================================================================*/
 
 package ai.vai.app.object3d
@@ -22,7 +24,7 @@ import java.util.concurrent.TimeUnit
 class VaiSam3dBackend(private val home: File, env: (String) -> String? = System::getenv) : ObjectTo3d {
     private val ref = ReferenceHarnessBackend(home, env)
     override val name = "SAM 3D Objects · vAi"
-    override val labelKey = "obj3d.backend.vai"
+    override val labelKey get() = if (vaiFrontEnd) "obj3d.backend.vai" else "obj3d.backend.vaiTorchFront"
 
     private val userHome = File(System.getProperty("user.home"))
     val runBinary: File get() = File(ref.setting("run") ?: File(userHome, "vai-sam3d-port/build-release/bin/sam3d-objects-run").path)
@@ -30,6 +32,11 @@ class VaiSam3dBackend(private val home: File, env: (String) -> String? = System:
     private val repo: File? get() = runBinary.absoluteFile.parentFile?.parentFile?.parentFile
     val vaiCkpt: File? get() = ref.setting("vaiCkpt")?.let(::File) ?: repo?.let { File(it, "data/ckpts/sam3d-objects") }
     val preprocessScript: File? get() = ref.setting("preprocess")?.let(::File) ?: ref.findUp("tools/sam3d_preprocess_job.py")
+    val preprocessBinary: File get() = ref.setting("prerun")?.let(::File) ?: File(runBinary.absoluteFile.parentFile, "sam3d-preprocess-run")
+    val mogeCkpt: File? get() = ref.setting("mogeCkpt")?.let(::File) ?: repo?.let { File(it, "data/ckpts/moge-vitl") }
+
+    /** True when the front end runs in vAi too (no PyTorch at all). */
+    val vaiFrontEnd: Boolean get() = preprocessBinary.canExecute() && mogeCkpt?.isDirectory == true
 
     /** True when the vAi binary and its weights are there (the app then prefers this backend). */
     val installed: Boolean get() = runBinary.canExecute() && vaiCkpt?.isDirectory == true
@@ -39,7 +46,8 @@ class VaiSam3dBackend(private val home: File, env: (String) -> String? = System:
             val missing = buildList {
                 if (!runBinary.canExecute()) add("vAi sam3d-objects-run ($runBinary)")
                 if (vaiCkpt?.isDirectory != true) add("vAi weights ($vaiCkpt)")
-                if (preprocessScript == null) add("tools/sam3d_preprocess_job.py")
+                if (vaiFrontEnd) return@buildList
+                if (preprocessScript == null) add("tools/sam3d_preprocess_job.py or vAi sam3d-preprocess-run + MoGe weights ($mogeCkpt)")
                 if (!ref.python.canExecute()) add("python (${ref.python})")
                 if (!File(ref.reference, "cpu_shim.py").isFile) add("reference harness (${ref.reference})")
                 if (ref.ckpt == null) add("checkpoints (VAI_SAM3D_CKPT)")
@@ -92,7 +100,9 @@ class VaiSam3dBackend(private val home: File, env: (String) -> String? = System:
                 return code
             }
             onProgress(Obj3dProgress(Obj3dStage.Load))
-            val code1 = exec(listOf(
+            val code1 = if (vaiFrontEnd) exec(listOf(
+                preprocessBinary.path, "--image", rgbaPng, "--out", pre.path, "--moge-ckpt", mogeCkpt!!.path,
+            ), repo ?: out) else exec(listOf(
                 ref.python.path, "-I", "-u", preprocessScript!!.path,
                 "--input", rgbaPng, "--out", pre.path,
                 "--reference", ref.reference.path, "--ckpt", ref.ckpt!!.path,
