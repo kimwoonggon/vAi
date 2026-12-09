@@ -29,7 +29,10 @@ import javax.imageio.ImageIO
 
 class DesktopVisionIo : VisionIo {
     override fun loadImage(path: String): RgbImage {
-        val img = ImageIO.read(File(path)) ?: throw IllegalArgumentException("not an image ImageIO can read: $path")
+        val f = File(path)
+        require(f.isFile) { "no such file: $path" }
+        val img = runCatching { ImageIO.read(f) }.getOrNull() ?: viaSips(f)
+            ?: throw IllegalArgumentException("not a photo this app can open (JPEG, PNG, HEIC, WebP, TIFF, BMP, GIF): ${f.name}")
         val w = img.width
         val h = img.height
         val argb = img.getRGB(0, 0, w, h, null, 0, w)
@@ -38,7 +41,19 @@ class DesktopVisionIo : VisionIo {
     }
 
     companion object {
-        val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "bmp", "gif")
+        val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "bmp", "gif", "heic", "heif", "webp", "tif", "tiff")
+
+        /** Formats ImageIO cannot read (HEIC from an iPhone, WebP, ...): macOS's sips makes a PNG. Null elsewhere or when it fails. */
+        fun viaSips(f: File): java.awt.image.BufferedImage? = runCatching {
+            if (!System.getProperty("os.name").lowercase().contains("mac")) return null
+            val tmp = File.createTempFile("vai-photo-", ".png")
+            try {
+                val p = ProcessBuilder("/usr/bin/sips", "-s", "format", "png", f.path, "--out", tmp.path)
+                    .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                if (!p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); return null }
+                if (p.exitValue() != 0 || tmp.length() == 0L) null else ImageIO.read(tmp)
+            } finally { tmp.delete() }
+        }.getOrNull()
 
         /** The EXIF orientation (1..8) of a JPEG's APP1 segment; 1 when there is none. */
         fun exifOrientation(f: File): Int = runCatching {

@@ -64,8 +64,54 @@ class Object3dViewModel(
 
     val running get() = phase == Phase.Running
 
-    /** A photo was dropped on the 3D tab: the tab starts on it once it is open. */
-    var pendingDrop by mutableStateOf(false)
+    // ---- the 3D tab: a photo, the object as its cutout or a dragged box (no other model) ----
+
+    /** The photo shown in the 3D tab. */
+    var photo by mutableStateOf<Photo3d?>(null)
+        private set
+    /** The object as a box (image pixels), dragged on a photo without a cutout. */
+    var box by mutableStateOf<ai.vai.app.vision.Box?>(null)
+    /** Why the last photo could not be opened. */
+    var photoError by mutableStateOf<String?>(null)
+        private set
+    var opening by mutableStateOf(false)
+        private set
+
+    /** The object for SAM 3D: the cutout, else the box; null: none yet. */
+    fun photoMask(): BooleanArray? {
+        val p = photo ?: return null
+        p.cutout?.let { return it }
+        val b = box ?: return null
+        val w = p.image.width; val h = p.image.height
+        val x0 = b.x0.toInt().coerceIn(0, w); val x1 = b.x1.toInt().coerceIn(0, w)
+        val y0 = b.y0.toInt().coerceIn(0, h); val y1 = b.y1.toInt().coerceIn(0, h)
+        if (x1 - x0 < 4 || y1 - y0 < 4) return null
+        return BooleanArray(w * h) { i -> val x = i % w; val y = i / w; x in x0 until x1 && y in y0 until y1 }
+    }
+
+    /** Opens a photo; a cutout starts the job at once. */
+    fun openPhoto(path: String): Job = scope.launch {
+        if (running) return@launch
+        opening = true; photoError = null
+        try {
+            val p = withContext(jobs) { io.loadPhoto(path) }
+            photo = p; box = null
+            phase = Phase.Idle; result = null; error = null
+            if (p.cutout != null) startPhoto()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            photoError = e.message ?: e.toString()
+        } finally {
+            opening = false
+        }
+    }
+
+    fun startPhoto(): Job? {
+        val p = photo ?: return null
+        val m = photoMask() ?: return null
+        return start(p.image, m)
+    }
 
     /** The photo with [mask] (true: the object, image pixels) to a 3D object. */
     fun start(image: RgbImage, mask: BooleanArray): Job? {

@@ -24,11 +24,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import java.awt.datatransfer.DataFlavor
-import java.awt.dnd.DnDConstants
-import java.awt.dnd.DropTarget
-import java.awt.dnd.DropTargetDropEvent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.DragData
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.ui.draganddrop.dragData
+import androidx.compose.ui.window.LocalWindowExceptionHandlerFactory
+import androidx.compose.ui.window.WindowExceptionHandler
+import androidx.compose.ui.window.WindowExceptionHandlerFactory
 import java.io.File
+import javax.swing.JOptionPane
+import javax.swing.SwingUtilities
 
 fun main(cliArgs: Array<String>) {
     // VAI_APP_ARGS: the same flags through the environment (when gradle passes no arguments).
@@ -40,21 +51,26 @@ fun main(cliArgs: Array<String>) {
 
     application {
         val windowState = rememberWindowState(width = 1360.dp, height = 880.dp)
+        // An error anywhere in the window is reported and logged; the app stays up (Compose's
+        // default handler closes the window, which quits the app).
+        @OptIn(ExperimentalComposeUiApi::class)
+        CompositionLocalProvider(LocalWindowExceptionHandlerFactory provides KeepOpenOnError) {
         Window(onCloseRequest = ::exitApplication, title = "vAi", state = windowState) {
             val scope = rememberCoroutineScope()
             val state = remember {
                 DesktopEnvironment(scope, monitor = true).appState(tab).also { it.lang = lang }
             }
             val platform = remember { DesktopPlatformUi { window } }
-            remember {
-                window.contentPane.dropTarget = object : DropTarget() {
-                    @Synchronized
-                    override fun drop(e: DropTargetDropEvent) {
-                        e.acceptDrop(DnDConstants.ACTION_COPY)
-                        @Suppress("UNCHECKED_CAST")
-                        val files = e.transferable.getTransferData(DataFlavor.javaFileListFlavor) as List<File>
-                        state.onDrop(files.map { it.path }) { File(it).isDirectory }
-                        e.dropComplete(true)
+            // Files dropped anywhere on the window go to the tab that takes them.
+            @OptIn(ExperimentalComposeUiApi::class)
+            val drop = remember {
+                object : DragAndDropTarget {
+                    override fun onDrop(event: DragAndDropEvent): Boolean {
+                        val files = (event.dragData() as? DragData.FilesList)?.readFiles()
+                            ?.mapNotNull { runCatching { File(java.net.URI(it)).path }.getOrNull() }.orEmpty()
+                        if (files.isEmpty()) return false
+                        runCatching { state.onDrop(files) { File(it).isDirectory } }.onFailure { reportError(window, it) }
+                        return true
                     }
                 }
             }
@@ -73,9 +89,32 @@ fun main(cliArgs: Array<String>) {
                     state.asr?.startMic()
                 }
             }
-            App(state, platform, dark = dark)
+            @OptIn(ExperimentalComposeUiApi::class)
+            Box(Modifier.fillMaxSize().dragAndDropTarget(shouldStartDragAndDrop = { it.dragData() is DragData.FilesList }, target = drop)) {
+                App(state, platform, dark = dark)
+            }
             // The webcam (카메라): a window of its own while the Vision tab asks for a shot.
             CameraWindowHost(platform, state.lang)
         }
+        }
+    }
+}
+
+/** Logs to <app home>/logs/errors.log and tells the user; the window stays open. */
+@OptIn(ExperimentalComposeUiApi::class)
+private object KeepOpenOnError : WindowExceptionHandlerFactory {
+    override fun exceptionHandler(window: java.awt.Window) = WindowExceptionHandler { e -> reportError(window, e) }
+}
+
+internal fun reportError(window: java.awt.Window?, e: Throwable) {
+    val log = File(DesktopPaths.home, "logs/errors.log")
+    runCatching {
+        log.parentFile.mkdirs()
+        log.appendText("${java.time.LocalDateTime.now()} ${e.stackTraceToString()}\n")
+    }
+    e.printStackTrace()
+    SwingUtilities.invokeLater {
+        JOptionPane.showMessageDialog(window, "문제가 생겼지만 앱은 계속 쓸 수 있습니다.\n${e.message ?: e.javaClass.simpleName}\n\n기록: ${log.path}",
+            "vAi", JOptionPane.WARNING_MESSAGE)
     }
 }

@@ -165,26 +165,79 @@ class Object3dUiTest {
     }
 
     @Test
-    fun theTabMakesAnObjectFromAPhoto() = runDesktopComposeUiTest(1280, 820) {
+    fun aBadPhotoSaysSoAndKeepsTheAppUp() = runDesktopComposeUiTest(1280, 820) {
         assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
-        val ply = File(TestEnv.resultDir, "synthetic-3d-tab.ply").apply { parentFile.mkdirs() }
+        val bad = File(TestEnv.resultDir, "not-an-image.png").apply { parentFile.mkdirs(); writeText("this is not a picture") }
+        val backend = ScriptedObjectTo3d(File(TestEnv.resultDir, "none.ply").path)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-bad")), ui, worker, Dispatchers.IO)
+        val s = state(o)
+        setContent { App(s, FakePlatform(images = listOf(bad.path))) }
+        onNodeWithTag("tab_Object3d").performClick()
+        onNodeWithTag("obj3d_tab_open").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.photoError != null }
+        waitForIdle()
+        onNodeWithTag("obj3d_tab_error").assertIsDisplayed()
+        onNodeWithTag("obj3d_tab_open").assertIsEnabled()
+        assertTrue(!o.running)
+        shot("35_obj3d_tab_bad_photo")
+    }
+
+    @Test
+    fun theTabTakesACutoutAtOnce() = runDesktopComposeUiTest(1280, 820) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        // A cutout: the dog photo with only a centre square opaque.
+        val src = ImageIO.read(TestEnv.dogJpg)
+        val cut = java.awt.image.BufferedImage(src.width, src.height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+        for (y in 0 until src.height) for (x in 0 until src.width) {
+            val inside = x in src.width / 4 until 3 * src.width / 4 && y in src.height / 4 until 3 * src.height / 4
+            cut.setRGB(x, y, (src.getRGB(x, y) and 0xFFFFFF) or (if (inside) 0xFF shl 24 else 0))
+        }
+        val png = File(TestEnv.resultDir, "cutout.png").apply { parentFile.mkdirs() }
+        ImageIO.write(cut, "png", png)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-cut.ply"); SyntheticCloud(n = 2000).writePly(ply)
+        val backend = ScriptedObjectTo3d(ply.path)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-cut")), ui, worker, Dispatchers.IO)
+        val s = state(o)
+        setContent { App(s, FakePlatform(images = listOf(png.path))) }
+        onNodeWithTag("tab_Object3d").performClick()
+        onNodeWithTag("obj3d_tab_open").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.running || o.photoError != null }
+        assertEquals(null, o.photoError)
+        val m = o.photoMask()!!
+        assertEquals(cut.width * cut.height / 4, m.count { it }, "the cutout's alpha is the object")
+        waitForIdle()
+        shot("34_obj3d_tab_cutout_running")
+        backend.gate.countDown()
+        waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
+        assertEquals(null, o.viewerError)
+    }
+
+    @Test
+    fun theTabTakesADraggedBox() = runDesktopComposeUiTest(1280, 820) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-box.ply").apply { parentFile.mkdirs() }
         SyntheticCloud(n = 2000).writePly(ply)
         val backend = ScriptedObjectTo3d(ply.path)
-        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-tab")), ui, worker, Dispatchers.IO)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-box")), ui, worker, Dispatchers.IO)
         val s = state(o)
-        val vm = s.vision
         setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
-
         onNodeWithTag("tab_Object3d").performClick()
-        waitForIdle()
         onNodeWithTag("obj3d_tab_title").assertTextContains("SAM 3D Objects")
         shot("33_obj3d_tab_empty")
         onNodeWithTag("obj3d_tab_open").performClick()
-        waitUntil(timeoutMillis = 120_000) { o.running || vm.error != null }
-        assertEquals(null, vm.error)
+        waitUntil(timeoutMillis = 30_000) { o.photo != null }
         waitForIdle()
-        onNodeWithTag("obj3d_tab_photo").assertIsDisplayed()
-        shot("34_obj3d_tab_running")
+        assertTrue(!o.running, "a plain photo waits for a box")
+        onNodeWithTag("obj3d_tab_make").assertIsNotEnabled()
+        onNodeWithTag("obj3d_tab_photo").performMouseInput {
+            moveTo(center - Offset(120f, 120f)); press(); moveTo(center); moveTo(center + Offset(120f, 140f)); release()
+        }
+        waitForIdle()
+        assertTrue(o.box != null, "the drag made a box")
+        onNodeWithTag("obj3d_tab_make").assertIsEnabled()
+        shot("34_obj3d_tab_box")
+        onNodeWithTag("obj3d_tab_make").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.running }
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)

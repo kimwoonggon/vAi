@@ -102,4 +102,9 @@ interface Object3dIo {
     fun copyFile(from: String, to: String)
     /** Frames (ARGB, each width x height) as a looping GIF; false where there is no encoder. */
     fun writeGif(path: String, frames: List<IntArray>, width: Int, height: Int, delayMs: Int): Boolean = false
+    /** A photo for the 3D tab; a cutout (transparent background) gives its alpha as the object. Throws on a non-photo. */
+    fun loadPhoto(path: String): Photo3d = throw UnsupportedOperationException("photos are not opened here")
 }
+
+/** A photo opened in the 3D tab: [image] opaque; [cutout] the object when the file has a transparent background. */
+class Photo3d(val path: String, val image: ai.vai.app.vision.RgbImage, val cutout: BooleanArray?)

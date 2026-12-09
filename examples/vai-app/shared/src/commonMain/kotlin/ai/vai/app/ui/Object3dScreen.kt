@@ -22,6 +22,7 @@ import ai.vai.app.object3d.SplatBackground
 import ai.vai.app.vision.VisionViewModel
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -221,46 +222,50 @@ suspend fun photoTo3d(o: Object3dViewModel, vm: VisionViewModel, newPhoto: Boole
 }
 
 /**
- * The 3D tab: SAM 3D Objects on its own. Open a photo and it starts; the object is the one in
- * the middle (found by SAM 3.1), shown on the photo; the viewer opens when it is done.
+ * The 3D tab: SAM 3D Objects on its own, no other model. A cutout photo (transparent background:
+ * macOS "Remove Background" / "Copy Subject") starts at once; a plain photo: drag a box around
+ * the object, then "3D로 만들기". The viewer opens when the job is done.
  */
 @Composable
-fun Object3dTab(o: Object3dViewModel, vm: VisionViewModel) {
+fun Object3dTab(o: Object3dViewModel) {
     val platform = LocalPlatform.current
     val scope = rememberCoroutineScope()
-    var auto by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf<String?>(null) }
-    fun go(newPhoto: Boolean) = scope.launch {
-        auto = true; note = null
-        try { note = photoTo3d(o, vm, newPhoto) { pickPhoto(platform) } } finally { auto = false }
-    }
-    // A photo dropped on the window (AppState.onDrop) arrives with no object: start it.
-    LaunchedEffect(vm.imagePath) {
-        if (vm.image != null && vm.objectMask() == null && !o.running && !auto && o.pendingDrop) { o.pendingDrop = false; go(newPhoto = false) }
-    }
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
                 Text("SAM 3D Objects", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.testTag("obj3d_tab_title"))
+                Spacer(Modifier.width(12.dp))
+                Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),
+                    modifier = Modifier.background(Color(0x1AA63C00), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
             }
             Text(tr("obj3d.tab.intro"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),
-                modifier = Modifier.background(Color(0x1AA63C00), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
             val unavailable = o.backend.unavailableReason
             if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
+            val photo = o.photo
+            val canMake = unavailable == null && !o.running && !o.opening && o.photoMask() != null
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = { go(newPhoto = true) }, enabled = unavailable == null && !o.running && !auto && !vm.busy && !vm.clicking,
-                    modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
+                OutlinedButton(onClick = { scope.launch { pickPhoto(platform)?.let { o.openPhoto(it) } } },
+                    enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
+                Button(onClick = { o.startPhoto() }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
                 val pickTitle = tr("obj3d.openPly")
                 TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } }) { Text(pickTitle) }
             }
+            // What to do next, in one line.
+            val step = when {
+                o.opening -> "obj3d.tab.opening"
+                o.running -> null
+                photo == null -> null
+                photo.cutout != null -> "obj3d.tab.cutout"
+                o.box == null -> "obj3d.tab.dragBox"
+                else -> "obj3d.tab.boxReady"
+            }
+            step?.let { Text(tr(it), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_step")) }
             when {
-                auto -> Text(tr(if (vm.busy) "obj3d.tab.loading" else "obj3d.autoWorking"), style = MaterialTheme.typography.bodyMedium)
                 o.running -> Running(o)
                 o.phase == Object3dViewModel.Phase.Done -> o.result?.let { r ->
                     Text(tr("obj3d.done", clock(o.elapsedSeconds ?: r.seconds), r.gaussians), style = MaterialTheme.typography.bodyMedium) }
@@ -268,17 +273,73 @@ fun Object3dTab(o: Object3dViewModel, vm: VisionViewModel) {
                 o.phase == Object3dViewModel.Phase.Cancelled -> Text(tr("obj3d.cancelled"))
                 else -> {}
             }
-            note?.let { Text(tr(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
-            vm.error?.let { Text(tr("common.error", it), color = MaterialTheme.colorScheme.error) }
-            // The photo with the object SAM 3D gets (the mask), as the Vision tab shows it.
-            val p = vm.preview
-            if (p != null) {
-                val bmp = remember(vm.overlay, p) { argbToImageBitmap(vm.overlay ?: p.argb, p.width, p.height) }
-                Image(bmp, null, Modifier.weight(1f).fillMaxWidth().testTag("obj3d_tab_photo"), contentScale = ContentScale.Fit)
-            } else Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center) { Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            o.photoError?.let { Text(tr("obj3d.tab.badPhoto", it), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_error")) }
+            if (photo != null) PhotoWithBox(o, photo, Modifier.weight(1f).fillMaxWidth())
+            else Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
+                .testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
+                Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
+            }
         }
         if (o.viewerOpen) Object3dViewer(o)
+    }
+}
+
+/** The photo, its object shown (outside dimmed), and a box dragged on it when it has no cutout. */
+@Composable
+private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3d, modifier: Modifier) {
+    val img = photo.image
+    // At most ~1600 px on the long side for the screen.
+    val step = maxOf(1, maxOf(img.width, img.height) / 1600)
+    val pw = img.width / step; val ph = img.height / step
+    val mask = o.photoMask()
+    val bmp = remember(photo, mask) {
+        val px = IntArray(pw * ph) { i ->
+            val x = (i % pw) * step; val y = (i / pw) * step
+            val k = y * img.width + x
+            val c = img.argb[k]
+            if (mask == null || mask[k]) c else {
+                val r = ((c shr 16) and 0xFF) / 3; val g = ((c shr 8) and 0xFF) / 3; val b = (c and 0xFF) / 3
+                (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        argbToImageBitmap(px, pw, ph)
+    }
+    var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+    // The fitted photo inside the panel: scale and offset (panel px per image px).
+    val fit = remember(size, img.width, img.height) {
+        if (size.width == 0 || size.height == 0) null else {
+            val sc = minOf(size.width.toFloat() / img.width, size.height.toFloat() / img.height)
+            Triple(sc, (size.width - img.width * sc) / 2f, (size.height - img.height * sc) / 2f)
+        }
+    }
+    var dragFrom by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+    fun toImage(p: androidx.compose.ui.geometry.Offset): androidx.compose.ui.geometry.Offset? = fit?.let { (sc, ox, oy) ->
+        androidx.compose.ui.geometry.Offset(((p.x - ox) / sc).coerceIn(0f, img.width.toFloat()), ((p.y - oy) / sc).coerceIn(0f, img.height.toFloat()))
+    }
+    Box(modifier.onSizeChanged { size = it }.testTag("obj3d_tab_photo")
+        .pointerInput(photo, o.running) {
+            if (photo.cutout != null || o.running) return@pointerInput
+            detectDragGestures(
+                onDragStart = { p -> dragFrom = toImage(p) },
+                onDrag = { change, _ ->
+                    val a = dragFrom; val b = toImage(change.position)
+                    if (a != null && b != null) o.box = ai.vai.app.vision.Box(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y))
+                },
+                onDragEnd = { dragFrom = null },
+            )
+        }) {
+        Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        val b = o.box
+        if (b != null && photo.cutout == null && fit != null) {
+            val (sc, ox, oy) = fit
+            val line = MaterialTheme.colorScheme.primary
+            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                drawRect(line, topLeft = androidx.compose.ui.geometry.Offset(ox + b.x0 * sc, oy + b.y0 * sc),
+                    size = androidx.compose.ui.geometry.Size((b.x1 - b.x0) * sc, (b.y1 - b.y0) * sc),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f))
+            }
+        }
     }
 }
 

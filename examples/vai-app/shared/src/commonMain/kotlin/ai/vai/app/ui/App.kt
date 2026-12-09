@@ -138,7 +138,7 @@ class AppState(
                 val dir = paths.firstOrNull(isDirectory)
                 if (dir != null) vision.openFolder(dir) else vision.openImage(paths.first())
             }
-            Tab.Object3d -> paths.firstOrNull { !isDirectory(it) }?.let { object3d?.pendingDrop = true; vision.mode = ai.vai.app.vision.VisionMode.Single; vision.openImage(it) }
+            Tab.Object3d -> paths.firstOrNull { !isDirectory(it) }?.let { object3d?.openPhoto(it) }
             Tab.Vlm -> vlm.attach(paths.filterNot(isDirectory))
             Tab.Asr -> paths.firstOrNull { !isDirectory(it) }?.let { asr?.transcribeFile(it) }
             else -> {
@@ -185,7 +185,7 @@ private fun TabContent(state: AppState) {
         Tab.Vlm -> ChatScreen(state.vlm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
         Tab.Llm -> ChatScreen(state.llm) { id -> state.models.selectModel(id); state.tab = Tab.Models }
         Tab.Asr -> state.asr?.let { a -> AsrScreen(a) { id -> state.models.selectModel(id); state.tab = Tab.Models } }
-        Tab.Object3d -> state.object3d?.let { Object3dTab(it, state.vision) }
+        Tab.Object3d -> state.object3d?.let { Object3dTab(it) }
         Tab.Models -> ModelsScreen(state.models)
         Tab.Diagnostics -> DiagnosticsScreen(state.diagnostics)
     }

@@ -26,6 +26,19 @@ class DesktopObject3dIo(private val root: File) : Object3dIo {
         check(ImageIO.write(img, "png", File(path))) { "no PNG writer" }
     }
 
+    override fun loadPhoto(path: String): Photo3d {
+        val image = ai.vai.app.vision.DesktopVisionIo().loadImage(path)   // opaque, EXIF-oriented, HEIC via sips
+        // A cutout: a PNG (or TIFF / WebP via ImageIO) whose alpha marks the object. EXIF orientation does not apply to these.
+        val raw = runCatching { ImageIO.read(File(path)) }.getOrNull()
+        val cutout = raw?.takeIf { it.colorModel.hasAlpha() && it.width == image.width && it.height == image.height }?.let { r ->
+            val a = r.getRGB(0, 0, r.width, r.height, null, 0, r.width)
+            val bits = BooleanArray(a.size) { (a[it] ushr 24) >= 128 }
+            val on = bits.count { it }
+            bits.takeIf { on in 1 until bits.size }   // fully opaque: not a cutout
+        }
+        return Photo3d(path, image, cutout)
+    }
+
     override fun copyFile(from: String, to: String) {
         File(from).copyTo(File(to), overwrite = true)
     }
