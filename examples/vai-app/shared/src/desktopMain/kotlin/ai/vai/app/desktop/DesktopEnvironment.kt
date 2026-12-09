@@ -74,6 +74,8 @@ class DesktopPlatformUi(private val window: () -> Frame? = { null }) : PlatformU
 
     override fun pickFile(title: String, extensions: Set<String>): String? {
         val d = FileDialog(window(), title, FileDialog.LOAD)
+        // Saved 3D results live in exports/ ("PLY 저장"): start there.
+        if ("ply" in extensions) d.directory = DesktopPaths.exports.apply { mkdirs() }.path
         d.setFilenameFilter { _, name -> name.substringAfterLast('.').lowercase() in extensions }
         d.isVisible = true
         return d.files.firstOrNull()?.path
