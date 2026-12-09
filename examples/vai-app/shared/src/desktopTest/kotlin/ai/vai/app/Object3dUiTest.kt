@@ -143,6 +143,28 @@ class Object3dUiTest {
     }
 
     @Test
+    fun autoMakeFromThePhotosCentre() = runDesktopComposeUiTest(1280, 820) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-auto.ply").apply { parentFile.mkdirs() }
+        SyntheticCloud(n = 2000).writePly(ply)
+        val backend = ScriptedObjectTo3d(ply.path)
+        val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-auto")), ui, worker, Dispatchers.IO)
+        val s = state(o)
+        val vm = s.vision
+        setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+
+        // No photo yet: one press picks a photo, takes the object in its middle and starts the job.
+        onNodeWithTag("obj3d_make").assertTextContains("사진으로 3D 만들기")
+        onNodeWithTag("obj3d_make").performClick()
+        waitUntil(timeoutMillis = 120_000) { o.running || vm.error != null }
+        assertEquals(null, vm.error)
+        assertTrue(vm.objectMask() != null, "an object was picked at the centre")
+        shot("32_obj3d_auto_running")
+        backend.gate.countDown()
+        waitUntil(timeoutMillis = 30_000) { !o.running }
+    }
+
+    @Test
     fun cardJobAndViewer() = runDesktopComposeUiTest(1280, 820) {
         assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
         val ply = File(TestEnv.resultDir, "synthetic-3d.ply").apply { parentFile.mkdirs() }
@@ -153,12 +175,12 @@ class Object3dUiTest {
         val vm = s.vision
         setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
 
-        // A photo without a mask: the card says to pick an object first.
+        // A photo without a mask: one press would take the object in the middle (see autoMakeFromThePhotosCentre).
         onNodeWithTag("vision_open").performClick()
         waitFor(what = "image") { vm.preview != null && !vm.busy }
         waitForIdle()
         onNodeWithTag("obj3d_backend_label").assertTextContains("임시: PyTorch CPU (느림) · vAi 이식 중")
-        onNodeWithTag("obj3d_make").assertIsNotEnabled()
+        onNodeWithTag("obj3d_make").assertIsEnabled()
         onNodeWithTag("vision_prompt").performTextInput("dog")
         onNodeWithTag("vision_run").performClick()
         waitFor(what = "result") { vm.result != null && !vm.busy }

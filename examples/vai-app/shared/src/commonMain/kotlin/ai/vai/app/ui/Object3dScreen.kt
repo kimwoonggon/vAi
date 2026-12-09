@@ -58,6 +58,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import ai.vai.app.vision.InputMode
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +94,34 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                     .testTag("obj3d_backend_label"))
             val unavailable = o.backend.unavailableReason
             val hasMask = vm.shown.isNotEmpty()
+            val scope = rememberCoroutineScope()
+            val platform = LocalPlatform.current
+            var auto by remember { mutableStateOf(false) }
+            var autoNote by remember { mutableStateOf<String?>(null) }
+            // One press from a photo: no photo -> pick one; no object -> the one at the photo's centre.
+            fun autoMake() = scope.launch {
+                auto = true; autoNote = null
+                try {
+                    if (vm.image == null) {
+                        val picked = kotlinx.coroutines.CompletableDeferred<String?>()
+                        platform.pickImagesAsync(false) { picked.complete(it.firstOrNull()) }
+                        val path = picked.await() ?: return@launch
+                        vm.openImage(path).join()
+                    }
+                    if (!vm.modelLoaded) vm.loadModel()?.join()
+                    val img = vm.image ?: return@launch
+                    if (vm.objectMask() == null) {
+                        vm.changeInputMode(InputMode.Click)
+                        vm.addPoint(img.width / 2f, img.height / 2f, positive = true)
+                        snapshotFlow { vm.clicking }.first { !it }
+                        // A centre point is ambiguous (part / object / whole): 3D wants the whole object, the largest mask.
+                        vm.clickResult?.let { r -> r.logits.indices.maxByOrNull { k -> r.logits[k].count { it > 0f } }?.let(vm::pickCandidate) }
+                    }
+                    val m = vm.objectMask()
+                    if (m == null) { autoNote = "obj3d.autoNoObject"; return@launch }
+                    o.start(img, m.bits)
+                } finally { auto = false }
+            }
             when {
                 o.running -> Running(o)
                 else -> {
@@ -99,18 +132,18 @@ fun Object3dCard(o: Object3dViewModel, vm: VisionViewModel) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(onClick = {
                             val img = vm.image; val m = vm.objectMask()
-                            if (img != null && m != null) o.start(img, m.bits)
-                        }, enabled = hasMask && unavailable == null && !vm.busy && !vm.clicking, modifier = Modifier.testTag("obj3d_make")) {
-                            Text(tr("obj3d.make"))
+                            if (img != null && m != null) o.start(img, m.bits) else autoMake()
+                        }, enabled = unavailable == null && !vm.busy && !vm.clicking && !auto, modifier = Modifier.testTag("obj3d_make")) {
+                            Text(tr(when { auto -> "obj3d.autoWorking"; vm.image == null -> "obj3d.makeFromPhoto"; else -> "obj3d.make" }))
                         }
                         if (o.result != null) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                             modifier = Modifier.testTag("obj3d_view")) { Text(tr("obj3d.view")) }
                         // A PLY from before (a saved result, the reference harness's): straight into the viewer.
-                        val platform = LocalPlatform.current
                         val pickTitle = tr("obj3d.openPly")
                         TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
                             modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
                     }
+                    autoNote?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                     when (o.phase) {
                         Object3dViewModel.Phase.Done -> o.result?.let { r ->
                             Text(tr("obj3d.done", clock(o.elapsedSeconds ?: r.seconds), r.gaussians), style = MaterialTheme.typography.bodySmall,
