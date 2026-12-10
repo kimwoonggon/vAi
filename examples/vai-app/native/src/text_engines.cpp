@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "text_engines.h"
+#include "eva_optional.h"
 
 #include <fstream>
 #include <mutex>
@@ -517,7 +518,7 @@ size_t takePipelineCache()
         return 0;
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     eva::Device device = vai::getVaiDevice();
-    if (!device || !device.mergePipelineCache(data.data(), data.size()))
+    if (!device || !vaiapp::mergePipelineCache(device, data.data(), data.size()))
         return 0;   // another driver or version: compiled again, and saved over
     gCacheSaved = data.size();
     return data.size();
@@ -528,7 +529,7 @@ size_t savePipelineCache()
     std::lock_guard lock(gCacheMutex);
     if (gCachePath.empty() || !gCacheTaken)
         return 0;
-    const std::vector<uint8_t> data = vai::getVaiDevice().pipelineCacheData();
+    const std::vector<uint8_t> data = vaiapp::pipelineCacheData(vai::getVaiDevice());
     if (data.size() <= gCacheSaved)
         return 0;
     const std::string tmp = gCachePath + ".tmp";

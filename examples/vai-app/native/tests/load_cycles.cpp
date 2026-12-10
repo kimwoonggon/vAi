@@ -20,6 +20,7 @@
 #include "sam3_engine.h"
 #include "text_engines.h"
 #include "vkinfo.h"
+#include "eva_optional.h"
 
 #include "vai/engine/neural-net.h"
 
@@ -56,7 +57,7 @@ std::string memJson()
                   "\"kernelGpuMiB\":%.1f,\"kernelGpuWhy\":\"%s\",\"dRssMiB\":%.1f,\"dVkMiB\":%.1f,\"dKernelGpuMiB\":%.1f,\"pools\":%s,\"vk\":%s}",
                   m.residentMiB, m.footprintMiB, vkUsage, vkBudget, kernel, why.c_str(), m.residentMiB - gBaseRss,
                   vkUsage < 0 || gBaseVk < 0 ? 0.0 : vkUsage - gBaseVk, kernel < 0 || gBaseKernel < 0 ? 0.0 : kernel - gBaseKernel,
-                  gpuPoolJson().c_str(), vai::getVaiDevice().liveObjectCounts().c_str());
+                  gpuPoolJson().c_str(), vaiapp::liveObjectCounts(vai::getVaiDevice()).c_str());
     return buf;
 }
 
