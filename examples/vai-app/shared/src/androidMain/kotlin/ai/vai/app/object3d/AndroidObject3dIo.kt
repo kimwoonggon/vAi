@@ -34,6 +34,8 @@ class AndroidObject3dIo(private val root: File) : Object3dIo {
         return true
     }
 
+    override fun readText(path: String): String? = File(path).takeIf { it.isFile && it.length() < (1 shl 20) }?.readText()
+
     override fun loadPhoto(path: String): Photo3d {
         val image = AndroidVisionIo().loadImage(path)   // opaque, EXIF-oriented
         // A cutout: a PNG / WebP whose alpha marks the object (decoded at full size; no EXIF turn).

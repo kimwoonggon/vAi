@@ -207,7 +207,10 @@ class Object3dViewModel(
             val s = withContext(worker) { scene?.close(); scene = null; renderer.load(plyPath) }
             scene = s
             bounds = s.bounds
-            camera = OrbitCamera.framing(s.bounds)
+            // The job's pose (result.json beside the PLY): the photo's view and vertical.
+            val basis = io.readText(plyPath.substringBeforeLast('/') + "/result.json")
+                ?.let { OrbitCamera.poseRotation(it) }?.let { OrbitCamera.poseBasis(it) }
+            camera = OrbitCamera.framing(s.bounds, basis)
             if (drawer == null) drawer = scope.launch { for (r in requests) drawNow() }
             requestFrame()
             if (turn) turnPending = true

@@ -12,6 +12,10 @@
                z up (the reference harness renders them z-up), so the orbit's
                up axis is z (checked: the harness's shoe stands upright, its
                sole down, in vAi's renders of the official save_ply output).
+               That frame is not always upright, though (a dancing person came
+               out lying down): with the job's pose, [basis] turns the object
+               into the photo's frame first (see [poseBasis]), so the first
+               view is the photo's and a turn is about the photo's vertical.
 =============================================================================*/
 
 package ai.vai.app.object3d
@@ -33,6 +37,10 @@ data class OrbitCamera(
     val fovYDeg: Float = 40f,
     /** Where [reset] puts the centre back (a two-finger pan moves [center]). */
     val home: FloatArray = center.copyOf(),
+    /** Object to orbit space (row-major 3x3, a rotation; z up there); null: the object's own frame. */
+    val basis: FloatArray? = null,
+    /** The yaw [reset] goes back to (with a [basis]: facing the photo's camera). */
+    val homeYawDeg: Float = DEFAULT_YAW,
 ) {
     val fitDistance: Float get() = 1.05f * radius / sin((fovYDeg / 2f).toRad()).coerceAtLeast(1e-3f)
     val currentDistance: Float get() = distance ?: fitDistance
@@ -65,7 +73,7 @@ data class OrbitCamera(
         return copy(center = c)
     }
 
-    fun reset(): OrbitCamera = copy(center = home.copyOf(), yawDeg = DEFAULT_YAW, pitchDeg = DEFAULT_PITCH, distance = null)
+    fun reset(): OrbitCamera = copy(center = home.copyOf(), yawDeg = homeYawDeg, pitchDeg = DEFAULT_PITCH, distance = null)
 
     fun eye(): FloatArray {
         val y = yawDeg.toRad(); val p = pitchDeg.toRad(); val d = currentDistance
@@ -78,8 +86,10 @@ data class OrbitCamera(
         val right = normalize(cross(forward, floatArrayOf(0f, 0f, 1f)))
         val down = cross(forward, right)
         val m = FloatArray(20)
+        val b = basis
         for ((r, row) in listOf(right, down, forward).withIndex()) {
-            m[4 * r] = row[0]; m[4 * r + 1] = row[1]; m[4 * r + 2] = row[2]
+            // The object's points go through the basis first: the row times the basis.
+            for (j in 0 until 3) m[4 * r + j] = if (b == null) row[j] else row[0] * b[j] + row[1] * b[3 + j] + row[2] * b[6 + j]
             m[4 * r + 3] = -(row[0] * eye[0] + row[1] * eye[1] + row[2] * eye[2])
         }
         m[15] = 1f
@@ -90,8 +100,10 @@ data class OrbitCamera(
     }
 
     override fun equals(other: Any?) = other is OrbitCamera && center.contentEquals(other.center) && radius == other.radius &&
-        yawDeg == other.yawDeg && pitchDeg == other.pitchDeg && distance == other.distance && fovYDeg == other.fovYDeg && home.contentEquals(other.home)
-    override fun hashCode() = listOf(center.contentHashCode(), radius, yawDeg, pitchDeg, distance, fovYDeg, home.contentHashCode()).hashCode()
+        yawDeg == other.yawDeg && pitchDeg == other.pitchDeg && distance == other.distance && fovYDeg == other.fovYDeg && home.contentEquals(other.home) &&
+        (basis?.contentEquals(other.basis) ?: (other.basis == null)) && homeYawDeg == other.homeYawDeg
+    override fun hashCode() = listOf(center.contentHashCode(), radius, yawDeg, pitchDeg, distance, fovYDeg, home.contentHashCode(),
+        basis?.contentHashCode(), homeYawDeg).hashCode()
 
     companion object {
         /**
@@ -110,13 +122,48 @@ data class OrbitCamera(
          * about the origin at [SAM3D_DISTANCE], like the reference renders; anything else
          * about its box's centre, far enough to fit.
          */
-        fun framing(b: SplatBounds): OrbitCamera {
+        fun framing(b: SplatBounds, basis: FloatArray? = null): OrbitCamera {
             val unitCube = (0 until 3).all { b.lo[it] >= -0.55f && b.hi[it] <= 0.55f }
+            // With a basis the photo's camera is at -y in orbit space (yaw -90).
+            val yaw = if (basis != null) PHOTO_YAW else DEFAULT_YAW
             if (unitCube) {
                 val r = SAM3D_DISTANCE * sin((40f / 2f).toRad()) / 1.05f   // fitDistance == SAM3D_DISTANCE
-                return OrbitCamera(floatArrayOf(0f, 0f, 0f), r)
+                return OrbitCamera(floatArrayOf(0f, 0f, 0f), r, yawDeg = yaw, basis = basis, homeYawDeg = yaw)
             }
-            return OrbitCamera(b.center.copyOf(), b.radius.coerceAtLeast(1e-3f))
+            val c = basis?.let { m -> FloatArray(3) { i -> m[3 * i] * b.center[0] + m[3 * i + 1] * b.center[1] + m[3 * i + 2] * b.center[2] } }
+                ?: b.center.copyOf()
+            return OrbitCamera(c, b.radius.coerceAtLeast(1e-3f), yawDeg = yaw, basis = basis, homeYawDeg = yaw)
+        }
+
+        /** The first yaw with a [basis]: the eye at -y, where the photo's camera is. */
+        const val PHOTO_YAW = -90f
+
+        /**
+         * The basis from a SAM 3D job's pose rotation (w, x, y, z): the object into the photo's
+         * camera frame, then into orbit space. The pose puts canonical points p in PyTorch3D's
+         * camera axes as R^T p (x left, y up); OpenCV's are x and y flipped (F); orbit space is
+         * (x, z, -y) of OpenCV's, so z is up. B = G F R^T. Checked: the posed Gaussians of a
+         * dog and a person fall on their photos' masks (IoU 0.77 / 0.72; other conventions 0.2-0.65).
+         */
+        fun poseBasis(wxyz: FloatArray): FloatArray? {
+            if (wxyz.size != 4) return null
+            val n = sqrt(wxyz.sumOf { (it * it).toDouble() }).toFloat()
+            if (!(n > 1e-6f)) return null
+            val w = wxyz[0] / n; val x = wxyz[1] / n; val y = wxyz[2] / n; val z = wxyz[3] / n
+            val r = floatArrayOf(
+                1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y))
+            // G F = [[-1, 0, 0], [0, 0, 1], [0, 1, 0]]; times R^T: row i of the result is (G F)[i] . R^T.
+            val gf = arrayOf(floatArrayOf(-1f, 0f, 0f), floatArrayOf(0f, 0f, 1f), floatArrayOf(0f, 1f, 0f))
+            return FloatArray(9) { k -> val i = k / 3; val j = k % 3; (0 until 3).sumOf { m -> (gf[i][m] * r[3 * j + m]).toDouble() }.toFloat() }
+        }
+
+        /** The pose rotation in a sam3d-objects-run result.json ("pose": {..., "rotation": [w, x, y, z]}). */
+        fun poseRotation(resultJson: String): FloatArray? {
+            val pose = Regex("\"pose\"\\s*:\\s*\\{([^}]*)\\}").find(resultJson)?.groupValues?.get(1) ?: return null
+            val nums = Regex("\"rotation\"\\s*:\\s*\\[([^\\]]*)\\]").find(pose)?.groupValues?.get(1) ?: return null
+            return nums.split(',').mapNotNull { it.trim().toFloatOrNull() }.toFloatArray().takeIf { it.size == 4 }
         }
 
         private fun Float.toRad() = (this * PI / 180.0).toFloat()

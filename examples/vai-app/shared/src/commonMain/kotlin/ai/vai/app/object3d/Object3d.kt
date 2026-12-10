@@ -105,6 +105,8 @@ interface Object3dIo {
     /** The photo with [mask] (true: object) in alpha, as an RGBA PNG. */
     fun writeRgbaPng(path: String, argb: IntArray, mask: BooleanArray, width: Int, height: Int)
     fun copyFile(from: String, to: String)
+    /** A small text file (a job's result.json), or null when it is not there. */
+    fun readText(path: String): String? = null
     /** Frames (ARGB, each width x height) as a looping GIF; false where there is no encoder. */
     fun writeGif(path: String, frames: List<IntArray>, width: Int, height: Int, delayMs: Int): Boolean = false
     /** A photo for the 3D tab; a cutout (transparent background) gives its alpha as the object. Throws on a non-photo. */

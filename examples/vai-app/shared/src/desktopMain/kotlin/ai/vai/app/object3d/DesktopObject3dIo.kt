@@ -39,6 +39,8 @@ class DesktopObject3dIo(private val root: File) : Object3dIo {
         return Photo3d(path, image, cutout)
     }
 
+    override fun readText(path: String): String? = File(path).takeIf { it.isFile && it.length() < (1 shl 20) }?.readText()
+
     override fun copyFile(from: String, to: String) {
         File(from).copyTo(File(to), overwrite = true)
     }
