@@ -9,6 +9,10 @@
                desktop). A photo is the next frame of the camera's stream
                (ImageAnalysis), not an ImageCapture still: see CameraView.
                Front shots are saved unmirrored (CameraSession says why). The CAMERA permission is asked for when the panel opens.
+               Zoom: the lens' presets (its widest, e.g. 0.6x, where the phone
+               has the ultra wide; 1x, 2x), a slider for any ratio
+               up to the lens' most, and a pinch; a tap focuses
+               and meters there; the torch where the lens has a flash.
                About 2 MP: SAM 3.1 sees 1008 x 1008. On the emulator the back
                camera is the virtual scene (hw.camera.back=virtualscene).
                Adapted from examples/android-vla's CameraPanel.
@@ -32,7 +36,9 @@ import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -44,7 +50,19 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -138,6 +156,20 @@ private fun CameraView(session: CameraSession, folder: File, stillCapture: Boole
     var canFlip by remember { mutableStateOf(false) }
     var counter by remember { mutableStateOf(0) }
     var pending by remember { mutableStateOf(0) }
+    // The bound lens: zoom (its range, the ratio now), focus, torch.
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var zoomMin by remember { mutableStateOf(1f) }
+    var zoomMax by remember { mutableStateOf(1f) }
+    var zoom by remember { mutableStateOf(1f) }
+    var torch by remember { mutableStateOf(false) }
+    var hasTorch by remember { mutableStateOf(false) }
+    var focusAt by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+    fun setZoom(r: Float) {
+        val c = camera ?: return
+        val z = r.coerceIn(zoomMin, zoomMax)
+        zoom = z
+        c.cameraControl.setZoomRatio(z)
+    }
 
     // A photo is the next frame of the camera's stream (ImageAnalysis, RGBA), not an ImageCapture
     // still: on some phones the vendor still-capture path (ZSL reprocessing for JPEG) never
@@ -184,9 +216,18 @@ private fun CameraView(session: CameraSession, folder: File, stillCapture: Boole
                     val ic = ImageCapture.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(
                         ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
                     ).build()).build()
-                    provider.bindToLifecycle(lifecycle, selector, preview, ic)
+                    camera = provider.bindToLifecycle(lifecycle, selector, preview, ic)
                     still = ic
-                } else provider.bindToLifecycle(lifecycle, selector, preview, analysis)
+                } else camera = provider.bindToLifecycle(lifecycle, selector, preview, analysis)
+                camera?.cameraInfo?.let { info ->
+                    val z = info.zoomState.value
+                    zoomMin = z?.minZoomRatio ?: 1f
+                    zoomMax = z?.maxZoomRatio ?: 1f
+                    zoom = 1f.coerceIn(zoomMin, zoomMax)
+                    camera?.cameraControl?.setZoomRatio(zoom)
+                    hasTorch = info.hasFlashUnit()
+                    torch = false
+                }
                 bound = true
                 bindError = ""
             } catch (e: Exception) {
@@ -210,6 +251,64 @@ private fun CameraView(session: CameraSession, folder: File, stillCapture: Boole
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView({ previewView }, Modifier.fillMaxSize().testTag("camera_preview"))
+            if (review == null && camera != null) {
+                // Pinch to zoom; a tap focuses and meters there (a ring shows where).
+                Box(Modifier.fillMaxSize().testTag("camera_gestures")
+                    .pointerInput(camera) { detectTransformGestures { _, _, scale, _ -> if (scale != 1f) setZoom(zoom * scale) } }
+                    .pointerInput(camera) {
+                        detectTapGestures { p ->
+                            val c = camera ?: return@detectTapGestures
+                            val point = previewView.meteringPointFactory.createPoint(p.x, p.y)
+                            c.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+                            focusAt = p
+                        }
+                    })
+                focusAt?.let { p ->
+                    LaunchedEffect(p) { kotlinx.coroutines.delay(900); focusAt = null }
+                    val d = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
+                    Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((p.x - d / 2).toInt(), (p.y - d / 2).toInt()) }
+                        .size(64.dp).border(2.dp, Color(0xFFFFD54F), CircleShape))
+                }
+                // The lens' presets under the picture, the ratio now on the one in use: its widest
+                // (the ultra wide, e.g. 0.6x) when under 1x, then 1x, 2x, 5x as far as it reaches.
+                val wide = (kotlin.math.round(zoomMin * 10f) / 10f).takeIf { it < 0.95f }
+                val presets = listOfNotNull(wide) + listOf(1f, 2f).filter { it >= zoomMin - 0.05f && it <= zoomMax + 0.05f }
+                // Any ratio in between with the slider (logarithmic: each doubling the same distance).
+                if (zoomMax > zoomMin + 0.05f) Row(Modifier.align(Alignment.BottomCenter).padding(start = 24.dp, end = 24.dp, bottom = 76.dp)
+                    .fillMaxWidth().background(Color(0x66000000), CircleShape).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val lo = kotlin.math.ln(zoomMin); val hi = kotlin.math.ln(zoomMax)
+                    Text(fmtZoom(zoomMin), color = Color.White, style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+                    androidx.compose.material3.Slider(
+                        value = ((kotlin.math.ln(zoom) - lo) / (hi - lo)).coerceIn(0f, 1f),
+                        onValueChange = { v -> setZoom(kotlin.math.exp(lo + v * (hi - lo))) },
+                        modifier = Modifier.weight(1f).testTag("camera_zoom_slider"),
+                        colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Color(0xFFFFD54F),
+                            activeTrackColor = Color(0xFFFFD54F), inactiveTrackColor = Color(0x66FFFFFF)),
+                    )
+                    Text(fmtZoom(zoomMax), color = Color.White, style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+                }
+                if (presets.size > 1) Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
+                    .background(Color(0x66000000), CircleShape).padding(4.dp).testTag("camera_zoom"),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val active = presets.minByOrNull { kotlin.math.abs(it - zoom) }
+                    presets.forEach { r ->
+                        val on = r == active
+                        val label = if (on && kotlin.math.abs(zoom - r) > 0.05f) fmtZoom(zoom) else fmtZoom(r)
+                        Box(Modifier.size(if (on) 48.dp else 40.dp).clip(CircleShape)
+                            .background(if (on) Color(0xCC000000) else Color(0x33000000))
+                            .clickable { setZoom(r) }.testTag("camera_zoom_${fmtZoom(r)}"), contentAlignment = Alignment.Center) {
+                            Text(label, color = if (on) Color(0xFFFFD54F) else Color.White,
+                                fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                                style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                if (hasTorch) OutlinedButton({ torch = !torch; camera?.cameraControl?.enableTorch(torch) },
+                    Modifier.align(Alignment.TopStart).padding(12.dp).heightIn(min = 48.dp).testTag("camera_torch")) {
+                    Text(tr(if (torch) "camera.torchOn" else "camera.torchOff"), color = if (torch) Color(0xFFFFD54F) else Color.White)
+                }
+            }
             if (review != null) ReviewImage(review.shot)
             if (session.stage == CameraStage.Capturing) CircularProgressIndicator(Modifier.align(Alignment.Center))
             if (bindError.isNotEmpty()) Text(bindError, color = Color(0xFFFF8A80), modifier = Modifier.align(Alignment.BottomCenter))
@@ -262,4 +361,10 @@ private fun ReviewImage(path: String) {
         bitmap?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
             ?: CircularProgressIndicator()
     }
+}
+
+/** 0.5x, 1x, 2.3x: one decimal, none when whole. */
+private fun fmtZoom(r: Float): String {
+    val t = kotlin.math.round(r * 10f) / 10f
+    return (if (t == kotlin.math.floor(t)) t.toInt().toString() else t.toString()) + "x"
 }
