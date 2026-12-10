@@ -77,6 +77,19 @@ class AndroidPlatform(private val activity: ComponentActivity, private val env: 
         activity.startActivity(android.content.Intent.createChooser(send, null))
     }
 
+    override val canShareFiles: Boolean get() = true
+
+    override fun sharePath(name: String): String =
+        File(activity.cacheDir, "share").apply { mkdirs() }.resolve(name).path
+
+    override fun shareFile(path: String, mime: String) {
+        val uri = androidx.core.content.FileProvider.getUriForFile(activity, "${activity.packageName}.files", File(path))
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType(mime)
+            .putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        activity.runOnUiThread { activity.startActivity(android.content.Intent.createChooser(send, null)) }
+    }
+
     private fun freshDir(kind: String): File =
         File(activity.cacheDir, "$kind/${System.currentTimeMillis()}").apply { mkdirs() }
 

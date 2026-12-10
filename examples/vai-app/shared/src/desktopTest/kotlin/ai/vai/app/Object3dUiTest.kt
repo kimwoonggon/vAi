@@ -193,6 +193,7 @@ class Object3dUiTest {
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)
+        closeViewerAndSettle(o)
     }
 
     @Test
@@ -245,6 +246,7 @@ class Object3dUiTest {
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)
+        closeViewerAndSettle(o)
     }
 
     @Test
@@ -309,9 +311,37 @@ class Object3dUiTest {
         onNodeWithTag("obj3d_tab_make").performClick()
         waitUntil(timeoutMillis = 30_000) { o.running }
         assertTrue(!s.vision.modelLoaded, "SAM 3.1 went first")
+        onNodeWithTag("obj3d_percent").assertExists()
+        onNodeWithTag("obj3d_remaining").assertExists()
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)
+        // Back on the photo after the job, SAM 3.1 comes back by itself (no 모델 로드 press).
+        runOnIdle { o.closeViewer() }
+        waitUntil(timeoutMillis = 30_000) { s.vision.modelLoaded }
+        closeViewerAndSettle(o)
+    }
+
+    @Test
+    fun aPhoneHasMake3dInABottomBar() = runDesktopComposeUiTest(400, 860) {
+        val ply = File(TestEnv.resultDir, "synthetic-3d-bar.ply").apply { parentFile.mkdirs() }
+        SyntheticCloud(n = 500).writePly(ply)
+        val o = Object3dViewModel(ScriptedObjectTo3d(ply.path), NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-bar")), ui, worker, Dispatchers.IO)
+        setContent { App(state(o), FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
+        onNodeWithTag("tab_Object3d").performClick()
+        waitForIdle()
+        onNodeWithTag("obj3d_tab_make").assertIsDisplayed().assertIsNotEnabled()
+        val bar = onNodeWithTag("obj3d_tab_make").fetchSemanticsNode().boundsInRoot
+        assertTrue(bar.bottom > 860 * 0.75f, "the button sits in the bottom quarter (${bar.bottom})")
+        shot("36_obj3d_phone_bar")
+    }
+
+    @Test
+    fun timeLeftFollowsTheShareDone() {
+        assertEquals(null, ai.vai.app.ui.remainingSeconds(30.0, 0.05f), "before the shape flow: no guess")
+        assertEquals(60.0, ai.vai.app.ui.remainingSeconds(60.0, 0.5f))
+        assertEquals(180.0, ai.vai.app.ui.remainingSeconds(60.0, 0.25f))
+        assertEquals(120.0, ai.vai.app.ui.remainingSeconds(50.0, 0.3f), "rounded up to 10 s (116.7)")
     }
 
     @Test
@@ -435,4 +465,12 @@ class Object3dUiTest {
         val back = o.camera!!
         assertTrue(back.center.contentEquals(first.center) && back.distance == null, "double tap: the first view")
     }
+
+    /** No frame may still be rendering when the test ends (the JVM exits under a running render). */
+    private fun androidx.compose.ui.test.ComposeUiTest.closeViewerAndSettle(o: Object3dViewModel) {
+        runOnIdle { o.closeViewer() }
+        waitForIdle()
+        Thread.sleep(300)
+    }
+
 }

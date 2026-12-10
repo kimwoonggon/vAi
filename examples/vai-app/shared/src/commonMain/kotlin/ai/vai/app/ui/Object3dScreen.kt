@@ -107,12 +107,29 @@ private fun Running(o: Object3dViewModel) {
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f).testTag("obj3d_stage"))
+        Text("${(fraction * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
+            modifier = Modifier.testTag("obj3d_percent"))
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
         Text(tr("obj3d.elapsed", clock(secs)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.testTag("obj3d_elapsed"))
+            modifier = Modifier.weight(1f).testTag("obj3d_elapsed"))
+        val left = remainingSeconds(secs, fraction)
+        Text(if (left == null) tr("obj3d.remainingSoon") else tr("obj3d.remaining", clock(left)),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("obj3d_remaining"))
     }
     LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().testTag("obj3d_progress"))
     o.lastLog?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }
     OutlinedButton(onClick = { o.cancel() }, modifier = Modifier.testTag("obj3d_cancel")) { Text(tr("obj3d.cancel")) }
+}
+
+/**
+ * Time left from the time so far and the share of the job done, rounded up to 10 s; null until
+ * the shape flow has started (loading and the condition say little about the rest).
+ */
+fun remainingSeconds(elapsed: Double, fraction: Float): Double? {
+    if (fraction < 0.09f || fraction >= 1f || elapsed < 3.0) return null
+    val left = elapsed * (1.0 - fraction) / fraction
+    return kotlin.math.ceil(left / 10.0) * 10.0
 }
 
 @Composable
@@ -145,7 +162,15 @@ fun Object3dTab(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel)
         if (maxWidth < 840.dp) {
             // A phone: the controls take the screen; the 3D object opens over them (back closes it).
             if (o.viewerOpen) Object3dViewer(o)
-            else Object3dControls(o, vision, Modifier.fillMaxSize().verticalScroll(rememberScrollState()), compact = true)
+            else Column(Modifier.fillMaxSize()) {
+                Object3dControls(o, vision, Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), compact = true)
+                val jobScope = androidx.compose.runtime.rememberCoroutineScope()
+                if (!o.running) Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Button(onClick = { make3d(o, vision, jobScope) }, enabled = canMake3d(o, vision),
+                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
+                }
+            }
         } else Row(Modifier.fillMaxSize()) {
             Object3dControls(o, vision, Modifier.width(500.dp).fillMaxHeight())
             androidx.compose.material3.VerticalDivider()
@@ -184,11 +209,19 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             val photo = o.photo
             // A cutout (a PNG with a transparent background) is the object already; a plain photo is SAM 3.1's.
             val sam = photo?.cutout == null
-            val samMask = if (sam && photo != null && vision.imagePath == photo.path) vision.objectMask() else null
-            val canMake = unavailable == null && !o.running && !o.opening && photo != null &&
-                (if (sam) samMask != null && !vision.busy && !vision.clicking else o.photoMask() != null)
+            val canMake = canMake3d(o, vision)
             // The mode as SAM 3.1 has it: the box tool in Click is Box here (the tool row switches it too).
             val current = pickNow(o, vision)
+            // SAM 3.1 goes before SAM 3D runs; back on a plain photo it comes back by itself (once per
+            // photo and job state: a model that fails to load is not retried in a loop).
+            var reloaded by remember(photo, o.phase) { mutableStateOf(false) }
+            LaunchedEffect(photo, o.phase, o.running, vision.modelLoaded, vision.modelLoading) {
+                if (photo != null && sam && !o.running && !reloaded && !vision.modelLoaded && !vision.modelLoading) {
+                    reloaded = true
+                    vision.loadModel()
+                    if (vision.imagePath != photo.path) { vision.mode = ai.vai.app.vision.VisionMode.Single; vision.openImage(photo.path) }
+                }
+            }
             // How SAM 3.1 picks the object: text, + / − points, or a box (as in the Vision tab).
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().testTag("obj3d_pick")) {
                 ai.vai.app.object3d.Pick3d.entries.forEachIndexed { i, m ->
@@ -205,13 +238,9 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
                 if (platform.canCapture) OutlinedButton(onClick = { capture3dPhoto(platform, o, vision) },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_camera")) { Text(tr("vision.camera")) }
-                Button(onClick = {
-                    // SAM 3.1 goes first: its GPU memory and SAM 3D's together do not fit a phone (nor the emulator's
-                    // mappable memory). Its masks stay on the photo; picking again loads it again.
-                    if (sam) { val img = vision.image; val bits = samMask?.bits
-                        if (img != null && bits != null) jobScope.launch { vision.releaseModel(); o.start(img, bits) } }
-                    else jobScope.launch { vision.releaseModel(); o.startPhoto() }
-                }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
+                // A phone has it in the bar at the bottom (the thumb's reach), a wide window here.
+                if (!compact) Button(onClick = { make3d(o, vision, jobScope) }, enabled = canMake,
+                    modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
                 val pickTitle = tr("obj3d.openPly")
@@ -229,7 +258,7 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 photo == null -> null
                 sam && vision.modelLoading -> "obj3d.tab.samLoading"
                 sam && !vision.modelLoaded -> "obj3d.tab.samLoad"
-                sam && samMask == null -> when (current) {
+                sam && !(vision.imagePath == photo.path && vision.objectMask() != null) -> when (current) {
                     ai.vai.app.object3d.Pick3d.Text -> "obj3d.tab.textPick"
                     ai.vai.app.object3d.Pick3d.Click -> "obj3d.tab.clickPick"
                     ai.vai.app.object3d.Pick3d.Box -> "obj3d.tab.dragBox"
@@ -336,10 +365,23 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
                 TextButton(onClick = {
                     platform.pickSavePath("object-turn.gif")?.let { o.saveTurnGif(it) }
                 }, modifier = Modifier.testTag("obj3d_save_gif")) { Text(tr("obj3d.saveGif")) }
+                // Share: the turning object as a GIF (what a messenger shows), through the share sheet.
+                if (platform.canShareFiles) TextButton(onClick = {
+                    platform.sharePath("object-turn.gif")?.let { path -> o.saveTurnGif(path) { platform.shareFile(it, "image/gif") } }
+                }, modifier = Modifier.testTag("obj3d_share")) { Text(tr("obj3d.share")) }
             }
             HorizontalDivider()
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 SplatView(o, Modifier.fillMaxSize())
+                // A new object's turn, only while this view is on screen.
+                if (o.turnPending) LaunchedEffect(o.viewerPly) {
+                    var mine: ai.vai.app.object3d.OrbitCamera? = null
+                    repeat(90) {
+                        kotlinx.coroutines.delay(33)
+                        mine = o.turnStep(4f, mine) ?: run { o.turnPending = false; return@LaunchedEffect }
+                    }
+                    o.turnPending = false
+                }
                 Text(tr(if (platform.hasFilePicker) "obj3d.viewer.hint" else "obj3d.viewer.hint.touch"), style = MaterialTheme.typography.labelMedium, color = Color.White,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
                         .background(Color(0xB3191C20), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
@@ -449,6 +491,26 @@ private fun SavedPlyDialog(o: Object3dViewModel, platform: PlatformUi, onDismiss
 }
 
 private fun fixed1(x: Double) = ((x * 10).roundToInt() / 10.0).toString()
+
+/** True when the photo's object is ready for SAM 3D: a cutout, or SAM 3.1's mask on this photo. */
+fun canMake3d(o: Object3dViewModel, vision: VisionViewModel): Boolean {
+    val photo = o.photo ?: return false
+    if (o.backend.unavailableReason != null || o.running || o.opening) return false
+    if (photo.cutout != null) return true
+    return vision.imagePath == photo.path && vision.objectMask() != null && !vision.busy && !vision.clicking
+}
+
+/**
+ * Starts SAM 3D on the photo's object. SAM 3.1 goes first: its GPU memory and SAM 3D's together do
+ * not fit a phone (nor the emulator's mappable memory); its masks stay on the photo.
+ */
+fun make3d(o: Object3dViewModel, vision: VisionViewModel, scope: kotlinx.coroutines.CoroutineScope) {
+    val photo = o.photo ?: return
+    if (photo.cutout != null) { scope.launch { vision.releaseModel(); o.startPhoto() }; return }
+    val img = vision.image ?: return
+    val bits = vision.objectMask()?.bits ?: return
+    scope.launch { vision.releaseModel(); o.start(img, bits) }
+}
 
 /** The photo picker (desktop: a file dialog) into the 3D tab. */
 fun pick3dPhoto(platform: PlatformUi, o: Object3dViewModel, vision: VisionViewModel) =

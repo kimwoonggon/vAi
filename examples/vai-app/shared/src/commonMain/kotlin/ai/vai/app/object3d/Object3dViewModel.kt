@@ -135,7 +135,7 @@ class Object3dViewModel(
                 progress = Obj3dProgress(Obj3dStage.Done)
                 phase = Phase.Done
                 elapsedSeconds = t0.elapsedNow().inWholeMilliseconds / 1000.0
-                openViewer(r.plyPath)
+                openViewer(r.plyPath, turn = true)
             } catch (e: CancellationException) {
                 phase = Phase.Cancelled
                 throw e
@@ -199,7 +199,7 @@ class Object3dViewModel(
     fun savedPlys(extraDirs: List<String>): List<SavedPly> = io.savedPlys(extraDirs)
 
     /** Loads [plyPath] into the renderer and opens the viewer on it. */
-    fun openViewer(plyPath: String): Job = scope.launch {
+    fun openViewer(plyPath: String, turn: Boolean = false): Job = scope.launch {
         viewerError = null; saved = null
         viewerOpen = true
         viewerPly = plyPath
@@ -210,6 +210,7 @@ class Object3dViewModel(
             camera = OrbitCamera.framing(s.bounds)
             if (drawer == null) drawer = scope.launch { for (r in requests) drawNow() }
             requestFrame()
+            if (turn) turnPending = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -219,6 +220,7 @@ class Object3dViewModel(
 
     fun closeViewer() {
         viewerOpen = false
+        turnPending = false
         drawer?.cancel(); drawer = null
         val s = scene
         scene = null; frame = null; bounds = null; camera = null
@@ -232,7 +234,24 @@ class Object3dViewModel(
         requestFrame()
     }
 
+    /**
+     * A new object turns once by itself (about 3 s) so it reads as 3D at once. The view runs it
+     * ([turnStep] per frame) while it is on screen; a touch or any other camera change stops it.
+     */
+    var turnPending by mutableStateOf(false)
+
+    /** One step of the turn; false when the turn is over (the user moved the view, or it closed). */
+    fun turnStep(deg: Float, expected: OrbitCamera?): OrbitCamera? {
+        val c = camera ?: return null
+        if (dragging || !viewerOpen || (expected != null && c != expected)) return null
+        val next = c.copy(yawDeg = c.yawDeg + deg)
+        camera = next
+        requestFrame()
+        return next
+    }
+
     fun dragBy(dx: Float, dy: Float) {
+        turnPending = false
         val c = camera ?: return
         dragging = true
         camera = c.drag(dx, dy, viewH.toFloat().coerceAtLeast(1f))
@@ -312,7 +331,7 @@ class Object3dViewModel(
     }
 
     /** A turn around the object ([frameCount] frames, [size] px) as a looping GIF at [dest]. */
-    fun saveTurnGif(dest: String, frameCount: Int = 36, size: Int = 360): Job? {
+    fun saveTurnGif(dest: String, frameCount: Int = 36, size: Int = 360, onSaved: (String) -> Unit = {}): Job? {
         val s = scene ?: return null
         val c0 = camera ?: return null
         val bg = background
@@ -322,7 +341,7 @@ class Object3dViewModel(
                     (0 until frameCount).map { k -> s.render(c0.copy(yawDeg = c0.yawDeg + 360f * k / frameCount).matrix(size, size), size, size, bg) }
                 }
                 val ok = withContext(jobs) { io.writeGif(dest, frames, size, size, 1000 / 15) }
-                if (ok) saved = dest else viewerError = "GIF: no encoder on this platform"
+                if (ok) { saved = dest; onSaved(dest) } else viewerError = "GIF: no encoder on this platform"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {

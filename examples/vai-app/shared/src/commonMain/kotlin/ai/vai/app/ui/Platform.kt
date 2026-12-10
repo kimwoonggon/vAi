@@ -66,6 +66,15 @@ interface PlatformUi {
     fun saveMonitorCsv(csv: String): String? = null
 
     fun share(text: String) {}
+
+    /** Whether [shareFile] hands a file to other apps (Android's share sheet). */
+    val canShareFiles: Boolean get() = false
+
+    /** Where to write a file named [name] that is about to be shared, or null where nothing is shared. */
+    fun sharePath(name: String): String? = null
+
+    /** The share sheet for a file written to [sharePath]. */
+    fun shareFile(path: String, mime: String) {}
 }
 
 object NoPlatformUi : PlatformUi {
