@@ -64,43 +64,38 @@ class Object3dViewModel(
 
     val running get() = phase == Phase.Running
 
-    // ---- the 3D tab: a photo, the object as its cutout or a dragged box (no other model) ----
+    // ---- the 3D tab: a photo, the object as its cutout or SAM 3.1's mask ----
 
     /** The photo shown in the 3D tab. */
     var photo by mutableStateOf<Photo3d?>(null)
         private set
-    /** How the object is picked on a photo: a dragged box (no other model) or SAM 3.1 (text / clicks). */
-    var pick by mutableStateOf(Pick3d.Box)
-    /** The object as a box (image pixels), dragged on a photo without a cutout. */
-    var box by mutableStateOf<ai.vai.app.vision.Box?>(null)
+    /** How SAM 3.1 picks the object on a photo without a cutout: by text, by points, or by a box. */
+    var pick by mutableStateOf(Pick3d.Click)
     /** Why the last photo could not be opened. */
     var photoError by mutableStateOf<String?>(null)
         private set
     var opening by mutableStateOf(false)
         private set
 
-    /** The object for SAM 3D: the cutout, else the box; null: none yet. */
-    fun photoMask(): BooleanArray? {
-        val p = photo ?: return null
-        p.cutout?.let { return it }
-        val b = box ?: return null
-        val w = p.image.width; val h = p.image.height
-        val x0 = b.x0.toInt().coerceIn(0, w); val x1 = b.x1.toInt().coerceIn(0, w)
-        val y0 = b.y0.toInt().coerceIn(0, h); val y1 = b.y1.toInt().coerceIn(0, h)
-        if (x1 - x0 < 4 || y1 - y0 < 4) return null
-        return BooleanArray(w * h) { i -> val x = i % w; val y = i / w; x in x0 until x1 && y in y0 until y1 }
+    /** The photo's own object: its cutout (alpha); null: a plain photo (SAM 3.1 picks it). */
+    fun photoMask(): BooleanArray? = photo?.cutout
+
+    /** The ✕ on the photo: no photo (the last result stays to view). */
+    fun closePhoto() {
+        if (running) return
+        photo = null; photoError = null
+        if (phase != Phase.Done) phase = Phase.Idle
     }
 
-    /** Opens a photo; a cutout starts the job at once (box picking). */
-    fun openPhoto(path: String): Job = scope.launch {
+    /** Opens a photo, then [then] with it (the caller starts a cutout's job: SAM 3.1 has to go first). */
+    fun openPhoto(path: String, then: suspend (Photo3d) -> Unit = {}): Job = scope.launch {
         if (running) return@launch
         opening = true; photoError = null
         try {
             val p = withContext(jobs) { io.loadPhoto(path) }
-            photo = p; box = null
+            photo = p
             phase = Phase.Idle; result = null; error = null
-            // A cutout is the object already; picking with SAM 3.1 waits for its masks.
-            if (p.cutout != null && pick == Pick3d.Box) startPhoto()
+            then(p)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -341,8 +336,5 @@ class Object3dViewModel(
     }
 }
 
-/** How the 3D tab picks the object on a photo. */
-/** How the 3D tab picks the object: SAM 3.1 by text or by clicks (as in the Vision tab), or a dragged box (no other model). */
-enum class Pick3d { Text, Click, Box;
-    val usesSam: Boolean get() = this != Box
-}
+/** How SAM 3.1 picks the object in the 3D tab: a text prompt, + / − points, or a box (points refine it). */
+enum class Pick3d { Text, Click, Box }

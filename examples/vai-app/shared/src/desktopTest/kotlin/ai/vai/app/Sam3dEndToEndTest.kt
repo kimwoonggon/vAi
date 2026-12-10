@@ -83,21 +83,16 @@ class Sam3dEndToEndTest {
         runDesktopComposeUiTest(1280, 820, testTimeout = 150.minutes) {
             setContent { App(s, FakePlatform(images = listOf(image!!), export = out.path)) }
             if (prompt == "box") {
-                // The 3D tab alone (no SAM 3.1): open the photo, drag a box over its middle 80 %, Make 3D.
+                // The 3D tab with SAM 3.1's box: open the photo, a box over its middle 80 %, Make 3D.
                 onNodeWithTag("tab_Object3d").performClick()
+                onNodeWithTag("obj3d_pick_Box").performClick()   // loads SAM 3.1 by itself
                 onNodeWithTag("obj3d_tab_open").performClick()
-                waitFor(120_000, "photo") { o.photo != null || o.photoError != null }
+                waitFor(120_000, "photo") { (o.photo != null && vm.preview != null) || o.photoError != null }
                 assertNull(o.photoError)
-                waitForIdle()
-                onNodeWithTag("obj3d_tab_photo").performMouseInput {
-                    moveTo(Offset(width * 0.5f, height * 0.5f)); press()
-                    moveTo(Offset(width * 0.5f - 10f, height * 0.5f - 10f)); moveTo(Offset(width * 0.2f, height * 0.08f))
-                    moveTo(Offset(width * 0.21f, height * 0.09f)); release()
-                }
-                waitForIdle()
-                // Then the other corner: a fresh drag from the top-left corner to the bottom-right.
+                waitFor(600_000, "SAM 3.1") { vm.modelLoaded && !vm.busy }
                 val img = o.photo!!.image
-                runOnIdle { o.box = ai.vai.app.vision.Box(img.width * 0.1f, img.height * 0.1f, img.width * 0.9f, img.height * 0.98f) }
+                runOnIdle { vm.setBox(ai.vai.app.vision.Box(img.width * 0.1f, img.height * 0.1f, img.width * 0.9f, img.height * 0.98f)) }
+                waitFor(600_000, "box mask") { !vm.clicking && vm.objectMask() != null }
                 waitForIdle()
                 shot("40_e2e_segmented")
                 onNodeWithTag("obj3d_tab_make").performClick()

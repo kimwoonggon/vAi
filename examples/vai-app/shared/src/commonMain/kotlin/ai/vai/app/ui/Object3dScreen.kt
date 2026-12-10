@@ -52,6 +52,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -181,15 +182,18 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             if (unavailable != null) Text(tr("obj3d.unavailable", unavailable), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
             val photo = o.photo
-            val sam = o.pick.usesSam
-            val samMask = if (sam && vision.imagePath == photo?.path) vision.objectMask() else null
-            val canMake = unavailable == null && !o.running && !o.opening &&
+            // A cutout (a PNG with a transparent background) is the object already; a plain photo is SAM 3.1's.
+            val sam = photo?.cutout == null
+            val samMask = if (sam && photo != null && vision.imagePath == photo.path) vision.objectMask() else null
+            val canMake = unavailable == null && !o.running && !o.opening && photo != null &&
                 (if (sam) samMask != null && !vision.busy && !vision.clicking else o.photoMask() != null)
-            // How to pick the object: SAM 3.1 by text or by clicks (as in the Vision tab), or a dragged box.
+            // The mode as SAM 3.1 has it: the box tool in Click is Box here (the tool row switches it too).
+            val current = pickNow(o, vision)
+            // How SAM 3.1 picks the object: text, + / − points, or a box (as in the Vision tab).
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().testTag("obj3d_pick")) {
                 ai.vai.app.object3d.Pick3d.entries.forEachIndexed { i, m ->
-                    SegmentedButton(selected = o.pick == m, onClick = { choosePick(o, vision, m) },
-                        enabled = !o.running && (m != ai.vai.app.object3d.Pick3d.Click || !vision.modelLoaded || vision.supportsClicks),
+                    SegmentedButton(selected = current == m, onClick = { choosePick(o, vision, m) },
+                        enabled = !o.running && (m == ai.vai.app.object3d.Pick3d.Text || !vision.modelLoaded || vision.supportsClicks),
                         shape = SegmentedButtonDefaults.itemShape(i, ai.vai.app.object3d.Pick3d.entries.size),
                         modifier = Modifier.testTag("obj3d_pick_${m.name}")) { Text(tr("obj3d.pick.${m.name}"), maxLines = 1) }
                 }
@@ -197,13 +201,16 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
                 itemVerticalAlignment = Alignment.CenterVertically) {
                 // The picker straight from the click: a modal file dialog inside a coroutine breaks Compose's dispatcher.
-                OutlinedButton(onClick = { platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } } },
+                OutlinedButton(onClick = { pick3dPhoto(platform, o, vision) },
                     enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_open")) { Text(tr("obj3d.tab.open")) }
+                if (platform.canCapture) OutlinedButton(onClick = { capture3dPhoto(platform, o, vision) },
+                    enabled = !o.running && !o.opening, modifier = Modifier.testTag("obj3d_tab_camera")) { Text(tr("vision.camera")) }
                 Button(onClick = {
                     // SAM 3.1 goes first: its GPU memory and SAM 3D's together do not fit a phone (nor the emulator's
                     // mappable memory). Its masks stay on the photo; picking again loads it again.
                     if (sam) { val img = vision.image; val bits = samMask?.bits
-                        if (img != null && bits != null) jobScope.launch { vision.releaseModel(); o.start(img, bits) } } else o.startPhoto()
+                        if (img != null && bits != null) jobScope.launch { vision.releaseModel(); o.start(img, bits) } }
+                    else jobScope.launch { vision.releaseModel(); o.startPhoto() }
                 }, enabled = canMake, modifier = Modifier.testTag("obj3d_tab_make")) { Text(tr("obj3d.make")) }
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
@@ -222,11 +229,13 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 photo == null -> null
                 sam && vision.modelLoading -> "obj3d.tab.samLoading"
                 sam && !vision.modelLoaded -> "obj3d.tab.samLoad"
-                sam && samMask == null -> if (o.pick == ai.vai.app.object3d.Pick3d.Click) "obj3d.tab.clickPick" else "obj3d.tab.textPick"
+                sam && samMask == null -> when (current) {
+                    ai.vai.app.object3d.Pick3d.Text -> "obj3d.tab.textPick"
+                    ai.vai.app.object3d.Pick3d.Click -> "obj3d.tab.clickPick"
+                    ai.vai.app.object3d.Pick3d.Box -> "obj3d.tab.dragBox"
+                }
                 sam -> "obj3d.tab.samReady"
-                photo.cutout != null -> "obj3d.tab.cutout"
-                o.box == null -> "obj3d.tab.dragBox"
-                else -> "obj3d.tab.boxReady"
+                else -> "obj3d.tab.cutout"
             }
             step?.let { Text(tr(it), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_step")) }
             when {
@@ -241,19 +250,22 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("obj3d_tab_error")) }
             // A phone scrolls the controls: the photo gets a fixed height there.
             val photoMod = if (compact) Modifier.fillMaxWidth().height(440.dp) else Modifier.weight(1f).fillMaxWidth()
-            if (sam && photo != null) SamPicker(vision, photoMod, showModes = false)
-            else if (photo != null) PhotoWithBox(o, photo, photoMod)
-            else Box(photoMod.background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
-                .testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
-                Text(tr("obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
+            if (photo != null && sam) SamPicker(vision, photoMod, showModes = false, clickBox = true, onClose = { o.closePhoto() })
+            else if (photo != null) CutoutPhoto(o, photo, photoMod)
+            else Box(photoMod.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
+                .clickable(enabled = !o.running && !o.opening) {
+                    if (platform.canCapture) capture3dPhoto(platform, o, vision) else pick3dPhoto(platform, o, vision)
+                }.testTag("obj3d_tab_drop"), contentAlignment = Alignment.Center) {
+                Text(tr(if (platform.canCapture) "obj3d.tab.emptyMobile" else "obj3d.tab.empty"), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(24.dp))
             }
         }
     }
 }
 
-/** The photo, its object shown (outside dimmed), and a box dragged on it when it has no cutout. */
+/** A cutout photo: its object shown (outside dimmed), and ✕ to close it. */
 @Composable
-private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3d, modifier: Modifier) {
+private fun CutoutPhoto(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3d, modifier: Modifier) {
     val img = photo.image
     // At most ~1600 px on the long side for the screen.
     val step = maxOf(1, maxOf(img.width, img.height) / 1600)
@@ -271,44 +283,17 @@ private fun PhotoWithBox(o: Object3dViewModel, photo: ai.vai.app.object3d.Photo3
         }
         argbToImageBitmap(px, pw, ph)
     }
-    var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    // The fitted photo inside the panel: scale and offset (panel px per image px).
-    val fit = remember(size, img.width, img.height) {
-        if (size.width == 0 || size.height == 0) null else {
-            val sc = minOf(size.width.toFloat() / img.width, size.height.toFloat() / img.height)
-            Triple(sc, (size.width - img.width * sc) / 2f, (size.height - img.height * sc) / 2f)
-        }
-    }
-    fun toImage(p: androidx.compose.ui.geometry.Offset): androidx.compose.ui.geometry.Offset? = fit?.let { (sc, ox, oy) ->
-        androidx.compose.ui.geometry.Offset(((p.x - ox) / sc).coerceIn(0f, img.width.toFloat()), ((p.y - oy) / sc).coerceIn(0f, img.height.toFloat()))
-    }
-    Box(modifier.onSizeChanged { size = it }.testTag("obj3d_tab_photo")
-        .pointerInput(photo, o.running) {
-            if (photo.cutout != null || o.running) return@pointerInput
-            // From the press itself (detectDragGestures starts after the touch slop, so the box began late).
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val from = toImage(down.position) ?: return@awaitEachGesture
-                while (true) {
-                    val ev = awaitPointerEvent()
-                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                    val to = toImage(ch.position)
-                    if (to != null && (kotlin.math.abs(to.x - from.x) > 1f || kotlin.math.abs(to.y - from.y) > 1f))
-                        o.box = ai.vai.app.vision.Box(minOf(from.x, to.x), minOf(from.y, to.y), maxOf(from.x, to.x), maxOf(from.y, to.y))
-                    ch.consume()
-                    if (!ch.pressed) break
-                }
-            }
-        }) {
+    Box(modifier.testTag("obj3d_tab_photo")) {
         Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        val b = o.box
-        if (b != null && photo.cutout == null && fit != null) {
-            val (sc, ox, oy) = fit
-            val line = MaterialTheme.colorScheme.primary
-            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                drawRect(line, topLeft = androidx.compose.ui.geometry.Offset(ox + b.x0 * sc, oy + b.y0 * sc),
-                    size = androidx.compose.ui.geometry.Size((b.x1 - b.x0) * sc, (b.y1 - b.y0) * sc),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f))
+        if (!o.running) {
+            val closeDesc = tr("vision.close")
+            Box(Modifier.align(Alignment.TopEnd).padding(2.dp).size(44.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                .clickable(onClickLabel = closeDesc) { o.closePhoto() }.testTag("obj3d_photo_close"),
+                contentAlignment = Alignment.Center) {
+                Box(Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.6f), androidx.compose.foundation.shape.CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    Icon(androidx.compose.material.icons.Icons.Outlined.Close, closeDesc, Modifier.size(20.dp), tint = Color.White)
+                }
             }
         }
     }
@@ -465,20 +450,50 @@ private fun SavedPlyDialog(o: Object3dViewModel, platform: PlatformUi, onDismiss
 
 private fun fixed1(x: Double) = ((x * 10).roundToInt() / 10.0).toString()
 
-/** Opens a photo in the 3D tab; picking with SAM 3.1 opens it in SAM 3.1's photo too (one model, shared with the Vision tab). */
-fun open3dPhoto(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, path: String, photoToo: Boolean = true) {
-    if (photoToo) o.openPhoto(path)
-    if (o.pick.usesSam) {
-        vision.mode = ai.vai.app.vision.VisionMode.Single
-        vision.openImage(path)
+/** The photo picker (desktop: a file dialog) into the 3D tab. */
+fun pick3dPhoto(platform: PlatformUi, o: Object3dViewModel, vision: VisionViewModel) =
+    platform.pickImagesAsync(false) { paths -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } }
+
+/** The camera into the 3D tab: the first shot. */
+fun capture3dPhoto(platform: PlatformUi, o: Object3dViewModel, vision: VisionViewModel) =
+    platform.capturePhotos { paths, _ -> paths.firstOrNull()?.let { open3dPhoto(o, vision, it) } }
+
+/**
+ * Opens a photo in the 3D tab. A cutout starts its job at once (SAM 3.1 freed first: both do not
+ * fit a phone's GPU memory); a plain photo opens in SAM 3.1 too (loaded now if it is not).
+ */
+fun open3dPhoto(o: Object3dViewModel, vision: VisionViewModel, path: String) {
+    o.openPhoto(path) { p ->
+        if (p.cutout != null) { vision.releaseModel(); o.startPhoto() }
+        else choosePick(o, vision, pickNow(o, vision))
     }
 }
 
-/** Text or Click: SAM 3.1 in that input mode, loaded now if it is not (and the 3D photo opened in it). */
-fun choosePick(o: Object3dViewModel, vision: ai.vai.app.vision.VisionViewModel, m: ai.vai.app.object3d.Pick3d) {
+/** The mode SAM 3.1 is in, as the 3D tab names it. */
+fun pickNow(o: Object3dViewModel, vision: VisionViewModel): ai.vai.app.object3d.Pick3d = when {
+    o.pick == ai.vai.app.object3d.Pick3d.Text -> o.pick
+    vision.clickTool == ai.vai.app.vision.ClickTool.Box -> ai.vai.app.object3d.Pick3d.Box
+    else -> ai.vai.app.object3d.Pick3d.Click
+}
+
+/** Text, Click or Box: SAM 3.1 in that input mode and tool, loaded now if it is not, the 3D photo opened in it. */
+fun choosePick(o: Object3dViewModel, vision: VisionViewModel, m: ai.vai.app.object3d.Pick3d) {
     o.pick = m
-    if (!m.usesSam) return
-    vision.changeInputMode(if (m == ai.vai.app.object3d.Pick3d.Click) ai.vai.app.vision.InputMode.Click else ai.vai.app.vision.InputMode.Text)
+    when (m) {
+        ai.vai.app.object3d.Pick3d.Text -> vision.changeInputMode(ai.vai.app.vision.InputMode.Text)
+        ai.vai.app.object3d.Pick3d.Click -> {
+            vision.changeInputMode(ai.vai.app.vision.InputMode.Click)
+            if (vision.clickTool == ai.vai.app.vision.ClickTool.Box) vision.clickTool = ai.vai.app.vision.ClickTool.Positive
+        }
+        ai.vai.app.object3d.Pick3d.Box -> {
+            vision.changeInputMode(ai.vai.app.vision.InputMode.Click)
+            vision.clickTool = ai.vai.app.vision.ClickTool.Box
+        }
+    }
     if (!vision.modelLoaded && !vision.modelLoading) vision.loadModel()
-    o.photo?.let { if (vision.imagePath != it.path) open3dPhoto(o, vision, it.path, photoToo = false) }
+    val p = o.photo ?: return
+    if (p.cutout == null && vision.imagePath != p.path) {
+        vision.mode = ai.vai.app.vision.VisionMode.Single
+        vision.openImage(p.path)
+    }
 }

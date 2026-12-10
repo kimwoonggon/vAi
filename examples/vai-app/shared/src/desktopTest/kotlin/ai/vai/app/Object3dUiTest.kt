@@ -43,6 +43,7 @@ import ai.vai.app.object3d.OrbitCamera
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.doubleClick
@@ -247,31 +248,67 @@ class Object3dUiTest {
     }
 
     @Test
-    fun theTabTakesADraggedBox() = runDesktopComposeUiTest(1280, 820) {
+    fun theTabPicksWithSam31ByBoxAndClosesThePhoto() = runDesktopComposeUiTest(1280, 900) {
         assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
         val ply = File(TestEnv.resultDir, "synthetic-3d-box.ply").apply { parentFile.mkdirs() }
         SyntheticCloud(n = 2000).writePly(ply)
         val backend = ScriptedObjectTo3d(ply.path)
         val o = Object3dViewModel(backend, NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-box")), ui, worker, Dispatchers.IO)
-        val s = state(o)
+        val seg = object : ai.vai.app.vision.SegmentationBackend by StubSegmentationBackend() {
+            @Volatile var on = false
+            override val loaded get() = on
+            override fun load(fp16: Boolean, onProgress: (String) -> Unit) { on = true }
+            override fun close() { on = false }
+        }
+        val s = state(o, seg)
         setContent { App(s, FakePlatform(images = listOf(TestEnv.dogJpg.path))) }
         onNodeWithTag("tab_Object3d").performClick()
         onNodeWithTag("obj3d_tab_title").assertTextContains("SAM 3D Objects")
         shot("33_obj3d_tab_empty")
+        // Box: SAM 3.1's box prompt (the Click mode's box tool), not the box itself.
+        onNodeWithTag("obj3d_pick_Box").performClick()
         onNodeWithTag("obj3d_tab_open").performClick()
-        waitUntil(timeoutMillis = 30_000) { o.photo != null }
+        waitUntil(timeoutMillis = 30_000) { o.photo != null && s.vision.preview != null && s.vision.modelLoaded }
         waitForIdle()
-        assertTrue(!o.running, "a plain photo waits for a box")
+        assertTrue(!o.running, "a plain photo waits for SAM 3.1")
         onNodeWithTag("obj3d_tab_make").assertIsNotEnabled()
-        onNodeWithTag("obj3d_tab_photo").performMouseInput {
+        onNodeWithTag("vision_tool_Box").assertIsSelected()
+        onNodeWithTag("vision_canvas").performMouseInput {
             moveTo(center - Offset(120f, 120f)); press(); moveTo(center); moveTo(center + Offset(120f, 140f)); release()
         }
+        waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.objectMask() != null }
         waitForIdle()
-        assertTrue(o.box != null, "the drag made a box")
+        assertTrue(s.vision.clickBox != null, "the drag is SAM 3.1's box")
         onNodeWithTag("obj3d_tab_make").assertIsEnabled()
         shot("34_obj3d_tab_box")
+        // A − point inside the box takes part of it away; Undo brings it back.
+        val before = s.vision.objectMask()!!.bits.count { it }
+        onNodeWithTag("vision_tool_Negative").performClick()
+        onNodeWithTag("obj3d_pick_Click").assertIsSelected()
+        onNodeWithTag("vision_canvas").performMouseInput { moveTo(center); press(); release() }
+        waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.points.isNotEmpty() }
+        waitForIdle()
+        assertTrue(s.vision.objectMask()!!.bits.count { it } < before, "the − point removed some of the object")
+        onNodeWithTag("vision_click_undo").performClick()
+        waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.points.isEmpty() }
+        // ✕ closes the photo: the tab is empty again and opens another one.
+        onNodeWithTag("vision_photo_close").performClick()
+        waitForIdle()
+        assertEquals(null, o.photo)
+        onNodeWithTag("obj3d_tab_drop").assertExists()
+        onNodeWithTag("obj3d_tab_make").assertIsNotEnabled()
+        onNodeWithTag("obj3d_tab_open").performClick()
+        waitUntil(timeoutMillis = 30_000) { o.photo != null && s.vision.preview != null }
+        waitForIdle()
+        onNodeWithTag("obj3d_pick_Box").performClick()
+        onNodeWithTag("vision_canvas").performMouseInput {
+            moveTo(center - Offset(120f, 120f)); press(); moveTo(center); moveTo(center + Offset(120f, 140f)); release()
+        }
+        waitUntil(timeoutMillis = 30_000) { !s.vision.clicking && s.vision.objectMask() != null }
+        waitForIdle()
         onNodeWithTag("obj3d_tab_make").performClick()
         waitUntil(timeoutMillis = 30_000) { o.running }
+        assertTrue(!s.vision.modelLoaded, "SAM 3.1 went first")
         backend.gate.countDown()
         waitUntil(timeoutMillis = 60_000) { o.viewerOpen || o.viewerError != null }
         assertEquals(null, o.viewerError)

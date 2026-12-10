@@ -385,11 +385,11 @@ private fun PhotoArea(vm: VisionViewModel, modifier: Modifier, onSheet: () -> Un
 
 /** The tools right under the photo: what a tap does now (Click) or the concept (Text). */
 @Composable
-private fun ToolRow(vm: VisionViewModel, compact: Boolean) {
+private fun ToolRow(vm: VisionViewModel, compact: Boolean, clickBox: Boolean = false) {
     when {
         vm.mode == VisionMode.Batch -> PromptRow(vm, batch = true)
         vm.preview == null -> if (compact) SourceButtons(vm)
-        vm.inputMode == InputMode.Click -> if (vm.supportsClicks) ClickToolRow(vm)
+        vm.inputMode == InputMode.Click -> if (vm.supportsClicks) ClickToolRow(vm, withBox = clickBox)
             else Text(tr("vision.click.unsupported"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         else -> {
             PromptRow(vm, batch = false)
@@ -440,13 +440,13 @@ private fun SourceButtons(vm: VisionViewModel) {
 
 /** ＋ 포인트 / − 포인트 / 박스, then Undo and Clear. */
 @Composable
-private fun ClickToolRow(vm: VisionViewModel) {
+private fun ClickToolRow(vm: VisionViewModel, withBox: Boolean = false) {
     val any = vm.points.isNotEmpty() || vm.clickBox != null
     val group = tr("vision.tool.group")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SingleChoiceSegmentedButtonRow(Modifier.weight(1f).semantics { contentDescription = group }) {
-            // Points only: boxes are drawn in Text mode.
-            val tools = listOf(ClickTool.Positive, ClickTool.Negative)
+            // The Vision tab: points only (boxes are drawn in Text mode); the 3D tab adds the box.
+            val tools = if (withBox) ClickTool.entries.toList() else listOf(ClickTool.Positive, ClickTool.Negative)
             tools.forEachIndexed { i, t ->
                 val on = vm.clickTool == t
                 val desc = tr("vision.tool.desc.${t.name}")
@@ -582,7 +582,7 @@ private fun ExemplarHelp(vm: VisionViewModel) {
 // ---- the photo ----------------------------------------------------------------------------
 
 @Composable
-private fun OverlayView(vm: VisionViewModel) {
+private fun OverlayView(vm: VisionViewModel, onClose: () -> Unit = {}) {
     val preview = vm.preview ?: return
     val shape = RoundedCornerShape(16.dp)
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
@@ -665,8 +665,30 @@ private fun OverlayView(vm: VisionViewModel) {
         val input = if (img == null || encoding) Modifier else if (view) peekInput else if (boxMode) boxInput else if (!clickMode) Modifier else Modifier.testTag("vision_click_canvas").pointerInput("click", img) {
             val slop = viewConfiguration.touchSlop
             val longMs = viewConfiguration.longPressTimeoutMillis
+            val minBox = 16.dp.toPx()
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                if (vm.clickTool == ClickTool.Box) {
+                    // The box tool: the photo is the drag's from the first touch; the box is the
+                    // object's extent for SAM 3.1 (points still refine it).
+                    down.consume()
+                    var end = down.position
+                    var released = false
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        end = ch.position
+                        ch.consume()
+                        if (!ch.pressed) { released = true; break }
+                        drag = down.position to end
+                    }
+                    drag = null
+                    if (released && kotlin.math.abs(end.x - down.position.x) >= minBox && kotlin.math.abs(end.y - down.position.y) >= minBox) {
+                        val a = toImage(down.position, size); val b = toImage(end, size)
+                        vm.setBox(ImgBox(a.x, a.y, b.x, b.y))
+                    }
+                    return@awaitEachGesture
+                }
                 val secondary = currentEvent.buttons.isSecondaryPressed
                 var last = down.position
                 var dragging = false
@@ -676,7 +698,7 @@ private fun OverlayView(vm: VisionViewModel) {
                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                     last = ch.position
                     if (!dragging && (last - down.position).getDistance() > slop) dragging = true
-                    if (dragging) break   // points only: a drag places nothing (boxes are Text mode's)
+                    if (dragging) break   // the point tools: a drag places nothing (the Box tool draws)
                     if (!ch.pressed) { up = true; break }
                 }
                 val held = (currentEvent.changes.firstOrNull()?.uptimeMillis ?: down.uptimeMillis) - down.uptimeMillis
@@ -799,7 +821,7 @@ private fun OverlayView(vm: VisionViewModel) {
         // 8 dp in from the corner; kept in view mode too. Touches in it are the button's.
         val closeDesc = tr("vision.close")
         Box(Modifier.align(Alignment.TopEnd).padding(2.dp).size(44.dp).clip(CircleShape)
-            .clickable(onClickLabel = closeDesc, role = androidx.compose.ui.semantics.Role.Button) { vm.closeImage() }
+            .clickable(onClickLabel = closeDesc, role = androidx.compose.ui.semantics.Role.Button) { vm.closeImage(); onClose() }
             .semantics { contentDescription = closeDesc }.testTag("vision_photo_close"),
             contentAlignment = Alignment.Center) {
             Box(Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.6f), CircleShape), contentAlignment = Alignment.Center) {
@@ -1324,7 +1346,8 @@ private fun EncodeStages(vm: VisionViewModel, modifier: Modifier = Modifier) {
 
 /** SAM 3.1 inside the 3D tab: its model line and Load, text or clicks, and the photo with its masks. */
 @Composable
-internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier, showModes: Boolean = true) {
+internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier, showModes: Boolean = true, clickBox: Boolean = false,
+                       onClose: () -> Unit = {}) {
     // Loaded: one line (the photo needs the room); otherwise the card with Load.
     if (vm.modelLoaded && !vm.modelLoading) Row(verticalAlignment = Alignment.CenterVertically) {
         Text("SAM 3.1", style = MaterialTheme.typography.titleSmall); Spacer(Modifier.width(10.dp))
@@ -1346,8 +1369,8 @@ internal fun SamPicker(vm: VisionViewModel, photoModifier: Modifier, showModes: 
                 }
             }
         }
-        ToolRow(vm, compact = false)
+        ToolRow(vm, compact = false, clickBox = clickBox)
         StatusRow(vm)
     }
-    Box(photoModifier.testTag("obj3d_sam_photo")) { if (vm.preview != null) OverlayView(vm) }
+    Box(photoModifier.testTag("obj3d_sam_photo")) { if (vm.preview != null) OverlayView(vm, onClose) }
 }
