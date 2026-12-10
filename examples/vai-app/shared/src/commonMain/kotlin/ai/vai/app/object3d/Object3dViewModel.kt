@@ -331,21 +331,34 @@ class Object3dViewModel(
     }
 
     /** A turn around the object ([frameCount] frames, [size] px) as a looping GIF at [dest]. */
-    fun saveTurnGif(dest: String, frameCount: Int = 36, size: Int = 360, onSaved: (String) -> Unit = {}): Job? {
+    /** True while a turning GIF is being made (its buttons wait). */
+    var gifBusy by mutableStateOf(false)
+        private set
+
+    /**
+     * The turning GIF to [dest]. [onSaved] instead of the "saved" note: a share writes to the app's
+     * cache, a path that means nothing to the user.
+     */
+    fun saveTurnGif(dest: String, frameCount: Int = 36, size: Int = 360, onSaved: ((String) -> Unit)? = null): Job? {
         val s = scene ?: return null
+        if (gifBusy) return null
         val c0 = camera ?: return null
         val bg = background
+        gifBusy = true
         return scope.launch {
             try {
                 val frames = withContext(worker) {
                     (0 until frameCount).map { k -> s.render(c0.copy(yawDeg = c0.yawDeg + 360f * k / frameCount).matrix(size, size), size, size, bg) }
                 }
                 val ok = withContext(jobs) { io.writeGif(dest, frames, size, size, 1000 / 15) }
-                if (ok) { saved = dest; onSaved(dest) } else viewerError = "GIF: no encoder on this platform"
+                if (!ok) viewerError = "GIF: no encoder on this platform"
+                else if (onSaved != null) onSaved(dest) else saved = dest
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 viewerError = e.message ?: e.toString()
+            } finally {
+                gifBusy = false
             }
         }
     }

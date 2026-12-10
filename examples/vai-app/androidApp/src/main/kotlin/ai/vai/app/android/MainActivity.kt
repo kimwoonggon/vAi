@@ -277,6 +277,15 @@ class MainActivity : ComponentActivity() {
      */
     private fun openFromIntent(intent: android.content.Intent) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        // Debug only: a photo into the 3D tab exactly as its Open button does (the runner cannot drive
+        // the system photo picker).
+        intent.getStringExtra("open3d")?.let { path ->
+            val s = state ?: return
+            val o = s.object3d ?: return
+            s.tab = ai.vai.app.ui.Tab.Object3d
+            ai.vai.app.ui.open3dPhoto(o, s.vision, path)
+            return
+        }
         // Debug only: a WAV through the voice tab's frame pipeline (repeatable QA without a microphone);
         // --ei asrCapMs N sets the longest segment first, --es asrVad gpu|cpu where Silero VAD runs.
         intent.getStringExtra("asrWav")?.let { wav ->

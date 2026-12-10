@@ -1,7 +1,8 @@
 /*=============================================================================
   Written by   (contributor)
   3D           Object3dIo on Android: the jobs under the app's files, the
-               RGBA PNG by Bitmap.compress, a cutout from a PNG's alpha.
+               RGBA PNG by Bitmap.compress, a cutout from a PNG's alpha, the
+               turning GIF by GifEncoder.
 =============================================================================*/
 
 package ai.vai.app.object3d
@@ -24,6 +25,13 @@ class AndroidObject3dIo(private val root: File) : Object3dIo {
         File(path).parentFile?.mkdirs()
         File(path).outputStream().use { check(bmp.compress(Bitmap.CompressFormat.PNG, 100, it)) { "PNG encode failed" } }
         bmp.recycle()
+    }
+
+    // Android has no GIF writer: the plain-Kotlin one.
+    override fun writeGif(path: String, frames: List<IntArray>, width: Int, height: Int, delayMs: Int): Boolean {
+        File(path).parentFile?.mkdirs()
+        File(path).writeBytes(GifEncoder.encode(frames, width, height, delayMs))
+        return true
     }
 
     override fun loadPhoto(path: String): Photo3d {

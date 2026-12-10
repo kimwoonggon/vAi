@@ -364,11 +364,13 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
                 }, modifier = Modifier.testTag("obj3d_save_ply")) { Text(tr("obj3d.savePly")) }
                 TextButton(onClick = {
                     platform.pickSavePath("object-turn.gif")?.let { o.saveTurnGif(it) }
-                }, modifier = Modifier.testTag("obj3d_save_gif")) { Text(tr("obj3d.saveGif")) }
+                }, enabled = !o.gifBusy, modifier = Modifier.testTag("obj3d_save_gif")) { Text(tr("obj3d.saveGif")) }
                 // Share: the turning object as a GIF (what a messenger shows), through the share sheet.
                 if (platform.canShareFiles) TextButton(onClick = {
                     platform.sharePath("object-turn.gif")?.let { path -> o.saveTurnGif(path) { platform.shareFile(it, "image/gif") } }
-                }, modifier = Modifier.testTag("obj3d_share")) { Text(tr("obj3d.share")) }
+                }, enabled = !o.gifBusy, modifier = Modifier.testTag("obj3d_share")) {
+                    Text(tr(if (o.gifBusy) "obj3d.gifBusy" else "obj3d.share"))
+                }
             }
             HorizontalDivider()
             Box(Modifier.weight(1f).fillMaxWidth()) {
