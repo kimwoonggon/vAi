@@ -47,7 +47,7 @@ import kotlin.test.assertTrue
 val RECORDED_SAM3D_LOG = """
 [vai3d] stage load
 2026-12-09 00:02:11.402 +09:00 | INFO     | sam3d_objects.pipeline.inference_pipeline:set_attention_backend:17 - GPU name is CPU
-/Users/x/.sam3d-venv/lib/python3.11/site-packages/moge/model/v1.py:171: UserWarning: The following deprecated/invalid arguments are ignored: {'output_mask': True, 'split_head': True}
+/opt/venv/lib/python3.11/site-packages/moge/model/v1.py:171: UserWarning: The following deprecated/invalid arguments are ignored: {'output_mask': True, 'split_head': True}
 2026-12-09 00:02:25.880 +09:00 | INFO     | sam3d_objects.model.io:load_model_from_checkpoint:158 - Loading checkpoint from /w/ss_generator.ckpt
 [vai3d] stage condition
 2026-12-09 00:03:02.115 +09:00 | INFO     | sam3d_objects.pipeline.inference_pipeline:get_condition_input:633 - Running condition embedder ...
