@@ -104,7 +104,12 @@ interface Object3dIo {
     fun writeGif(path: String, frames: List<IntArray>, width: Int, height: Int, delayMs: Int): Boolean = false
     /** A photo for the 3D tab; a cutout (transparent background) gives its alpha as the object. Throws on a non-photo. */
     fun loadPhoto(path: String): Photo3d = throw UnsupportedOperationException("photos are not opened here")
+    /** The PLYs this app made or saved: the jobs' and those in [extraDirs], newest first (none where not listed). */
+    fun savedPlys(extraDirs: List<String> = emptyList()): List<SavedPly> = emptyList()
 }
+
+/** A PLY found by [Object3dIo.savedPlys]: [photo] the job's input when there is one (for a thumbnail). */
+data class SavedPly(val path: String, val name: String, val modifiedMs: Long, val bytes: Long, val photo: String?)
 
 /** A photo opened in the 3D tab: [image] opaque; [cutout] the object when the file has a transparent background. */
 class Photo3d(val path: String, val image: ai.vai.app.vision.RgbImage, val cutout: BooleanArray?)

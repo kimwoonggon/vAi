@@ -52,6 +52,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.test.swipe
 import kotlinx.coroutines.Dispatchers
@@ -360,5 +361,41 @@ class Object3dUiTest {
             }.apply { isDaemon = true; start() }
             return DesktopCamera.Endpoint(appReads, appWrites) { running = false }
         }
+    }
+
+    /** Touch: a pinch zooms, two fingers moving together pan, a double tap puts the view back; the hint says so. */
+    @Test
+    fun theViewerTakesPinchAndTwoFingerPan() = runDesktopComposeUiTest(420, 860) {
+        assumeTrue("libvai_app not built: ${VaiNative.loadError}", VaiNative.available)
+        val ply = File(TestEnv.resultDir, "synthetic-3d-touch.ply").apply { parentFile.mkdirs() }
+        SyntheticCloud(n = 2000).writePly(ply)
+        val o = Object3dViewModel(ScriptedObjectTo3d(ply.path), NativeSplatRenderer, DesktopObject3dIo(File(TestEnv.resultDir, "sam3d-jobs-touch")), ui, worker, Dispatchers.IO)
+        setContent { App(state(o), FakePlatform(file = ply.path, filePicker = false)) }
+        onNodeWithTag("tab_Object3d").performClick()
+        o.openViewer(ply.path)
+        waitUntil(timeoutMillis = 60_000) { o.viewerError != null || (o.viewerOpen && o.frame != null) }
+        assertEquals(null, o.viewerError)
+        waitForIdle()
+        onNodeWithText(ai.vai.app.i18n.Strings.get(Lang.KO, "obj3d.viewer.hint.touch")).assertIsDisplayed()
+        val first = o.camera!!
+        onNodeWithTag("obj3d_canvas").performTouchInput {
+            pinch(center - Offset(40f, 0f), center - Offset(160f, 0f), center + Offset(40f, 0f), center + Offset(160f, 0f), 400)
+        }
+        waitForIdle()
+        val zoomed = o.camera!!
+        assertTrue(zoomed.currentDistance < first.currentDistance * 0.5f, "spread 80 -> 320 px: much closer (${zoomed.currentDistance} vs ${first.currentDistance})")
+        assertTrue(zoomed.yawDeg == first.yawDeg && zoomed.pitchDeg == first.pitchDeg, "a pinch does not turn it")
+        onNodeWithTag("obj3d_canvas").performTouchInput {
+            pinch(center - Offset(60f, 0f), center + Offset(40f, 0f), center + Offset(60f, 0f), center + Offset(160f, 0f), 400)
+        }
+        waitForIdle()
+        val panned = o.camera!!
+        assertTrue(!panned.center.contentEquals(zoomed.center), "two fingers moving together pan")
+        assertEquals(zoomed.currentDistance, panned.currentDistance, zoomed.currentDistance * 0.05f, "same spread: same distance")
+        shot("38_obj3d_viewer_touch")
+        onNodeWithTag("obj3d_canvas").performTouchInput { doubleClick(center) }
+        waitForIdle()
+        val back = o.camera!!
+        assertTrue(back.center.contentEquals(first.center) && back.distance == null, "double tap: the first view")
     }
 }

@@ -53,6 +53,8 @@ interface PlatformUi {
 
     /** A file with one of [extensions] the user picks, or null (none where there is no picker). */
     fun pickFile(title: String, extensions: Set<String>): String? = null
+    /** False where [pickFile] has no picker (Android): the screens list what the app saved instead. */
+    val hasFilePicker: Boolean get() = true
 
     /** An audio file the user picks (a local copy on Android), or null. */
     fun pickAudioAsync(onPicked: (String?) -> Unit) = onPicked(null)

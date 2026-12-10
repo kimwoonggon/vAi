@@ -200,6 +200,9 @@ class Object3dViewModel(
     private val requests = Channel<Unit>(Channel.CONFLATED)
     private var drawer: Job? = null
 
+    /** The PLYs the app made (its jobs) or saved into [extraDirs], newest first. */
+    fun savedPlys(extraDirs: List<String>): List<SavedPly> = io.savedPlys(extraDirs)
+
     /** Loads [plyPath] into the renderer and opens the viewer on it. */
     fun openViewer(plyPath: String): Job = scope.launch {
         viewerError = null; saved = null
@@ -250,6 +253,14 @@ class Object3dViewModel(
     fun zoomBy(notches: Float) {
         val c = camera ?: return
         camera = c.zoom(notches)
+        requestFrame()
+    }
+
+    /** Two fingers: [scale] from the pinch, (dx, dy) the move of their midpoint. */
+    fun pinchBy(scale: Float, dx: Float, dy: Float) {
+        val c = camera ?: return
+        dragging = true
+        camera = c.pinch(scale).pan(dx, dy, minOf(viewW, viewH).toFloat().coerceAtLeast(1f))
         requestFrame()
     }
 

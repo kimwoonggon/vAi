@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
                     env.debugStubAsr = intent?.getBooleanExtra("stubAsr", false) == true
                 }
                 state = env.appState(lifecycleScope, audio)
+                keepJobsAlive(state!!)
                 intent?.getStringExtra("selftest")?.let { runSelfTest(it) }
                 intent?.let { openFromIntent(it) }
                 if (debuggable) startQaLog(state!!)
@@ -164,6 +165,17 @@ class MainActivity : ComponentActivity() {
      * ms, every instance's score and box), and each opened image as decoded (files/qa/<name>.png),
      * so the desktop demo can run on exactly these pixels (camera JPEGs, EXIF applied).
      */
+    /** While a 3D job runs, a foreground service keeps the process alive if the app is left. */
+    private fun keepJobsAlive(s: AppState) {
+        lifecycleScope.launch {
+            androidx.compose.runtime.snapshotFlow { s.object3d?.running == true }.collect { running ->
+                if (running) {
+                    runCatching { JobService.start(this@MainActivity, "SAM 3D Objects", ai.vai.app.i18n.Strings.get(s.lang, "obj3d.job.running")) }
+                } else JobService.stop(this@MainActivity)
+            }
+        }
+    }
+
     private fun startQaLog(s: AppState) {
         val qaDir = File(filesDir, "qa").apply { mkdirs() }
         // Vision: each photo encode's stages in ms (resize on the CPU, ViT + FPN on the GPU).

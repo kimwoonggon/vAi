@@ -137,4 +137,5 @@ class AndroidPlatform(private val activity: ComponentActivity, private val env: 
     }.getOrNull()
 
     override fun exportDir(): String = env.exportDir.path
+    override val hasFilePicker: Boolean get() = false
 }

@@ -67,7 +67,10 @@ class FakePlatform(
     var folder: String? = null,
     val export: String = File(TestEnv.resultDir, "exports").path,
     var file: String? = null,
+    /** False: like Android (no file picker; the 3D tab lists saved PLYs, the viewer gives touch hints). */
+    val filePicker: Boolean = true,
 ) : PlatformUi {
+    override val hasFilePicker: Boolean get() = filePicker
     override fun pickImages(multiple: Boolean) = images
     override fun pickFile(title: String, extensions: Set<String>) = file
     override fun pickFolder() = folder

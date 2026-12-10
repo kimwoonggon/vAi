@@ -46,4 +46,22 @@ class AndroidObject3dIo(private val root: File) : Object3dIo {
     override fun copyFile(from: String, to: String) {
         File(from).copyTo(File(to), overwrite = true)
     }
+
+    override fun savedPlys(extraDirs: List<String>): List<SavedPly> {
+        fun ply(f: File) = f.isFile && f.name.endsWith(".ply", ignoreCase = true)
+        val found = mutableListOf<SavedPly>()
+        // A job: jobs/<job>/<name>.ply, its photo jobs/<job>/input.png.
+        root.listFiles()?.filter { it.isDirectory }?.forEach { job ->
+            val photo = File(job, "input.png").takeIf { it.isFile }?.path
+            job.listFiles()?.filter(::ply)?.forEach { found += SavedPly(it.path, when_(it.lastModified()), it.lastModified(), it.length(), photo) }
+        }
+        extraDirs.map(::File).forEach { d ->
+            d.listFiles()?.filter(::ply)?.forEach { found += SavedPly(it.path, it.name, it.lastModified(), it.length(), null) }
+        }
+        return found.sortedByDescending { it.modifiedMs }
+    }
+
+    /** A job's name in the list: when it finished, in the phone's own format. */
+    private fun when_(ms: Long): String =
+        java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(ms))
 }

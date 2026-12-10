@@ -24,6 +24,14 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ListItem
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -67,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -199,8 +208,12 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                 if (o.result != null && !o.running) OutlinedButton(onClick = { o.result?.let { o.openViewer(it.plyPath) } },
                     modifier = Modifier.testTag("obj3d_tab_view")) { Text(tr("obj3d.view")) }
                 val pickTitle = tr("obj3d.openPly")
-                TextButton(onClick = { platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) } },
-                    modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
+                var listing by remember { mutableStateOf(false) }
+                TextButton(onClick = {
+                    if (platform.hasFilePicker) platform.pickFile(pickTitle, setOf("ply"))?.let { o.openViewer(it) }
+                    else listing = true
+                }, modifier = Modifier.testTag("obj3d_open_ply")) { Text(pickTitle) }
+                if (listing) SavedPlyDialog(o, platform, onDismiss = { listing = false })
             }
             // What to do next, in one line.
             val step = when {
@@ -342,7 +355,7 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
             HorizontalDivider()
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 SplatView(o, Modifier.fillMaxSize())
-                Text(tr("obj3d.viewer.hint"), style = MaterialTheme.typography.labelMedium, color = Color.White,
+                Text(tr(if (platform.hasFilePicker) "obj3d.viewer.hint" else "obj3d.viewer.hint.touch"), style = MaterialTheme.typography.labelMedium, color = Color.White,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
                         .background(Color(0xB3191C20), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
                 o.viewerError?.let {
@@ -360,25 +373,42 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
     }
 }
 
-/** The splat image, drawn by the view model on demand; drag / wheel / double-click drive its camera. */
+/** The splat image, drawn by the view model on demand; drag / pinch / wheel / double-click drive its camera. */
 @Composable
 private fun SplatView(o: Object3dViewModel, modifier: Modifier) {
     val f = o.frame
     val bitmap = remember(f) { f?.let { argbToImageBitmap(it.argb, it.width, it.height) } }
-    val desc = tr("obj3d.viewer.hint")
+    val desc = tr(if (LocalPlatform.current.hasFilePicker) "obj3d.viewer.hint" else "obj3d.viewer.hint.touch")
     Box(modifier.onSizeChanged { o.resize(it.width, it.height) }
         .semantics { contentDescription = desc }
         .testTag("obj3d_canvas")
         .pointerInput(o) {
-            // Drag: orbit (one pointer).
+            // One finger (or the mouse): orbit. Two fingers: pinch zooms, their midpoint pans.
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 var last = down.position
                 var moved = false
+                var pair: Pair<Offset, Float>? = null   // the last two-finger midpoint and spread
                 while (true) {
                     val ev = awaitPointerEvent()
-                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!ch.pressed) break
+                    val held = ev.changes.filter { it.pressed }
+                    if (held.isEmpty()) break
+                    if (held.size >= 2) {
+                        val a = held[0].position; val b = held[1].position
+                        val mid = (a + b) / 2f; val spread = (a - b).getDistance()
+                        val p = pair
+                        if (p != null && p.second > 0f && spread > 0f) {
+                            val d = mid - p.first
+                            o.pinchBy(spread / p.second, d.x, d.y)
+                            moved = true
+                        }
+                        pair = mid to spread
+                        ev.changes.forEach { it.consume() }
+                        continue
+                    }
+                    // Back to one finger: carry on orbiting from where it is (no jump).
+                    val ch = held[0]
+                    if (pair != null) { pair = null; last = ch.position; continue }
                     val d = ch.position - last
                     if (moved || d.getDistance() > viewConfiguration.touchSlop / 2) {
                         moved = true
@@ -406,6 +436,31 @@ private fun SplatView(o: Object3dViewModel, modifier: Modifier) {
         }) {
         if (bitmap != null) Image(bitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
     }
+}
+
+/** Where there is no file picker (Android): the PLYs the app made or saved, newest first, with the job's photo. */
+@Composable
+private fun SavedPlyDialog(o: Object3dViewModel, platform: PlatformUi, onDismiss: () -> Unit) {
+    val items = remember { o.savedPlys(listOf(platform.exportDir())) }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(tr("obj3d.openPly").trimEnd('…')) },
+        text = {
+            if (items.isEmpty()) Text(tr("obj3d.saved.none"))
+            else LazyColumn(Modifier.heightIn(max = 420.dp).testTag("obj3d_saved_list")) {
+                items(items, key = { it.path }) { p ->
+                    val thumb = remember(p.photo) { p.photo?.let { platform.thumbnail(it, 128) } }
+                    ListItem(
+                        headlineContent = { Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { Text(tr("obj3d.saved.size", fixed1(p.bytes / 1e6))) },
+                        leadingContent = {
+                            if (thumb != null) Image(thumb, null, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                            else Icon(Icons.Outlined.ViewInAr, null, Modifier.size(48.dp))
+                        },
+                        modifier = Modifier.clickable { onDismiss(); o.openViewer(p.path) }.testTag("obj3d_saved_item"))
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("obj3d.viewer.close")) } })
 }
 
 private fun fixed1(x: Double) = ((x * 10).roundToInt() / 10.0).toString()

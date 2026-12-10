@@ -2,8 +2,9 @@
   Written by   (contributor)
   3D           The viewer's camera: an orbit around the object's centre.
                Drag turns it (yaw about the up axis, pitch kept short of the
-               poles), the wheel zooms (distance, kept within reach), a
-               double-click goes back to the first view. [matrix] is the splat
+               poles), the wheel or a pinch zooms (distance, kept within
+               reach), two fingers pan, a double-click or double-tap goes
+               back to the first view. [matrix] is the splat
                renderer's 20-float camera: world-to-camera 4x4 row-major in
                OpenCV axes (x right, y down, z forward), then fx, fy, cx, cy.
 
@@ -30,6 +31,8 @@ data class OrbitCamera(
     /** null: the distance that fits the object ([fitDistance]). */
     val distance: Float? = null,
     val fovYDeg: Float = 40f,
+    /** Where [reset] puts the centre back (a two-finger pan moves [center]). */
+    val home: FloatArray = center.copyOf(),
 ) {
     val fitDistance: Float get() = 1.05f * radius / sin((fovYDeg / 2f).toRad()).coerceAtLeast(1e-3f)
     val currentDistance: Float get() = distance ?: fitDistance
@@ -44,7 +47,25 @@ data class OrbitCamera(
     fun zoom(notches: Float): OrbitCamera =
         copy(distance = (currentDistance * exp(0.12f * notches)).coerceIn(fitDistance * 0.15f, fitDistance * 8f))
 
-    fun reset(): OrbitCamera = copy(yawDeg = DEFAULT_YAW, pitchDeg = DEFAULT_PITCH, distance = null)
+    /** A pinch: [scale] > 1 spreads the fingers, so the object comes closer (same limits as [zoom]). */
+    fun pinch(scale: Float): OrbitCamera =
+        copy(distance = (currentDistance / scale.coerceAtLeast(1e-3f)).coerceIn(fitDistance * 0.15f, fitDistance * 8f))
+
+    /**
+     * A two-finger pan of (dx, dy) pixels in a view whose shorter side is [viewMin]: the object
+     * follows the fingers (the centre moves the other way in the view's plane at its depth).
+     */
+    fun pan(dx: Float, dy: Float, viewMin: Float): OrbitCamera {
+        val eye = eye()
+        val forward = normalize(floatArrayOf(center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]))
+        val right = normalize(cross(forward, floatArrayOf(0f, 0f, 1f)))
+        val down = cross(forward, right)
+        val k = 2f * currentDistance * tan((fovYDeg / 2f).toRad()) / viewMin.coerceAtLeast(1f)
+        val c = FloatArray(3) { center[it] - k * (right[it] * dx + down[it] * dy) }
+        return copy(center = c)
+    }
+
+    fun reset(): OrbitCamera = copy(center = home.copyOf(), yawDeg = DEFAULT_YAW, pitchDeg = DEFAULT_PITCH, distance = null)
 
     fun eye(): FloatArray {
         val y = yawDeg.toRad(); val p = pitchDeg.toRad(); val d = currentDistance
@@ -69,8 +90,8 @@ data class OrbitCamera(
     }
 
     override fun equals(other: Any?) = other is OrbitCamera && center.contentEquals(other.center) && radius == other.radius &&
-        yawDeg == other.yawDeg && pitchDeg == other.pitchDeg && distance == other.distance && fovYDeg == other.fovYDeg
-    override fun hashCode() = listOf(center.contentHashCode(), radius, yawDeg, pitchDeg, distance, fovYDeg).hashCode()
+        yawDeg == other.yawDeg && pitchDeg == other.pitchDeg && distance == other.distance && fovYDeg == other.fovYDeg && home.contentEquals(other.home)
+    override fun hashCode() = listOf(center.contentHashCode(), radius, yawDeg, pitchDeg, distance, fovYDeg, home.contentHashCode()).hashCode()
 
     companion object {
         /**

@@ -299,4 +299,28 @@ class Object3dTest {
             assertEquals("obj3d.backend.vai", b.labelKey)
         } finally { home.deleteRecursively() }
     }
+
+    @Test fun `a pinch zooms, two fingers pan, a double tap puts both back`() {
+        val c = OrbitCamera(floatArrayOf(0f, 0f, 0f), 0.5f)
+        val d0 = c.currentDistance
+        assertEquals(d0 / 2f, c.pinch(2f).currentDistance, 1e-4f, "fingers twice as far apart: half the distance")
+        assertEquals(c.fitDistance * 0.15f, c.pinch(1000f).currentDistance, 1e-4f, "kept within reach")
+        // From +x looking at the origin (yaw 0): the view's right is -y... whatever it is, a pan moves
+        // the centre across the view, not along it, and by the distance the fingers' move covers there.
+        val m = c.matrix(1000, 1000)
+        val forward = floatArrayOf(m[8], m[9], m[10])
+        val p = c.pan(100f, 0f, 1000f)
+        val moved = p.center
+        val along = moved[0] * forward[0] + moved[1] * forward[1] + moved[2] * forward[2]
+        assertEquals(0f, along, 1e-5f, "pan stays in the view plane")
+        val len = kotlin.math.sqrt(moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2])
+        val expected = 2f * d0 * kotlin.math.tan(20f * kotlin.math.PI.toFloat() / 180f) * 100f / 1000f
+        assertEquals(expected, len, 1e-4f, "100 px of 1000 px: a tenth of the view's width at the centre")
+        // The object follows the fingers: the old centre now projects right of the view's middle.
+        val pm = p.matrix(1000, 1000)
+        val x = pm[3]; val z = pm[11]   // the origin in camera space (x, z)
+        assertTrue(pm[16] * x / z > 0f, "the object moved right with the fingers")
+        val back = p.pinch(1.5f).reset()
+        assertTrue(back.center.contentEquals(c.center) && back.distance == null, "double tap: the first view")
+    }
 }
