@@ -58,6 +58,11 @@ class VaiSam3dBackend(private val home: File, env: (String) -> String? = System:
                 " — see ${File(home, "sam3d.properties")}"
         }
 
+    override val supportsFast: Boolean get() = true
+
+    /** The texture flow's fast mode (sam3d-objects-run --fast texture), as on Android. */
+    @Volatile override var fast: Boolean = true
+
     @Volatile private var process: Process? = null
     @Volatile private var cancelled = false
 
@@ -114,7 +119,8 @@ class VaiSam3dBackend(private val home: File, env: (String) -> String? = System:
             val code2 = exec(listOf(
                 runBinary.path, "--input", pre.path, "--out", out.path, "--ckpt", vaiCkpt!!.path,
                 "--ss-steps", "${sched.ssSteps}", "--slat-steps", "${sched.slatSteps}",
-            ) + (if (sched.shortcut) listOf("--ss-shortcut") else emptyList()), repo ?: out)
+            ) + (if (sched.shortcut) listOf("--ss-shortcut") else emptyList())
+              + (if (fast) listOf("--fast", "texture") else emptyList()), repo ?: out)
             val path = ply
             if (code2 != 0 || path == null || !File(path).isFile)
                 throw RuntimeException(failure ?: "SAM 3D (vAi) failed (exit $code2); log ${File(out, "job.log")}")

@@ -36,6 +36,11 @@ interface ObjectTo3d {
      */
     fun run(rgbaPng: String, workDir: String, onProgress: (Obj3dProgress) -> Unit, onLog: (String) -> Unit = {}): Obj3dResult
     fun cancel()
+    /** Whether it has a fast mode ([fast]: some texture steps reuse the network's output). */
+    val supportsFast: Boolean get() = false
+    var fast: Boolean
+        get() = false
+        set(_) {}
 }
 
 class Obj3dCancelled : RuntimeException("cancelled")

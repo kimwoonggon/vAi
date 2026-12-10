@@ -37,6 +37,14 @@ class Sam3dProcessBackend(
                 (if (weightsHint.isNotEmpty()) " — $weightsHint" else "")
         }
 
+    override val supportsFast: Boolean get() = true
+
+    /**
+     * The texture flow's fast mode (sam3d-objects-run --fast texture): 5 of its 12 steps reuse the
+     * network's output; renders within ~45 dB PSNR of the full run, texture ~30-40 % faster.
+     */
+    @Volatile override var fast: Boolean = true
+
     @Volatile private var process: Process? = null
     @Volatile private var cancelled = false
 
@@ -86,7 +94,7 @@ class Sam3dProcessBackend(
             val code2 = exec(listOf(
                 objects.path, "--input", pre.path, "--out", out.path, "--ckpt", ckpt.path,
                 "--ss-steps", "$ssSteps", "--slat-steps", "$slatSteps", "--ss-shortcut",
-            ))
+            ) + (if (fast) listOf("--fast", "texture") else emptyList()))
             val path = ply?.let { if (File(it).isAbsolute) it else File(out, it).path }
             if (code2 != 0 || path == null || !File(path).isFile)
                 throw RuntimeException(failure ?: "SAM 3D (vAi) failed (exit $code2); log ${File(out, "job.log")}")

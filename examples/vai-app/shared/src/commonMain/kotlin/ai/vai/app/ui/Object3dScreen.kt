@@ -224,6 +224,22 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
                     if (vision.imagePath != photo.path) { vision.mode = ai.vai.app.vision.VisionMode.Single; vision.openImage(photo.path) }
                 }
             }
+            // Speed: the texture flow's fast mode (on by default) or every step.
+            if (o.backend.supportsFast) {
+                var fast by remember { mutableStateOf(o.backend.fast) }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("obj3d.speed"), style = MaterialTheme.typography.labelLarge)
+                    SingleChoiceSegmentedButtonRow(Modifier.testTag("obj3d_speed")) {
+                        listOf(true, false).forEachIndexed { i, f ->
+                            SegmentedButton(selected = fast == f, onClick = { o.backend.fast = f; fast = f }, enabled = !o.running,
+                                shape = SegmentedButtonDefaults.itemShape(i, 2),
+                                modifier = Modifier.testTag(if (f) "obj3d_speed_fast" else "obj3d_speed_full")) {
+                                Text(tr(if (f) "obj3d.speed.fast" else "obj3d.speed.full"), maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
             // How SAM 3.1 picks the object: text, + / − points, or a box (as in the Vision tab).
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().testTag("obj3d_pick")) {
                 ai.vai.app.object3d.Pick3d.entries.forEachIndexed { i, m ->
