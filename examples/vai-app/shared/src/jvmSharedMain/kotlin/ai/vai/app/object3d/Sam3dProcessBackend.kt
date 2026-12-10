@@ -54,23 +54,27 @@ class Sam3dProcessBackend(
                 log.write(cmd.joinToString(" ") + "\n"); log.flush()
                 val p = ProcessBuilder(cmd).redirectErrorStream(true).directory(out).start()
                 process = p
-                if (cancelled) p.destroy()
-                p.outputStream.close()   // the vAi tools ask for a GPU on stdin when there are several
-                // Cancel destroys the process: its closed output is a cancel, not a failure.
-                try { p.inputStream.bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        log.write(line); log.write("\n"); log.flush()
-                        if (line.isNotBlank()) onLog(line.take(300))
-                        when (val e = Sam3dLog.parse(line)) {
-                            is Sam3dLog.Progress -> onProgress(e.progress)
-                            is Sam3dLog.Ply -> ply = e.path
-                            is Sam3dLog.Done -> done = e.json
-                            is Sam3dLog.Error -> failure = e.message
-                            null -> {}
+                // Its CPU and memory are the app's in the resource monitor.
+                val pid = ai.vai.app.monitor.ChildProcesses.track(p)
+                val code = try {
+                    if (cancelled) p.destroy()
+                    p.outputStream.close()   // the vAi tools ask for a GPU on stdin when there are several
+                    // Cancel destroys the process: its closed output is a cancel, not a failure.
+                    try { p.inputStream.bufferedReader().useLines { lines ->
+                        for (line in lines) {
+                            log.write(line); log.write("\n"); log.flush()
+                            if (line.isNotBlank()) onLog(line.take(300))
+                            when (val e = Sam3dLog.parse(line)) {
+                                is Sam3dLog.Progress -> onProgress(e.progress)
+                                is Sam3dLog.Ply -> ply = e.path
+                                is Sam3dLog.Done -> done = e.json
+                                is Sam3dLog.Error -> failure = e.message
+                                null -> {}
+                            }
                         }
-                    }
-                } } catch (e: java.io.IOException) { if (cancelled) throw Obj3dCancelled() else throw e }
-                val code = p.waitFor()
+                    } } catch (e: java.io.IOException) { if (cancelled) throw Obj3dCancelled() else throw e }
+                    p.waitFor()
+                } finally { ai.vai.app.monitor.ChildProcesses.forget(pid) }
                 process = null
                 if (cancelled) throw Obj3dCancelled()
                 return code

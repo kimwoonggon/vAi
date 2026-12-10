@@ -76,6 +76,7 @@ fun ResourceMonitor.watch(state: AppState, scope: CoroutineScope) {
         on(name, "load") { vm.engineState is EngineState.Loading }
         on(name, "run") { vm.generating }
     }
+    state.object3d?.let { o -> on("SAM 3D", "run") { o.running } }
     state.asr?.let { a ->
         on("ASR", "load") { a.loading }
         on("ASR", "run") { a.transcribing }

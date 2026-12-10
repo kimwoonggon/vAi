@@ -196,7 +196,9 @@ private fun Object3dControls(o: Object3dViewModel, vision: ai.vai.app.vision.Vis
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.ViewInAr, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
-                Text("SAM 3D Objects", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.testTag("obj3d_tab_title"))
+                Text("SAM 3D Objects", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f).testTag("obj3d_tab_title"))
+                // CPU and GPU at a glance, as in the other tabs (SAM 3D's own processes count as the app's).
+                MonitorChip()
             }
             Row {
                 Text(tr(o.backend.labelKey), style = MaterialTheme.typography.labelMedium, color = Color(0xFFA63C00),

@@ -161,7 +161,13 @@ open class JvmResourceProbe : ResourceProbe {
 
     /** The process's CPU time so far, ms (the platform may know better: Android overrides). */
     protected open fun cpuTimeMs(): Double {
-        if (procStat && files.read(SysfsSources.PROC_SELF_STAT)) {
+        if (procStat) statCpuMs(SysfsSources.PROC_SELF_STAT).takeUnless { it.isNaN() }?.let { return it }
+        return osBean?.processCpuTime?.takeIf { it >= 0 }?.let { it / 1e6 } ?: Double.NaN
+    }
+
+    /** utime + stime of a /proc/<pid>/stat file, ms; NaN when it cannot be read (e.g. the process ended). */
+    private fun statCpuMs(path: String): Double {
+        if (files.read(path)) {
             // After the ")" that ends the command name: fields 3.. ; utime is field 14, stime 15 (clock ticks).
             var i = files.len - 1
             while (i > 0 && files.buf[i] != ')'.code.toByte()) i--
@@ -182,8 +188,13 @@ open class JvmResourceProbe : ResourceProbe {
             }
             if (utime >= 0 && stime >= 0) return (utime + stime) * 1000.0 / clockTicks()
         }
-        return osBean?.processCpuTime?.takeIf { it >= 0 }?.let { it / 1e6 } ?: Double.NaN
+        return Double.NaN
     }
+
+    /** The helper processes' CPU time, ms, and their pids (a change of set restarts the CPU delta). */
+    private fun childCpuMs(pids: Set<Long>): Double =
+        if (!procStat) 0.0 else pids.sumOf { statCpuMs("/proc/$it/stat").takeUnless { v -> v.isNaN() } ?: 0.0 }
+    private var lastChildren: Set<Long> = emptySet()
 
     protected open fun clockTicks(): Double = 100.0
 
@@ -247,9 +258,14 @@ open class JvmResourceProbe : ResourceProbe {
     override fun sample(out: DoubleArray) {
         out.fill(Double.NaN)
         // CPU: the process's time over the wall since the last sample.
-        val cpu = cpuTimeMs()
+        val children = ChildProcesses.pids.toSet()
+        // The app's helper processes (SAM 3D) count as the app. When one starts or ends, its time
+        // so far is not this second's: that sample keeps the last delta out.
+        val cpu = cpuTimeMs() + childCpuMs(children)
         val now = System.nanoTime()
-        if (!cpu.isNaN() && !lastCpuMs.isNaN() && now > lastWallNs) {
+        val sameChildren = children == lastChildren
+        lastChildren = children
+        if (sameChildren && !cpu.isNaN() && !lastCpuMs.isNaN() && now > lastWallNs) {
             val wallMs = (now - lastWallNs) / 1e6
             val core = 100.0 * (cpu - lastCpuMs) / wallMs
             out[Metric.CpuAppCore.ordinal] = core
@@ -273,7 +289,7 @@ open class JvmResourceProbe : ResourceProbe {
         }
         if (status && files.read(SysfsSources.PROC_SELF_STATUS)) {
             val rss = files.field("VmRSS:")
-            if (rss >= 0) out[Metric.AppRss.ordinal] = rss / 1024.0
+            if (rss >= 0) out[Metric.AppRss.ordinal] = (rss + childKb(children, "VmRSS:")) / 1024.0
         }
         if (nativeOk) {
             try {
@@ -292,11 +308,18 @@ open class JvmResourceProbe : ResourceProbe {
         }
         if (gpuMax && files.read(SysfsSources.GPU_MAX_CLOCK)) files.longAt(0).takeIf { it > 0 }?.let { out[Metric.GpuMaxMhz.ordinal] = it / 1000.0 }
         if (gpuMem && files.read(SysfsSources.GPU_MEM_INFO)) {
-            gpuBytesOf(files, pid).takeIf { it >= 0 }?.let { out[Metric.GpuAppMem.ordinal] = it / 1048576.0 }
+            gpuBytesOf(files, pid).takeIf { it >= 0 }?.let { own ->
+                val kids = children.sumOf { c -> gpuBytesOf(files, c).coerceAtLeast(0) }
+                out[Metric.GpuAppMem.ordinal] = (own + kids) / 1048576.0
+            }
             gpuBytesOf(files, -1).takeIf { it >= 0 }?.let { out[Metric.GpuTotalMem.ordinal] = it / 1048576.0 }
         }
         sampleMore(out)
     }
+
+    /** A field (kB) of the helper processes' /proc/<pid>/status, summed (0 for any that ended). */
+    private fun childKb(pids: Set<Long>, key: String): Long =
+        pids.sumOf { if (files.read("/proc/$it/status")) files.field(key).coerceAtLeast(0) else 0L }
 
     /** A platform's own numbers (Android: PSS, native heap, battery, thermal). */
     protected open fun sampleMore(out: DoubleArray) {}
