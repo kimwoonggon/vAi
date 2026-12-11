@@ -73,8 +73,9 @@ fun ModelsScreen(vm: ModelsViewModel) {
         }) {
             IconButton(onClick = { vm.refresh() }) { Icon(Icons.Outlined.Refresh, tr("common.refresh")) }
         }
-        // The models in memory now, with Unload (across the tabs).
-        LocalResidency.current?.let { r -> if (r.residents.isNotEmpty()) ResidencySection(r) }
+        // The models in memory now, with Unload (across the tabs); shown when empty too, so it is
+        // clear where unloading is.
+        LocalResidency.current?.let { r -> ResidencySection(r) }
         Row(Modifier.widthIn(max = 900.dp).fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             CategoryDropdown(vm.category, { vm.selectCategory(it) }, Modifier.weight(1f))
             ModelDropdown(vm.inCategory, vm.selectedId, { vm.selectModel(it) }, tagPrefix = "models_pick",
@@ -125,6 +126,7 @@ private fun ModelCard(vm: ModelsViewModel, m: ModelSpec) {
     Section(m.displayName, modifier = Modifier.widthIn(max = 900.dp).testTag("model_card_${m.id}"), action = {
         Badge(statusText, good = statusGood, modifier = Modifier.testTag("model_status_${m.id}"))
     }) {
+        ResidentOnCard(m.id)
         val pending = m.pendingReason
         if (pending != null) {
             Text(pending, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("model_pending_${m.id}"))

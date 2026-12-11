@@ -155,6 +155,7 @@ private fun AsrTopBar(vm: AsrViewModel) {
                 Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         }
+        if (!vm.recording) UnloadSlotButton(ai.vai.app.residency.Slot.Asr)
         MonitorChip()
         LocalLangToggle.current?.let { toggle ->
             IconButton(onClick = toggle, modifier = Modifier.testTag("lang_toggle")) { Icon(Icons.Outlined.Language, tr("lang.toggle")) }

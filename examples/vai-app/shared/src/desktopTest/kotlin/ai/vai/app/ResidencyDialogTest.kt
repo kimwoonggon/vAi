@@ -102,4 +102,35 @@ class ResidencyDialogTest {
     }
 
     private fun CoroutineScope.launchAsk(block: suspend () -> Unit) { async { block() } }
+
+    /** A model card and a tab's header: "메모리에서 내리기" while it is held, gone once it is unloaded. */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun unloadFromTheModelCardAndTheTab() = runDesktopComposeUiTest(900, 600) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val r = ModelResidency(scope, memNow = { MemNow(10_000.0, Double.NaN, 300.0) }, gpuBudgetMb = 4500.0)
+        val asr = Tab(Slot.Asr)
+        try {
+            setContent {
+                CompositionLocalProvider(LocalLang provides Lang.KO, ai.vai.app.ui.LocalResidency provides r) {
+                    androidx.compose.foundation.layout.Column {
+                        ai.vai.app.ui.ResidentOnCard(ModelCatalog.qwen3asr_06b.id)
+                        ai.vai.app.ui.UnloadSlotButton(Slot.Asr)
+                    }
+                }
+            }
+            runOnIdle { r.attach(asr) }
+            waitForIdle()
+            onNodeWithText("메모리에서 내리기").assertDoesNotExist()
+            runOnIdle { asr.held = Held(ModelCatalog.qwen3asr_06b, true) }
+            waitUntil(timeoutMillis = 5_000) { r.residents.size == 1 }
+            onNodeWithTag("unload_Asr").assertIsDisplayed()
+            onNodeWithTag("model_unload_${ModelCatalog.qwen3asr_06b.id}_Asr").assertIsDisplayed().performClick()
+            waitUntil(timeoutMillis = 5_000) { r.residents.isEmpty() }
+            assertEquals(1, asr.unloads)
+            onNodeWithTag("unload_Asr").assertDoesNotExist()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

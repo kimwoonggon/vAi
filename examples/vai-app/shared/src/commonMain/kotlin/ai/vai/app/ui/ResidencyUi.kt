@@ -191,6 +191,38 @@ fun ResidencyOverlays(r: ModelResidency) {
 /** The Models tab's and Diagnostics' card. */
 @Composable
 fun ResidencySection(r: ModelResidency) {
+    ResidencySectionBody(r)
+}
+
+/**
+ * A model card's memory line: where [specId] is held now (which tab, how much) and "메모리에서
+ * 내리기" for each; nothing when it is not in memory.
+ */
+@Composable
+fun ResidentOnCard(specId: String) {
+    val r = LocalResidency.current ?: return
+    for (res in r.residents.filter { it.spec.id == specId }) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp).testTag("model_resident_${specId}_${res.slot.name}"),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("residency.onCard", tr(res.slot.key), gbText(res.footprintMb), if (res.fp16) "FP16" else "FP32"),
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+            OutlinedButton(onClick = { r.unload(res.slot) }, enabled = !res.busy,
+                modifier = Modifier.testTag("model_unload_${specId}_${res.slot.name}")) { Text(tr("residency.unloadFromMemory")) }
+        }
+    }
+}
+
+/** "메모리에서 내리기" for what [slot] holds, through the registry; nothing when it holds nothing. */
+@Composable
+fun UnloadSlotButton(slot: ai.vai.app.residency.Slot, modifier: Modifier = Modifier) {
+    val r = LocalResidency.current ?: return
+    val res = r.residents.firstOrNull { it.slot == slot } ?: return
+    androidx.compose.material3.TextButton(onClick = { r.unload(slot) }, enabled = !res.busy,
+        modifier = modifier.testTag("unload_${slot.name}")) { Text(tr("residency.unload")) }
+}
+
+@Composable
+private fun ResidencySectionBody(r: ModelResidency) {
     Section(tr("residency.title"), modifier = Modifier.testTag("residency_section")) {
         Text(residencySummary(r), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(4.dp))
