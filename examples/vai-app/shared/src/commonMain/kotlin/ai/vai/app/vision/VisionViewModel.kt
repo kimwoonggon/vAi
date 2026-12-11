@@ -483,13 +483,14 @@ class VisionViewModel(
     }
 
     /** The full-resolution overlay and JSON of the current result, into [dir]. Returns the files. */
-    fun export(dir: String): Job? {
+    /** [publish]: a copy where other apps see it (the shown path), or null to show the saved one. */
+    fun export(dir: String, publish: (String) -> String? = { null }): Job? {
         val r = result ?: return null
         val img = image ?: return null
         val path = imagePath ?: return null
         return scope.launch {
             try {
-                lastExport = withContext(worker) { exportOne(dir, path, img, r) }
+                lastExport = withContext(worker) { exportOne(dir, path, img, r).map { publish(it) ?: it } }
                 status = "exported"
             } catch (e: CancellationException) {
                 throw e

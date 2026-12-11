@@ -378,10 +378,10 @@ fun Object3dViewer(o: Object3dViewModel, inline: Boolean = false, modifier: Modi
                     }
                 }
                 TextButton(onClick = {
-                    platform.pickSavePath("object.ply")?.let { o.savePly(it) }
+                    platform.pickSavePath(o.saveName())?.let { o.savePly(it, platform::publish) }
                 }, modifier = Modifier.testTag("obj3d_save_ply")) { Text(tr("obj3d.savePly")) }
                 TextButton(onClick = {
-                    platform.pickSavePath("object-turn.gif")?.let { o.saveTurnGif(it) }
+                    platform.pickSavePath(o.saveName().removeSuffix(".ply") + "-turn.gif")?.let { o.saveTurnGif(it) { p -> o.noteSaved(platform.publish(p) ?: p) } }
                 }, enabled = !o.gifBusy, modifier = Modifier.testTag("obj3d_save_gif")) { Text(tr("obj3d.saveGif")) }
                 // Share: the turning object as a GIF (what a messenger shows), through the share sheet.
                 if (platform.canShareFiles) TextButton(onClick = {

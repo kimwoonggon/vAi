@@ -150,5 +150,6 @@ class AndroidPlatform(private val activity: ComponentActivity, private val env: 
     }.getOrNull()
 
     override fun exportDir(): String = env.exportDir.path
+    override fun publish(path: String): String? = GalleryExport.publish(activity, java.io.File(path))
     override val hasFilePicker: Boolean get() = false
 }

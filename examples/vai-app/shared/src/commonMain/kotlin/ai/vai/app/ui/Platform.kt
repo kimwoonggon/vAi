@@ -27,6 +27,13 @@ interface PlatformUi {
     /** Where Vision exports go by default. */
     fun exportDir(): String
 
+    /**
+     * A copy of a saved file where the person's other apps see it (Android: Pictures/vAi for
+     * images, Download/vAi for the rest); what to show them ("Pictures/vAi/x.png"), or null
+     * where the saved file already is in a place they picked (desktop).
+     */
+    fun publish(path: String): String? = null
+
     /** Shows a file or folder in the system's file manager (no-op where there is none). */
     fun reveal(path: String) {}
 

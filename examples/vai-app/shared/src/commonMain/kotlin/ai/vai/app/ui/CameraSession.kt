@@ -184,7 +184,17 @@ fun CameraLiveBar(s: CameraSession, canFlip: Boolean, onShutter: () -> Unit, onF
 
 /** Under the captured photo: retake, keep, exit. */
 @Composable
-fun CameraReviewBar(s: CameraSession, onExit: () -> Unit) {
+fun CameraReviewBar(s: CameraSession, onSave: ((String) -> String?)? = null, onExit: () -> Unit) {
+    val r = s.stage as? CameraStage.Review
+    if (onSave != null && r != null) {
+        // A copy for the gallery (to run the same photo elsewhere); the shot itself stays the app's.
+        var savedAs by androidx.compose.runtime.remember(r.shot) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+        androidx.compose.material3.TextButton({ savedAs = onSave(r.shot) ?: "" }, enabled = savedAs == null,
+            modifier = Modifier.padding(horizontal = 12.dp).testTag("camera_save")) {
+            Text(when (val p = savedAs) { null -> tr("camera.save"); "" -> tr("camera.saveFailed"); else -> tr("camera.saved", p) },
+                color = Color.White)
+        }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().padding(12.dp)) {
         OutlinedButton({ s.retake() }, big.weight(1f).testTag("camera_retake")) { Text(tr("camera.retake"), color = Color.White) }
         Button({ s.keep() }, big.weight(1.2f).testTag("camera_keep")) { Text(tr("camera.keep")) }

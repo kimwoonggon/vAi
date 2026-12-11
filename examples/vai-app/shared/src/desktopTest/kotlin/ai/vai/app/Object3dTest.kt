@@ -156,7 +156,10 @@ class Object3dTest {
         override fun join(dir: String, name: String) = "$dir/$name"
         override fun ensureDir(dir: String) {}
         override fun writeRgbaPng(path: String, argb: IntArray, mask: BooleanArray, width: Int, height: Int) { written += path to mask.count { it } }
-        override fun copyFile(from: String, to: String) {}
+        val copies = mutableListOf<Pair<String, String>>()
+        /** Files the "job folder" has (copying anything else fails, as on disk). */
+        var present = setOf<String>()
+        override fun copyFile(from: String, to: String) { check(from in present) { "no $from" }; copies += from to to }
     }
 
     private suspend fun until(cond: () -> Boolean) = withTimeout(10_000) { while (!cond()) delay(5) }
@@ -210,6 +213,24 @@ class Object3dTest {
             onUi { assertNull(vm.start(photo, mask)) }
             assertEquals(Object3dViewModel.Phase.Failed, vm.phase)
             assertEquals("no python", vm.error)
+        }
+    }
+
+    @Test
+    fun aSavedPlyTakesItsInputAndResultAlong() {
+        withVm(ScriptedBackend(), CountingRenderer()) { vm, io, _ ->
+            io.present = setOf("/work/job-7/object.ply", "/work/job-7/input.png", "/work/job-7/result.json")
+            vm.openViewer("/work/job-7/object.ply").join()
+            assertEquals("sam3d-job-7.ply", vm.saveName())
+            vm.savePly("/out/sam3d-job-7.ply") { p -> "Gallery/" + p.substringAfterLast('/') }!!.join()
+            assertEquals(listOf("/out/sam3d-job-7.ply", "/out/sam3d-job-7-input.png", "/out/sam3d-job-7.json"), io.copies.map { it.second })
+            assertEquals("Gallery/sam3d-job-7.ply, Gallery/sam3d-job-7-input.png, Gallery/sam3d-job-7.json", vm.saved)
+            // A PLY opened on its own (no job beside it): just the PLY, under the path it was saved at.
+            io.copies.clear(); io.present = setOf("/sd/a.ply")
+            vm.openViewer("/sd/a.ply").join()
+            vm.savePly("/out/a.ply")!!.join()
+            assertEquals(listOf("/out/a.ply"), io.copies.map { it.second })
+            assertEquals("/out/a.ply", vm.saved)
         }
     }
 

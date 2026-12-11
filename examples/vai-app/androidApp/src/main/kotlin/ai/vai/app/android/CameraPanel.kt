@@ -315,7 +315,7 @@ private fun CameraView(session: CameraSession, folder: File, stillCapture: Boole
         }
         if (review != null) {
             Text(tr("camera.review"), color = Color.White, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
-            CameraReviewBar(session, onExit)
+            CameraReviewBar(session, onSave = { shot -> GalleryExport.publish(context, File(shot)) }, onExit = onExit)
         } else CameraLiveBar(session, canFlip, onShutter = shutter@{
             if (!bound) return@shutter
             val id = session.shutter()

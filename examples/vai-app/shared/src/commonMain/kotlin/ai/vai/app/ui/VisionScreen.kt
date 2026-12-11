@@ -1222,7 +1222,7 @@ private fun ResultsCard(vm: VisionViewModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        OutlinedButton(onClick = { vm.export(platform.exportDir()) }, enabled = !vm.busy,
+        OutlinedButton(onClick = { vm.export(platform.exportDir(), platform::publish) }, enabled = !vm.busy,
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp).testTag("vision_export")) { Text(tr("vision.export")) }
         for (f in vm.lastExport) Text(tr("vision.exported", f), style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.clickable { platform.reveal(f) })

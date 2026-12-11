@@ -321,12 +321,30 @@ class Object3dViewModel(
     }
 
     /** Copies the PLY to [dest]. */
-    fun savePly(dest: String): Job? {
+    /** A name for the saved PLY: the job's (its folder), so saves of different jobs don't collide. */
+    fun saveName(): String = viewerPly?.substringBeforeLast('/')?.substringAfterLast('/')
+        ?.takeIf { it.isNotEmpty() }?.let { "sam3d-$it.ply" } ?: "object.ply"
+
+    /**
+     * The PLY to [dest]; beside it, when the job left them, the photo and mask it ran on
+     * ([dest]-input.png, RGBA: the mask is the alpha) and its result.json ([dest].json), so the
+     * same input can be run elsewhere (sam3d-objects-run --image). [publish]: a copy where
+     * other apps see it, as in Vision's export.
+     */
+    fun savePly(dest: String, publish: (String) -> String? = { null }): Job? {
         val src = viewerPly ?: return null
         return scope.launch {
             try {
-                withContext(jobs) { io.copyFile(src, dest) }
-                saved = dest
+                saved = withContext(jobs) {
+                    val dir = src.substringBeforeLast('/')
+                    val base = dest.substringBeforeLast('.')
+                    io.copyFile(src, dest)
+                    val files = mutableListOf(dest)
+                    // Opened from a saved PLY there may be neither: then just the PLY.
+                    for ((from, to) in listOf("input.png" to "$base-input.png", "result.json" to "$base.json"))
+                        runCatching { io.copyFile(io.join(dir, from), to); files += to }
+                    files.map { publish(it) ?: it }.joinToString(", ")
+                }
             } catch (e: Throwable) {
                 viewerError = e.message ?: e.toString()
             }
@@ -342,6 +360,9 @@ class Object3dViewModel(
      * The turning GIF to [dest]. [onSaved] instead of the "saved" note: a share writes to the app's
      * cache, a path that means nothing to the user.
      */
+    /** The "saved" note, for a save that finished elsewhere (a GIF copied to the gallery). */
+    fun noteSaved(where: String) { saved = where }
+
     fun saveTurnGif(dest: String, frameCount: Int = 36, size: Int = 360, onSaved: ((String) -> Unit)? = null): Job? {
         val s = scene ?: return null
         if (gifBusy) return null
