@@ -719,9 +719,11 @@ class AsrViewModel(
         speakers.reset(); speakerCount = 0
     }
 
-    /** The final lines as plain text, one per line; [speakerName] labels a diarized line ("Speaker 1: ..."). */
-    fun transcriptText(speakerName: (Int) -> String = { "S$it" }): String =
-        lines.filter { !it.vadOnly }.joinToString("\n") { l -> l.speaker?.let { speakerName(it) + ": " + l.text } ?: l.text }
+    /** The final lines as plain text, one per line; [speakerName] labels a diarized line ("Speaker 1: ..."), null: none. */
+    fun transcriptText(speakerName: ((Int) -> String)? = { "S$it" }): String =
+        lines.filter { !it.vadOnly }.joinToString("\n") { l ->
+            l.speaker?.let { s -> speakerName?.let { it(s) + ": " + l.text } } ?: l.text
+        }
 
     /** Segment boundaries as "start-end" seconds, one per line (QA log). */
     fun segmentsText(): String = lines.joinToString("\n") { "${it.startS}-${it.endS}" }

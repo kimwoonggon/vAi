@@ -132,6 +132,8 @@ class SpeakerTrackerTest {
         assertEquals(3, speaker.calls)
         assertEquals(2, vm.speakerCount)
         assertEquals(listOf("S1", "S2", "S1"), vm.transcriptText().lines().drop(1).map { it.substringBefore(":") })
+        // Diarization off: copy/share carry no speaker (the screen hides the chips the same way).
+        assertTrue(vm.transcriptText(null).lines().none { it.startsWith("S1:") || it.startsWith("S2:") })
         coroutineContext.cancelChildren()
     }
 

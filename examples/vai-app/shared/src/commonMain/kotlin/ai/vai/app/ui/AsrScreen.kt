@@ -74,6 +74,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -239,20 +240,21 @@ private fun Transcript(vm: AsrViewModel, modifier: Modifier) {
         return
     }
     LazyColumn(modifier.fillMaxWidth().testTag("asr_transcript"), state = list, contentPadding = PaddingValues(12.dp)) {
-        items(vm.lines.size) { i -> TranscriptLine(vm.lines[i], Modifier.testTag("asr_line_$i")) }
+        // Speaker chips only while diarization is on (lines labelled earlier keep their speaker for later).
+        items(vm.lines.size) { i -> TranscriptLine(vm.lines[i], vm.diarization, Modifier.testTag("asr_line_$i")) }
         // While diarization is on, the open segment's speaker is not known yet: a pending chip.
         if (p != null) item { TranscriptLine(if (vm.diarization && vm.speakerMissing == null && !p.vadOnly) p.copy(speakerPending = true) else p,
-            Modifier.testTag("asr_partial")) }
+            vm.diarization, Modifier.testTag("asr_partial")) }
     }
 }
 
 @Composable
-private fun TranscriptLine(l: AsrLine, modifier: Modifier) {
+private fun TranscriptLine(l: AsrLine, showSpeaker: Boolean, modifier: Modifier) {
     Row(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text(clockTime(l.startS), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.width(56.dp).padding(top = 3.dp))
         Column(Modifier.weight(1f)) {
-            if (l.speaker != null || l.speakerPending) SpeakerChip(l)
+            if (showSpeaker && (l.speaker != null || l.speakerPending)) SpeakerChip(l)
             if (l.vadOnly) {
                 Text(if (l.final) tr("asr.segment", clockTime(l.endS), duration((l.endS - l.startS) * 1000)) else tr("asr.speaking") + "…",
                     style = MaterialTheme.typography.bodyLarge,
@@ -346,7 +348,8 @@ private fun Controls(vm: AsrViewModel) {
     val platform = LocalPlatform.current
     val clipboard = LocalClipboardManager.current
     val speakerWord = tr("asr.speaker", "{0}")
-    val speakerName: (Int) -> String = { speakerWord.replace("{0}", it.toString()) }
+    // Copy and share name the speakers only while diarization is on, as the transcript shows them.
+    val speakerName: ((Int) -> String)? = if (vm.diarization) { n -> speakerWord.replace("{0}", n.toString()) } else null
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     val ready = vm.unavailable == null
@@ -380,8 +383,13 @@ private fun Controls(vm: AsrViewModel) {
                 }
                 if (platform.canShare) IconButton(onClick = { platform.share(vm.transcriptText(speakerName)) }, enabled = vm.lines.isNotEmpty(),
                     modifier = Modifier.testTag("asr_share")) { Icon(Icons.Outlined.Share, tr("asr.share")) }
-                IconButton(onClick = { vm.clear() }, enabled = vm.lines.isNotEmpty() && !vm.recording,
-                    modifier = Modifier.testTag("asr_clear")) { Icon(Icons.Outlined.DeleteSweep, tr("asr.clear")) }
+                // Labelled, not an icon alone: it is the one that empties the transcript.
+                TextButton(onClick = { vm.clear() }, enabled = vm.lines.isNotEmpty() && !vm.recording,
+                    modifier = Modifier.testTag("asr_clear")) {
+                    Icon(Icons.Outlined.DeleteSweep, null)
+                    Spacer(Modifier.width(4.dp))
+                    Text(tr("asr.clear"))
+                }
                 Spacer(Modifier.weight(1f))
                 if (copied) Text(tr("asr.copied"), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 8.dp))
                 FilledIconButton(
