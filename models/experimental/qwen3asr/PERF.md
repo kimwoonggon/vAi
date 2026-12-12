@@ -159,3 +159,41 @@ Two consequences:
   Prefer per-step or per-stage numbers to whole-run means.
 - For continuous speech this is a real limit. Less GPU work per second of audio,
   for example a longer step when updates fall behind, keeps the clocks up longer.
+
+## 5. The app no longer cuts ASR forwards into one-at-a-time pieces (vai-app asr_engine.cpp)
+
+**Bottleneck.** In the app, the same work ran several times slower than in the demo.
+Driving the voice tab with a 21 s Korean clip (the debug `asrWav` intent), a final
+pass's 77 ids took 1.3-2.1 s of decode against 0.44 s in the demo on the same phone.
+Updates averaged 400-460 ms against about 300 ms.
+
+**Cause.** At start-up the app sets `VAI_SUBMIT_SLICING=16,1` for every net: each
+forward is cut into 16-node submissions, at most one in flight. It exists so that SAM
+3.1's ~4 s forwards don't hold the GPU away from the compositor. For Qwen3-ASR, whose
+forwards (20-400 ms) come back to back, a decode step of ~600 nodes became ~38
+submissions, and the CPU waited on each one before sending the next.
+
+**Change.** The ASR engine sets its own net's slicing after loading: 64 nodes with 2 in
+flight. Each submission stays short and the GPU never waits on the CPU. The
+`debug.vai.asr.slice` property overrides it, for A/B runs. Results are bit-identical:
+slicing changes only how the same commands are submitted.
+
+| voice tab, 21 s clip, Xclipse 960, thermal status 0 | updates, mean | final decode (77 ids) |
+|---|---|---|
+| 16,1 (the app's default, before) | 340-345 ms | 871-911 ms |
+| 64,2 (after) | 296-301 ms | 639-758 ms |
+| 0,0 (whole forwards) | 295 ms | 618 ms |
+
+Whole forwards were only slightly faster than 64,2, and they would give up the
+compositor's turns, so 64,2 is the default.
+
+**Also.** The app's debug line for each final now carries `drafts` and `draftKept`.
+In the voice tab, drafts kept 53-56 of the 77 ids.
+
+**Seen while measuring.**
+- The worst updates (0.9-3.3 s) come when a louder frame raises mel's peak clamp. The
+  finished windows' input then changes, and all of them are encoded and prefilled
+  again. That is exact behaviour, and it is rare.
+- In the earlier mic test, the final passes were long mostly because the partials had
+  fallen behind, which entries 2-5 address. Text never decoded during the segment has
+  no draft to come from.

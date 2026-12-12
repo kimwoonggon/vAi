@@ -100,6 +100,8 @@ data class StreamWork(
     val checked: Int = 0, val kept: Int = 0, val decoded: Int = 0,
     val windowsEncoded: Int = 0, val windowsReused: Int = 0,
     val melMs: Double = 0.0, val encodeMs: Double = 0.0, val prefillMs: Double = 0.0, val decodeMs: Double = 0.0,
+    /** Drafts from the text so far checked in one forward each, and the draft ids they kept. */
+    val draftForwards: Int = 0, val draftAccepted: Int = 0,
 )
 
 /** One streaming update: stable text (will not change during the segment) and the tentative rest. */

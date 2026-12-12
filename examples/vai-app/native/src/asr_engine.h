@@ -43,6 +43,7 @@ struct AsrStreamUpdate
     // changed one is at kept), ids decoded, encoder windows run / reused, stage times.
     unsigned checked = 0, kept = 0, decoded = 0, windowsEncoded = 0, windowsReused = 0;
     double melMs = 0, encodeMs = 0, prefillMs = 0, decodeMs = 0;
+    unsigned draftForwards = 0, draftAccepted = 0;   // drafts from the text so far checked, their ids kept
     AsrPass pass;             // the update's timings (finish(): the final pass)
 };
 

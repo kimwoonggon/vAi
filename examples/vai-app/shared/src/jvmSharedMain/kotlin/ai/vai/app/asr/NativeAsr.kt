@@ -66,7 +66,7 @@ class NativeAsr(dir: String, fp16: Boolean) : AsrEngine {
             return AsrResult(parts.getOrElse(2) { "" }, stats)
         }
 
-        /** "updated,revisions,segmentSec\nlanguage\nstats\nstable\u0001tentative" from asrStreamPoll/Finish. */
+        /** "updated,revisions,segmentSec,<work>\nlanguage\nstats\nstable\u0001tentative" from asrStreamPoll/Finish. */
         fun parseStream(out: String): AsrStreamUpdate {
             val head = out.substringBefore('\n').split(',')
             val pass = parse(out.substringAfter('\n'))
@@ -76,7 +76,7 @@ class NativeAsr(dir: String, fp16: Boolean) : AsrEngine {
             fun i(k: Int) = head.getOrNull(k)?.toInt() ?: 0
             fun d(k: Int) = head.getOrNull(k)?.toDouble() ?: 0.0
             return AsrStreamUpdate(head[0] == "1", stable, tentative, pass.stats.language, head[1].toInt(),
-                head[2].toDouble(), pass.stats, StreamWork(i(3), i(4), i(5), i(6), i(7), d(8), d(9), d(10), d(11)))
+                head[2].toDouble(), pass.stats, StreamWork(i(3), i(4), i(5), i(6), i(7), d(8), d(9), d(10), d(11), i(12), i(13)))
         }
 
         val opener: ((String, Boolean) -> AsrEngine)?

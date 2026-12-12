@@ -5,6 +5,7 @@
 =============================================================================*/
 
 #include "asr_engine.h"
+#include "vkinfo.h"
 
 #include "models/experimental/qwen3asr/asr.h"
 #include "models/experimental/qwen3asr/net.h"
@@ -12,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 
 namespace vai_app {
@@ -38,6 +40,19 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         qwen3asr::qwen::loadWeights(net_, vai::Checkpoint(dir));
         loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // The app cuts every net's forward into 16-node submissions, one in flight
+        // (VAI_SUBMIT_SLICING, for SAM's seconds-long forwards). Qwen3-ASR's forwards are
+        // 20-400 ms and come one after another; one piece in flight makes the CPU wait on
+        // each. 64 nodes with 2 in flight keep each submission short for the compositor and
+        // the GPU fed: on Xclipse 960 (21 s clip through the voice tab) updates 340 -> 297 ms,
+        // a final's 77 ids 0.87-0.91 -> 0.64-0.76 s (whole forwards, 0,0: 295 ms, 0.62 s).
+        // `adb shell setprop debug.vai.asr.slice N,M` overrides it at the next load.
+        unsigned nodes = 64, inFlight = 2;
+        if (const std::string prop = systemProperty("debug.vai.asr.slice"); !prop.empty())
+            std::sscanf(prop.c_str(), "%u,%u", &nodes, &inFlight);
+#if defined(__ANDROID__)
+        net_.setSubmitSlicing(nodes, inFlight);
+#endif
     }
 
     // The port's net keeps its two attention masks as plain eva::Buffers (it is shared
@@ -164,6 +179,8 @@ private:
         u.encodeMs = tm.encodeMs;
         u.prefillMs = tm.prefillMs;
         u.decodeMs = tm.decodeMs;
+        u.draftForwards = tm.draftForwards;
+        u.draftAccepted = tm.draftAccepted;
         u.pass.language = p.language;
         u.pass.text = p.text();
         u.pass.audioMs = tm.audioSec * 1000.0;

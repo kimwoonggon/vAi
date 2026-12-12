@@ -376,6 +376,11 @@ void stream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const q
             const qwen3asr::Result r = session.finish();
             stable = r.text;
             ms = r.timings.totalMs;
+            const auto& t = session.last().timings;
+            kept = t.keptTokens, checked = t.checkedTokens, added = t.newTokens;
+            if (!quiet)
+                printf("[final] decode %.1f ms/+%u, %u drafts gave %u\n", t.decodeMs, t.newTokens, t.draftForwards,
+                       t.draftAccepted);
         }
         else
         {

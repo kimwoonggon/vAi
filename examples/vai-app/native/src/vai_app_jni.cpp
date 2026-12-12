@@ -584,7 +584,8 @@ extern "C"
 
     // Streaming (asr_engine.h AsrStreamUpdate): one session per engine, on the engine thread.
     // poll/finish return "updated,revisions,segmentSec,checked,kept,decoded,windowsEncoded,
-    // windowsReused,melMs,encodeMs,prefillMs,decodeMs\nlanguage\nstats\nstable\x01tentative"
+    // windowsReused,melMs,encodeMs,prefillMs,decodeMs,draftForwards,draftAccepted\nlanguage\nstats\n
+    // stable\x01tentative"
     // (stats as asrTranscribe's); the listener gets the text so far with \x01 at the stable end.
     static AsrEngine* asrEngine(jlong handle, const char* what)
     {
@@ -599,9 +600,9 @@ extern "C"
     {
         const AsrPass& p = u.pass;
         char head[256];
-        snprintf(head, sizeof(head), "%d,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f", u.updated ? 1 : 0, u.revisions,
-                 u.segmentSec, u.checked, u.kept, u.decoded, u.windowsEncoded, u.windowsReused, u.melMs, u.encodeMs,
-                 u.prefillMs, u.decodeMs);
+        snprintf(head, sizeof(head), "%d,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%u,%u", u.updated ? 1 : 0,
+                 u.revisions, u.segmentSec, u.checked, u.kept, u.decoded, u.windowsEncoded, u.windowsReused, u.melMs,
+                 u.encodeMs, u.prefillMs, u.decodeMs, u.draftForwards, u.draftAccepted);
         char stats[256];
         snprintf(stats, sizeof(stats), "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%d", p.audioMs, p.encoderMs, p.firstTokenMs,
                  p.firstTextMs, p.decodeMs, p.totalMs, p.generated, p.stopped ? 1 : 0);

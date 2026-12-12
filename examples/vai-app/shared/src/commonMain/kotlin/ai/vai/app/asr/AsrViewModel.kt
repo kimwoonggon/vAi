@@ -487,7 +487,8 @@ class AsrViewModel(
                 "\"melMs\":${w.melMs.toInt()},\"encodeMs\":${w.encodeMs.toInt()},\"windowsEncoded\":${w.windowsEncoded}," +
                 "\"windowsReused\":${w.windowsReused},\"prefillMs\":${w.prefillMs.toInt()},\"checked\":${w.checked}," +
                 "\"firstChanged\":${if (w.kept < w.checked) w.kept else -1},\"decoded\":${w.decoded}," +
-                "\"decodeMs\":${w.decodeMs.toInt()},\"revisions\":${u.revisions},\"changed\":${u.text.trim() != shown.trim()}," +
+                "\"decodeMs\":${w.decodeMs.toInt()},\"drafts\":${w.draftForwards},\"draftKept\":${w.draftAccepted}," +
+                "\"revisions\":${u.revisions},\"changed\":${u.text.trim() != shown.trim()}," +
                 "\"shownAfterMs\":${shownAfter.toInt()},\"finalAfterMs\":${((inputClockS() - j.arrivedS) * 1000).toInt()}}")
         }
         val latency = if (j.reason == "silence") (inputClockS() - j.arrivedS) * 1000 else null
