@@ -40,6 +40,8 @@ private fun at(deg: Double) = floatArrayOf(cos(deg * PI / 180).toFloat(), sin(de
 /** Two voices as two pitches: the embedding is the zero-crossing rate as an angle. */
 class StubSpeaker : SpeakerEngine {
     var calls = 0
+    var closed = 0
+    override fun close() { closed++ }
     override fun embed(samples: FloatArray): FloatArray {
         calls++
         var crossings = 0; var loud = 0
@@ -134,6 +136,37 @@ class SpeakerTrackerTest {
         assertEquals(listOf("S1", "S2", "S1"), vm.transcriptText().lines().drop(1).map { it.substringBefore(":") })
         // Diarization off: copy/share carry no speaker (the screen hides the chips the same way).
         assertTrue(vm.transcriptText(null).lines().none { it.startsWith("S1:") || it.startsWith("S2:") })
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun uncheckingDiarizationUnloadsCamppAndCheckingLoadsItAgain() = runTest {
+        val tone = { hz: Int, s: Double -> FloatArray((s * ASR_SAMPLE_RATE).toInt()) { (0.3 * sin(2 * PI * hz * it / 16000)).toFloat() } }
+        val gap = { s: Double -> FloatArray((s * ASR_SAMPLE_RATE).toInt()) }
+        val audio = gap(0.5) + tone(300, 2.5) + gap(1.5) + tone(1200, 2.5) + gap(1.5)
+        val d = StandardTestDispatcher(testScheduler)
+        val made = mutableListOf<StubSpeaker>()
+        val vm = AsrViewModel(StubAsrProvider(asr = { StubStreamingAsr() }, speaker = { StubSpeaker().also { made += it } }),
+            NoAudioInput, this, d, d, readAudio = { audio })
+        vm.diarization = true
+        vm.transcribeFile("x.wav", paced = false)
+        advanceUntilIdle()
+        assertEquals(1, made.size)
+        assertEquals(2, made[0].calls)
+        vm.diarization = false
+        advanceUntilIdle()
+        assertEquals(1, made[0].closed, "unloaded when unchecked")
+        // Off: a new file runs no CAM++ and loads none.
+        vm.transcribeFile("x.wav", paced = false)
+        advanceUntilIdle()
+        assertEquals(1, made.size)
+        assertTrue(vm.lines.takeLast(2).all { it.speaker == null && !it.speakerPending })
+        // On again: loaded again.
+        vm.diarization = true
+        vm.transcribeFile("x.wav", paced = false)
+        advanceUntilIdle()
+        assertEquals(2, made.size)
+        assertEquals(2, made[1].calls)
         coroutineContext.cancelChildren()
     }
 

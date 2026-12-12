@@ -138,9 +138,17 @@ class AsrViewModel(
     var settingsOpen by mutableStateOf(false)
     /**
      * Speaker diarization (the settings' check box). It acts from the next segment that ends: that
-     * segment's line and every later one get a speaker label; unchecked, new lines get none.
+     * segment's line and every later one get a speaker label; unchecked, new lines get none and
+     * CAM++ is unloaded at once (on the engine thread, after an embed already running).
      */
-    var diarization by mutableStateOf(false)
+    private var diarizationState by mutableStateOf(false)
+    var diarization: Boolean
+        get() = diarizationState
+        set(on) {
+            if (on == diarizationState) return
+            diarizationState = on
+            if (!on) scope.launch(worker) { closeSpeaker() }
+        }
     /** Why diarization cannot run (CAM++ not installed, no engine), or null. */
     var speakerMissing by mutableStateOf(provider.speakerUnavailable())
         private set
@@ -558,6 +566,13 @@ class AsrViewModel(
         if (pending) diarize(j)
     }
 
+    /** Unloads CAM++ (engine thread); the next diarized segment loads it again. */
+    private fun closeSpeaker() {
+        if (diarizationState) return   // switched on again meanwhile
+        speakerEngine?.close()
+        speakerEngine = null
+    }
+
     /** Loads CAM++ (engine thread) if it is not loaded: on vAi, else the CPU fallback; false when neither runs. */
     private fun openSpeaker(): Boolean {
         if (speakerEngine != null) return true
@@ -592,7 +607,7 @@ class AsrViewModel(
      */
     private fun diarize(j: AsrJob) {
         val label: AsrLine.() -> AsrLine
-        if (!openSpeaker()) {
+        if (!diarizing || !openSpeaker()) {   // switched off since the segment ended: no CAM++ again
             label = { copy(speakerPending = false) }
         } else {
             val engine = speakerEngine!!
