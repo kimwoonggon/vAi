@@ -5,20 +5,22 @@
                demo-campplus [--fp16 | --cpu] [--model zh_en-advanced|zh-cn] [--repeat N]
                              WAV [WAV ...]
                demo-campplus [--fp16 | --cpu] [--model ...] --verify DIR
-                             [--perturb no-mean-norm|whole-context|no-tdnn-bn]
+                             [--perturb no-mean-norm|whole-context|no-tdnn-bn|no-mask]
 
                WAVs: 16 kHz mono PCM16. Each gets its embedding (192 values) and
                its time; with two or more, the cosine score of every pair.
                --fp16   FP16 weights and activations (the filterbank stays FP32)
                --cpu    the CPU fallback (cpu-net.h, FP32), not vAi
                --model  which official checkpoint (data/ckpts/campplus/<model>)
+               --ckpt   the checkpoint folder itself (on a phone: no repo tree)
                --repeat time N forwards of each clip after the first
                --verify run DIR/audio.wav and compare every stage with the
                         reference (campplus-reference.py); exit 1 on a failure
                --perturb a known fault on purpose, for conformance.py's must-fail
                         cases: the filterbank's means left in, or the mask's
                         context taken over the whole clip (no 100-frame segments),
-                        or the TDNN layer's BatchNorm left out
+                        or the TDNN layer's BatchNorm left out, or the head's
+                        padding past T not masked
 =============================================================================*/
 
 #include "campplus-weights.h"
@@ -44,6 +46,8 @@ struct Options
     bool fp16 = false;
     bool cpu = false;
     std::string model = "zh_en-advanced";
+    std::string ckpt;   // empty: VAI_DATA_DIR/ckpts/campplus/<model>
+    std::string dir() const { return ckpt.empty() ? std::string(VAI_DATA_DIR "/ckpts/campplus/") + model : ckpt; }
     std::string verifyDir;
     std::string perturb;
     int repeat = 0;
@@ -67,6 +71,8 @@ Options parseOptions(int argc, char** argv)
             o.cpu = true;
         else if (arg == "--model")
             o.model = value();
+        else if (arg == "--ckpt")
+            o.ckpt = value();
         else if (arg == "--verify")
             o.verifyDir = value();
         else if (arg == "--perturb")
@@ -81,7 +87,7 @@ Options parseOptions(int argc, char** argv)
     if (o.verifyDir.empty() && o.wavs.empty())
         throw std::invalid_argument("usage: demo-campplus [--fp16] [--model M] WAV [WAV ...] | --verify DIR");
     if (!o.perturb.empty() && o.perturb != "no-mean-norm" && o.perturb != "whole-context" &&
-        o.perturb != "no-tdnn-bn")
+        o.perturb != "no-tdnn-bn" && o.perturb != "no-mask")
         throw std::invalid_argument("unknown --perturb " + o.perturb);
     if (o.cpu && (o.fp16 || !o.perturb.empty()))
         throw std::invalid_argument("--cpu runs FP32 and takes no --perturb");
@@ -157,7 +163,7 @@ int verify(campplus::Net* net, const campplus::CpuNet* cpu, const Options& o)
 int runCpu(const Options& o)
 {
     const auto tl = std::chrono::steady_clock::now();
-    const campplus::CpuNet cpu(vai::Checkpoint(VAI_DATA_DIR "/ckpts/campplus/" + o.model));
+    const campplus::CpuNet cpu(vai::Checkpoint(o.dir()));
     std::printf("CAM++ %s (CPU fallback, FP32) loaded in %.0f ms\n", o.model.c_str(), msSince(tl));
     if (!o.verifyDir.empty())
         return verify(nullptr, &cpu, o);
@@ -186,17 +192,18 @@ int run(const Options& o)
     const vai::Dtype dt = o.fp16 ? vai::Dtype::Fp16 : vai::Dtype::Fp32;
     campplus::Net net({ .wDefaultDtype = dt, .oDefaultDtype = dt });
     const auto tl = std::chrono::steady_clock::now();
-    campplus::loadWeights(net, vai::Checkpoint(VAI_DATA_DIR "/ckpts/campplus/" + o.model));
+    campplus::loadWeights(net, vai::Checkpoint(o.dir()));
     std::printf("CAM++ %s (%s) loaded in %.0f ms\n", o.model.c_str(), o.fp16 ? "FP16" : "FP32", msSince(tl));
     if (o.perturb == "whole-context")
-        for (auto& block : net.blocks)
+        for (auto& block : net.xvec.blocks)
             for (auto& layer : block)
                 layer.context.config_.segment = 0;   // one segment: the whole clip
+    net.maskPadding = o.perturb != "no-mask";
     if (o.perturb == "no-tdnn-bn")
     {
         const uint32_t c = campplus::ModelConfig::tdnnChannels;
-        net.tdnnBn["scale"] = vai::Tensor({ c }, dt).setFloats(std::vector<float>(c, 1.0f));
-        net.tdnnBn["shift"] = vai::Tensor({ c }, dt).setFloats(std::vector<float>(c, 0.0f));
+        net.xvec.tdnnBn["scale"] = vai::Tensor({ c }, dt).setFloats(std::vector<float>(c, 1.0f));
+        net.xvec.tdnnBn["shift"] = vai::Tensor({ c }, dt).setFloats(std::vector<float>(c, 0.0f));
     }
 
     if (!o.verifyDir.empty())
@@ -227,6 +234,7 @@ int run(const Options& o)
         if (o.repeat > 0)
             std::printf("  %7.1f ms (best of %d)", best, o.repeat);
         std::printf("\n");
+        std::fflush(stdout);
     }
     // The first values of each embedding and its sums, for conformance.py's determinism check.
     std::printf("\n=== Embeddings (%zu) ===\n", embeddings.size());

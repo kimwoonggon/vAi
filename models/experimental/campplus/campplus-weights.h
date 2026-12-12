@@ -108,26 +108,26 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
     using Cfg = ModelConfig;
     const vai::Dtype dt = net.config().wDefaultDtype;
 
-    convBn(net.conv1, ckpt, "head.conv1.weight", "head.bn1.", dt);
-    resBlock(net.layer1a, ckpt, "head.layer1.0.", dt);
-    resBlock(net.layer1b, ckpt, "head.layer1.1.", dt);
-    resBlock(net.layer2a, ckpt, "head.layer2.0.", dt);
-    resBlock(net.layer2b, ckpt, "head.layer2.1.", dt);
-    convBn(net.conv2, ckpt, "head.conv2.weight", "head.bn2.", dt);
+    convBn(net.head.conv1, ckpt, "head.conv1.weight", "head.bn1.", dt);
+    resBlock(net.head.layer1a, ckpt, "head.layer1.0.", dt);
+    resBlock(net.head.layer1b, ckpt, "head.layer1.1.", dt);
+    resBlock(net.head.layer2a, ckpt, "head.layer2.0.", dt);
+    resBlock(net.head.layer2b, ckpt, "head.layer2.1.", dt);
+    convBn(net.head.conv2, ckpt, "head.conv2.weight", "head.bn2.", dt);
 
     // The TDNN layer's BatchNorm stays a separate affine. Its scale is 0.002-0.025, and
     // folded into the weights it would push an eighth of them under FP16's normal range,
     // where vAi's conversion flushes them to zero: a bias the BN's large mean subtraction
     // amplifies (embedding cosine 0.9995 instead of 0.99999 in FP16).
-    net.tdnn["weight"] = vai::Tensor(ckpt["xvector.tdnn.linear.weight"], dt);
-    preBn(net.tdnnBn, ckpt, "xvector.tdnn.nonlinear.batchnorm.", dt);
+    net.xvec.tdnn["weight"] = vai::Tensor(ckpt["xvector.tdnn.linear.weight"], dt);
+    preBn(net.xvec.tdnnBn, ckpt, "xvector.tdnn.nonlinear.batchnorm.", dt);
 
     for (size_t blk = 0; blk < 3; ++blk)
     {
         const uint32_t in = Cfg::blockIn(blk);
-        for (size_t l = 0; l < net.blocks[blk].size(); ++l)
+        for (size_t l = 0; l < net.xvec.blocks[blk].size(); ++l)
         {
-            CamLayer& layer = net.blocks[blk][l];
+            CamLayer& layer = net.xvec.blocks[blk][l];
             const uint32_t cin = in + uint32_t(l) * Cfg::growth;
             const std::string p = "xvector.block" + std::to_string(blk + 1) + ".tdnnd" + std::to_string(l + 1) + ".";
             preBn(layer.bn, ckpt, p + "nonlinear1.batchnorm.", dt);
@@ -143,15 +143,15 @@ inline void loadWeights(Net& net, const vai::Checkpoint& ckpt)
         }
         const uint32_t c = in + Cfg::blocks[blk].layers * Cfg::growth;
         const std::string p = "xvector.transit" + std::to_string(blk + 1) + ".";
-        preBn(net.transits[blk].bn, ckpt, p + "nonlinear.batchnorm.", dt);
-        net.transits[blk].proj["weight"] = vai::Tensor(ckpt[p + "linear.weight"], dt).reshape({ c / 2, c });
+        preBn(net.xvec.transits[blk].bn, ckpt, p + "nonlinear.batchnorm.", dt);
+        net.xvec.transits[blk].proj["weight"] = vai::Tensor(ckpt[p + "linear.weight"], dt).reshape({ c / 2, c });
     }
 
-    preBn(net.outBn, ckpt, "xvector.out_nonlinear.batchnorm.", dt);
+    preBn(net.xvec.outBn, ckpt, "xvector.out_nonlinear.batchnorm.", dt);
     auto [w, b] = foldRows(floats(ckpt, "xvector.dense.linear.weight"),
                            batchNorm(ckpt, "xvector.dense.nonlinear.batchnorm.", false));
-    net.dense["weight"] = tensor({ Cfg::embedding, 2 * Cfg::frames }, w, dt);
-    net.dense["bias"] = tensor({ Cfg::embedding }, b, dt);
+    net.xvec.dense["weight"] = tensor({ Cfg::embedding, 2 * Cfg::frames }, w, dt);
+    net.xvec.dense["bias"] = tensor({ Cfg::embedding }, b, dt);
 }
 
 }   // namespace model::experimental::campplus

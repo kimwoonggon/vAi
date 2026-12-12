@@ -48,6 +48,8 @@ struct FbankTables
     std::array<double, FbankConfig::frameLength> window;
     // bins x (fftSize / 2) triangle weights (the Nyquist bin weighs 0 everywhere)
     std::vector<double> mel;
+    // each bin's nonzero FFT bins [melFrom, melTo): the triangles cover a few bins each
+    std::array<uint32_t, FbankConfig::bins> melFrom, melTo;
     std::array<double, FbankConfig::fftSize / 2> twiddleRe, twiddleIm;
 
     FbankTables()
@@ -74,6 +76,16 @@ struct FbankTables
                 const double up = (m - left) / (center - left), down = (right - m) / (right - center);
                 mel[size_t(b) * half + k] = std::max(0.0, std::min(up, down));
             }
+            melFrom[b] = half;
+            melTo[b] = 0;
+            for (uint32_t k = 0; k < half; ++k)
+                if (mel[size_t(b) * half + k] != 0.0)
+                {
+                    melFrom[b] = std::min(melFrom[b], k);
+                    melTo[b] = k + 1;
+                }
+            if (melTo[b] == 0)
+                melFrom[b] = 0;
         }
         for (uint32_t k = 0; k < half; ++k)
         {
@@ -167,7 +179,7 @@ inline std::vector<float> fbank(const float* samples, size_t count, bool meanNor
         {
             const double* w = t.mel.data() + size_t(b) * half;
             double e = 0.0;
-            for (uint32_t k = 0; k < half; ++k)
+            for (uint32_t k = t.melFrom[b]; k < t.melTo[b]; ++k)   // zero elsewhere: the same sum
                 e += w[k] * power[k];
             feat[size_t(b) * frames + f] = std::log(std::max(e, double(C::logFloor)));
         }

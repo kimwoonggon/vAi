@@ -76,6 +76,36 @@ struct ModelConfig
 static_assert(ModelConfig::blockIn(3) == ModelConfig::frames);
 
 
+// A tensor's values as floats, downloaded if they are on the GPU.
+inline std::vector<float> toFloats(vai::Tensor tensor)
+{
+    const size_t n = tensor.numElements();
+    if (tensor.dtype() == vai::Dtype::Fp32)
+    {
+        const float* values = tensor.getData<float>();
+        return { values, values + n };
+    }
+    if (tensor.dtype() != vai::Dtype::Fp16)
+        throw std::invalid_argument("toFloats: FP32 or FP16 only");
+    const uint16_t* halves = tensor.getData<uint16_t>();
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint32_t exponent = (halves[i] >> 10) & 31;
+        const uint32_t mantissa = halves[i] & 1023;
+        float value;
+        if (exponent == 31)
+            value = mantissa ? NAN : INFINITY;
+        else if (exponent == 0)
+            value = std::ldexp(float(mantissa), -24);
+        else
+            value = std::ldexp(float(mantissa + 1024), int(exponent) - 25);
+        out[i] = halves[i] >> 15 ? -value : value;
+    }
+    return out;
+}
+
+
 // Every other row of [C, H, W]: a stride (2, 1) taken after a stride-1 convolution.
 // With odd kernels and their symmetric padding, row h of the strided output is row 2h
 // of the unstrided one, so the two agree exactly.
@@ -97,13 +127,17 @@ struct EvenRows : public vai::NodeGroup
 };
 
 
-// FCM's BasicResBlock on [32, rows, T]: conv-BN-ReLU, conv-BN, + shortcut, ReLU. With
-// stride 2, the first convolution and the shortcut keep the even rows.
+// FCM's BasicResBlock on [32, rows, Tb]: conv-BN-ReLU, conv-BN, + shortcut, ReLU. With
+// stride 2, the first convolution and the shortcut keep the even rows. The head runs on a
+// bucketed length Tb >= T (HeadNet): every 3x3 convolution's input has its frames >= T set
+// to zero (inMask, [Tb] of 1 and 0), which is the convolution's own zero padding at T, so
+// frames < T are those of the unpadded network.
 struct ResBlock : public vai::NodeGroup
 {
     using Cfg = ModelConfig;
-    vai::node::Identity entry;
+    vai::node::Identity entry, maskFan;
     vai::node::Convolution conv1, conv2;
+    vai::node::EleAffine mask1, maskOut;
     std::optional<EvenRows> down, shortDown;
     std::optional<vai::node::Convolution> shortcut;
 
@@ -113,6 +147,8 @@ struct ResBlock : public vai::NodeGroup
     , conv2({ .inChannels = Cfg::fcmChannels, .outChannels = Cfg::fcmChannels, .kernelSize = 3, .stride = 1,
               .acceptResidual = true, .residualOrder = vai::ResidualOrder::BeforeActivation,
               .actType = vai::ActType::Relu })
+    , mask1({ .scaleAsInput = true })
+    , maskOut({ .scaleAsInput = true })
     {
         if (stride2)
         {
@@ -120,16 +156,19 @@ struct ResBlock : public vai::NodeGroup
             shortDown.emplace(Cfg::fcmChannels, rows);
             shortcut.emplace(vai::node::Convolution::Config{
                 .inChannels = Cfg::fcmChannels, .outChannels = Cfg::fcmChannels, .kernelSize = 1, .stride = 1 });
-            entry - conv1 - *down - conv2;
+            entry - conv1 - *down - mask1 - conv2 - maskOut;
             entry - *shortDown - *shortcut - "residual"/conv2;
         }
         else
         {
-            entry - conv1 - conv2;
+            entry - conv1 - mask1 - conv2 - maskOut;
             entry - "residual"/conv2;
         }
+        maskFan - "scale"/mask1;
+        maskFan - "scale"/maskOut;
         defineSlot("in0", entry.slot("in0"));
-        defineSlot("out0", conv2.slot("out0"));
+        defineSlot("inMask", maskFan.slot("in0"));
+        defineSlot("out0", maskOut.slot("out0"));
     }
 };
 
@@ -197,24 +236,60 @@ struct Transit : public vai::NodeGroup
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
-// Net - one clip per call
+// Net - one clip per call, in two vAi nets with the filterbank's length T in between.
 //
-//   inFbank      [1, 80, T]   the mean-normalized filterbank, bin-major (processing.h)
-//   outEmbedding [1, 192]     the speaker embedding (not normalized)
+//   HeadNet: FCM on [1, 80, Tb], Tb = bucket(T) (a few fixed lengths), the frames >= T
+//            masked to zero before every 3x3 convolution -> outHead [320, Tb]. Its 2-D
+//            convolutions specialize their pipelines on the spatial size, so on Xclipse
+//            each new length cost ~0.7 s of pipeline creation (6 x ~120 ms); with buckets
+//            a length costs that once per bucket, and only the bucket's first clip.
+//   XvectorNet: the rest on [320, T] (the head's first T frames): outEmbedding [1, 192].
+//
 //   stages, for --verify: outHead [320, T], outTdnn [T2, 128], outBlock1..3 [T2, C],
 //   outFrames [T2, 512], outStats [1, 1024];  T2 = (T - 1) / 2 + 1
 /////////////////////////////////////////////////////////////////////////////////////////
-struct Net : public vai::NeuralNet
+struct HeadNet : public vai::NeuralNet
 {
     using Cfg = ModelConfig;
 
-    // FCM
+    vai::node::Identity maskFan;
     vai::node::Convolution conv1;
+    vai::node::EleAffine mask1;
     ResBlock layer1a, layer1b, layer2a, layer2b;
     vai::node::Convolution conv2;
     EvenRows conv2Down;
-    vai::node::Reshape flatten;   // [32, 10, T] -> [320, T]
-    // x-vector
+    vai::node::Reshape flatten;   // [32, 10, Tb] -> [320, Tb]
+
+    explicit HeadNet(const vai::NeuralNetConfig& netCfg)
+    : NeuralNet(netCfg)
+    , conv1({ .inChannels = 1, .outChannels = Cfg::fcmChannels, .kernelSize = 3, .stride = 1,
+              .actType = vai::ActType::Relu })
+    , mask1({ .scaleAsInput = true })
+    , layer1a(Cfg::bins, true)
+    , layer1b(Cfg::bins / 2, false)
+    , layer2a(Cfg::bins / 2, true)
+    , layer2b(Cfg::bins / 4, false)
+    , conv2({ .inChannels = Cfg::fcmChannels, .outChannels = Cfg::fcmChannels, .kernelSize = 3, .stride = 1,
+              .actType = vai::ActType::Relu })
+    , conv2Down(Cfg::fcmChannels, Cfg::bins / 4)
+    , flatten({ int64_t(Cfg::fcmOut), -1 })
+    {
+        // clang-format off
+        input("inFbank") - conv1 - mask1 - layer1a - layer1b - layer2a - layer2b - conv2 - conv2Down - flatten
+            - output("outHead");
+        input("inMask") - maskFan - "scale"/mask1;
+        maskFan - "inMask"/layer1a;
+        maskFan - "inMask"/layer1b;
+        maskFan - "inMask"/layer2a;
+        maskFan - "inMask"/layer2b;
+        // clang-format on
+    }
+};
+
+struct XvectorNet : public vai::NeuralNet
+{
+    using Cfg = ModelConfig;
+
     vai::node::Conv1d tdnn;
     vai::node::Permute toTC;
     vai::node::EleAffine tdnnBn;   // its BatchNorm, after the permute (see campplus-weights.h)
@@ -227,18 +302,8 @@ struct Net : public vai::NeuralNet
     vai::node::Reshape statsRow;   // [1024] -> [1, 1024]
     vai::node::Linear dense;       // its affine-free BatchNorm folded in
 
-    explicit Net(const vai::NeuralNetConfig& netCfg)
+    explicit XvectorNet(const vai::NeuralNetConfig& netCfg)
     : NeuralNet(netCfg)
-    , conv1({ .inChannels = 1, .outChannels = Cfg::fcmChannels, .kernelSize = 3, .stride = 1,
-              .actType = vai::ActType::Relu })
-    , layer1a(Cfg::bins, true)
-    , layer1b(Cfg::bins / 2, false)
-    , layer2a(Cfg::bins / 2, true)
-    , layer2b(Cfg::bins / 4, false)
-    , conv2({ .inChannels = Cfg::fcmChannels, .outChannels = Cfg::fcmChannels, .kernelSize = 3, .stride = 1,
-              .actType = vai::ActType::Relu })
-    , conv2Down(Cfg::fcmChannels, Cfg::bins / 4)
-    , flatten({ int64_t(Cfg::fcmOut), -1 })
     , tdnn({ .inChannels = Cfg::fcmOut, .outChannels = Cfg::tdnnChannels, .kernelSize = 5, .stride = 2,
              .padLeft = 2, .padRight = 2 })
     , toTC({ 1, 0 }, {})
@@ -257,10 +322,7 @@ struct Net : public vai::NeuralNet
             transits.emplace_back(in + Cfg::blocks[b].layers * Cfg::growth);
         }
 
-        // clang-format off
-        input("inFbank") - conv1 - layer1a - layer1b - layer2a - layer2b - conv2 - conv2Down - flatten - tdnn - toTC - tdnnBn - tdnnRelu
-            - blocks[0].front();
-        // clang-format on
+        input("inHead") - tdnn - toTC - tdnnBn - tdnnRelu - blocks[0].front();
         for (size_t b = 0; b < 3; ++b)
         {
             for (size_t l = 1; l < blocks[b].size(); ++l)
@@ -271,54 +333,77 @@ struct Net : public vai::NeuralNet
         }
         // clang-format off
         transits[2] - outBn - outRelu - stats - statsRow - dense - output("outEmbedding");
-        flatten - output("outHead");
         tdnnRelu - output("outTdnn");
         outRelu - output("outFrames");
         statsRow - output("outStats");
         // clang-format on
     }
+};
+
+class Net
+{
+    vai::NeuralNetConfig cfg_;
+
+public:
+    HeadNet head;
+    XvectorNet xvec;
+    bool maskPadding = true;   // false: a known fault (the padding leaks into frames < T), for conformance.py
+
+    explicit Net(const vai::NeuralNetConfig& netCfg)
+    : cfg_(netCfg)
+    , head(netCfg)
+    , xvec(netCfg)
+    {
+    }
+
+    const vai::NeuralNetConfig& config() const { return cfg_; }
+
+    // The head's length for T frames: 200, 400, 800, then steps of 400 (8 s of audio at 4 s
+    // steps, so a 12 s segment cap meets 4 buckets and a 30 s one 9).
+    static uint32_t bucket(uint32_t T)
+    {
+        if (T <= 200)
+            return 200;
+        if (T <= 400)
+            return 400;
+        return (T + 399) / 400 * 400;
+    }
 
     // fbank [1, 80, T] fp32. embedding gets [1, 192]; stages (all or none) the --verify outputs.
     void forward(const vai::Tensor& fbank, vai::Tensor* embedding, std::array<vai::Tensor*, 7> stages = {})
     {
+        const auto& shape = fbank.shape();
+        const uint32_t T = shape.back(), Tb = bucket(T), bins = shape[shape.size() - 2];
+        // the filterbank and the mask on Tb frames (zeros past T)
+        const float* f = static_cast<const float*>(fbank.hostData());
+        std::vector<float> padded(size_t(bins) * Tb, 0.0f), mask(Tb, 0.0f);
+        for (uint32_t b = 0; b < bins; ++b)
+            std::copy(f + size_t(b) * T, f + size_t(b + 1) * T, padded.begin() + size_t(b) * Tb);
+        std::fill(mask.begin(), maskPadding ? mask.begin() + T : mask.end(), 1.0f);
+        const vai::Tensor in = vai::Tensor({ 1, bins, Tb }, vai::Dtype::Fp32).setFloats(std::move(padded));
+        const vai::Tensor m = vai::Tensor({ Tb }, cfg_.oDefaultDtype).setFloats(std::move(mask));
+        vai::Tensor full;
+        head({ { "inFbank", in }, { "inMask", m } }, { { "outHead", &full } });
+
+        // its first T frames
+        const std::vector<float> h = toFloats(full);
+        std::vector<float> trimmed(size_t(ModelConfig::fcmOut) * T);
+        for (uint32_t c = 0; c < ModelConfig::fcmOut; ++c)
+            std::copy(h.begin() + size_t(c) * Tb, h.begin() + size_t(c) * Tb + T, trimmed.begin() + size_t(c) * T);
+        vai::Tensor x = vai::Tensor({ ModelConfig::fcmOut, T }, vai::Dtype::Fp32).setFloats(trimmed);
+        if (stages[0])
+            *stages[0] = vai::Tensor({ ModelConfig::fcmOut, T }, vai::Dtype::Fp32).setFloats(std::move(trimmed));
+
         vai::TensorRefDict outs = { { "outEmbedding", embedding } };
-        const char* names[] = { "outHead", "outTdnn", "outBlock1", "outBlock2", "outBlock3", "outFrames", "outStats" };
-        for (size_t i = 0; i < stages.size(); ++i)
+        const char* names[] = { "outTdnn", "outBlock1", "outBlock2", "outBlock3", "outFrames", "outStats" };
+        for (size_t i = 1; i < stages.size(); ++i)
             if (stages[i])
-                outs[names[i]] = stages[i];
-        (*this)({ { "inFbank", fbank } }, outs);
+                outs[names[i - 1]] = stages[i];
+        xvec({ { "inHead", x } }, outs);
     }
 };
 
 
-// A tensor's values as floats, downloaded if they are on the GPU.
-inline std::vector<float> toFloats(vai::Tensor tensor)
-{
-    const size_t n = tensor.numElements();
-    if (tensor.dtype() == vai::Dtype::Fp32)
-    {
-        const float* values = tensor.getData<float>();
-        return { values, values + n };
-    }
-    if (tensor.dtype() != vai::Dtype::Fp16)
-        throw std::invalid_argument("toFloats: FP32 or FP16 only");
-    const uint16_t* halves = tensor.getData<uint16_t>();
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i)
-    {
-        const uint32_t exponent = (halves[i] >> 10) & 31;
-        const uint32_t mantissa = halves[i] & 1023;
-        float value;
-        if (exponent == 31)
-            value = mantissa ? NAN : INFINITY;
-        else if (exponent == 0)
-            value = std::ldexp(float(mantissa), -24);
-        else
-            value = std::ldexp(float(mantissa + 1024), int(exponent) - 25);
-        out[i] = halves[i] >> 15 ? -value : value;
-    }
-    return out;
-}
 
 
 }   // namespace model::experimental::campplus

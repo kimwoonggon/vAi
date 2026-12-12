@@ -77,7 +77,8 @@ HELD_OUT = {
 }
 
 # Must fail: the filterbank's means left in; the CAM mask's context over the whole clip in
-# place of 100-frame segments; the TDNN layer's BatchNorm left out.
+# place of 100-frame segments; the TDNN layer's BatchNorm left out; the head's bucket padding
+# not masked (on heldout-ko-short: 98 frames run as 200).
 MUTATIONS = ["no-mean-norm", "whole-context", "no-tdnn-bn"]
 MUTATION_GOLDEN = "heldout-ko-long"
 
@@ -96,11 +97,11 @@ def _cases():
         for dtype in ("FP32", "FP16"):
             args = ["--model", model] + (["--fp16"] if dtype == "FP16" else [])
             out.append({"name": f"{name} {model} {dtype}", "golden": name, "args": args})
-    for m in MUTATIONS:
+    for m, golden in [(m, MUTATION_GOLDEN) for m in MUTATIONS] + [("no-mask", "heldout-ko-short")]:
         out.append(
             {
-                "name": f"{MUTATION_GOLDEN} mutation {m} FP32 (must fail)",
-                "golden": MUTATION_GOLDEN,
+                "name": f"{golden} mutation {m} FP32 (must fail)",
+                "golden": golden,
                 "args": ["--perturb", m],
                 "expect": "fail",
             }
