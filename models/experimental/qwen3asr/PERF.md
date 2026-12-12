@@ -219,3 +219,46 @@ numeral in context.
 
 **Check.** `AsrPipelineTest` (15 tests) passes. Its long-speech case now sets 20 s
 itself, since it needs speech that runs past the cap.
+
+## 7. Xclipse's own medium tile for linears over 32 rows (vai/nodes/linear.h)
+
+**Bottleneck.** In a 12 s prefill (171 rows), the decoder's linears ran at 1.0-1.5 TFLOPS
+on the small tile (32 x 32, fix 1). The one exception was Down (K 3072), which reached
+1.86. The small tile does little arithmetic per value it stages through shared memory.
+
+**Search.** `VAI_LINEAR_WARPTILE` (new, for tile searches like this one) replaces the
+scalar warptile. The decoder's linear time is from `demo-qwen3asr --profile`, 12 s
+prefill, Xclipse 960, FP16:
+
+| tile (threads, outputs per thread) | linears, 12 s prefill |
+|---|---|
+| 32 x 32 (64, 16): the S tile, the default until now | 133 ms (157 in one run) |
+| 32 x 32, k block 16 / 64 | 148 / 114 ms |
+| 32 x 64 / 64 x 32 (64, 32) | 108 / 97 ms |
+| ggml's M: 64 x 64 (128, 32) | 86 ms |
+| 128 x 64 / 64 x 128 (128, 64) | 72 / 69 ms |
+| **64 x 64 (64, 64)** | **61-64 ms** |
+| 64 x 64, k block 64 / 16 | 84 / 104 ms |
+
+At 28 rows (1 s), the small tile stays as fast as or faster than the others.
+
+**Change.** On Samsung's driver, ggmlGuessTier keeps the small tile up to 32 rows (or
+N up to 32). Above that it uses the M tier, which on Xclipse with 64-wide subgroups is
+the 64 x 64 tile on one subgroup.
+
+| Xclipse 960, FP16 | before | after |
+|---|---|---|
+| linears, 12 s prefill (171 rows, profile) | 133 ms | 61-66 ms |
+| decoder forward, 12 s prefill (wall) | 154 ms | 95-101 ms |
+| JFK 11 s, prefill through the first token | 127-130 ms | 96-97 ms |
+| JFK 11 s, encoder | 132-134 ms | 132-135 ms (its time is not in these linears) |
+
+**Check.** On the phone, FP16 `--verify` passes on all 9 goldens offline and all 6
+streamed, with their stage limits unchanged. The corrupted golden still fails. Only
+the accumulation order changes.
+
+**Note.** The first forward of 32 rows or fewer now compiles the small tile's
+pipelines. In a stream, that first happens at the final (the 17-row draft feed). It
+is a one-time cost per process, and the app keeps its pipeline cache on disk. End-to-end
+streaming runs were too noisy to show the gain: the phone was charging at a battery
+temperature of 39 C, and runs of the same build differed by 30%.

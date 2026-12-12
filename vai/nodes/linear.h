@@ -8,6 +8,7 @@
 #include <optional>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace vai::node {
@@ -606,11 +607,32 @@ inline Linear::PipeParamsTile ggmlScalarWarptile(int tier, eva::Device device)
     const uint32_t sSgN = (sgSize == 8) ? 8 : (sgSize == 16) ? 16 : 32;
 
     // ( wgSize, sgSize, tN, tM, sgpNIter, sgpMIter, wgN, wgK, sgN )
+    // VAI_LINEAR_WARPTILE="wgSize,sgSize,tN,tM,sgpNIter,sgpMIter,wgN,wgK,sgN" replaces every
+    // tier's scalar warptile, for tile searches on a new device.
+    if (const char* env = std::getenv("VAI_LINEAR_WARPTILE"))
+    {
+        uint32_t v[9] = {};
+        if (std::sscanf(env, "%u,%u,%u,%u,%u,%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
+                        &v[8]) == 9)
+            return { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8] };
+    }
     if (tier == 0)          // S
         return {
             sg32, sg8,
             2, 2, 2, 4 * sSgN / sg8,
             32, 32, sSgN
+        };
+
+    // Samsung Xclipse (no coopmat): its M tier is a 64 x 64 tile on one 64-wide subgroup,
+    // 64 outputs per thread. Above 32 rows it beats every other tile tried on Xclipse 960
+    // (Qwen3-ASR decoder prefill, 171 rows x K 1024-3072: linears 133 ms on the S tile,
+    // 86 ms on ggml's M, 61-64 ms here; k blocks of 16 or 64, 128 threads, 128 x 64 and
+    // 64 x 128 tiles all slower). See ggmlGuessTier for when it is used.
+    if (tier == 1 && device.driverID() == eva::DRIVER_ID::SAMSUNG_PROPRIETARY && sgSize == 64)
+        return {
+            64, 64,
+            4, 4, 2, 2,
+            64, 32, 64
         };
 
     if (tier == 1)          // M
@@ -665,12 +687,12 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
     if (!coopmat && device.driverID() == kMesaKosmicKrisp)
         return 0;
 
-    // Samsung Xclipse (no coopmat) likewise: ggml's rule gives it the large tile above M = 64,
-    // which runs 10-27x slower than the small one there (Xclipse 960, Qwen3-ASR prefill of
-    // 83-174 rows x K 1024: 1050 -> 87 ms, 4215 -> 155 ms for the whole decoder; the medium
-    // tile falls between the two).
+    // Samsung Xclipse (no coopmat): ggml's rule gives it the large tile above M = 64, which
+    // runs 10-27x slower than the small one there (Xclipse 960, Qwen3-ASR prefill of 83-174
+    // rows x K 1024: 1050 -> 87 ms, 4215 -> 155 ms for the whole decoder). The small tile up
+    // to 32 rows; above, its own M tile (ggmlScalarWarptile), 2.1x the small one at 171 rows.
     if (!coopmat && device.driverID() == eva::DRIVER_ID::SAMSUNG_PROPRIETARY)
-        return 0;
+        return (M <= 32 || N <= 32 || !fits(1)) ? 0 : 1;
 
     const bool appleLike  = vendor == eva::VENDOR_ID::APPLE          // medium only
                          || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
