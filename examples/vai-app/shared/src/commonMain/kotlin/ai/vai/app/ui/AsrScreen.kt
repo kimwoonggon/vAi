@@ -45,6 +45,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AudioFile
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.GraphicEq
@@ -61,6 +62,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -379,19 +381,27 @@ private fun Controls(vm: AsrViewModel) {
                     enabled = ready && !vm.recording, modifier = Modifier.testTag("asr_file")) { Icon(Icons.Outlined.AudioFile, tr("asr.file")) }
                 IconButton(onClick = { clipboard.setText(AnnotatedString(vm.transcriptText(speakerName))); copied = true },
                     enabled = vm.lines.isNotEmpty(), modifier = Modifier.testTag("asr_copy")) {
-                    Icon(Icons.Outlined.ContentCopy, tr("asr.copy"))
+                    // Copied: a check for a moment, in place (the row has no room for a word).
+                    Icon(if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy, tr(if (copied) "asr.copied" else "asr.copy"))
                 }
                 if (platform.canShare) IconButton(onClick = { platform.share(vm.transcriptText(speakerName)) }, enabled = vm.lines.isNotEmpty(),
                     modifier = Modifier.testTag("asr_share")) { Icon(Icons.Outlined.Share, tr("asr.share")) }
                 // Labelled, not an icon alone: it is the one that empties the transcript.
                 TextButton(onClick = { vm.clear() }, enabled = vm.lines.isNotEmpty() && !vm.recording,
-                    modifier = Modifier.testTag("asr_clear")) {
+                    contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.testTag("asr_clear")) {
                     Icon(Icons.Outlined.DeleteSweep, null)
                     Spacer(Modifier.width(4.dp))
                     Text(tr("asr.clear"))
                 }
                 Spacer(Modifier.weight(1f))
-                if (copied) Text(tr("asr.copied"), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 8.dp))
+                // Diarization on/off, next to the mic. Without CAM++ installed it opens the settings,
+                // whose note says where to get it.
+                val diar = vm.diarization && vm.speakerMissing == null
+                FilterChip(selected = diar,
+                    onClick = { if (vm.speakerMissing != null) vm.settingsOpen = true else vm.diarization = !vm.diarization },
+                    label = { Text(tr("asr.diarization.chip")) },
+                    leadingIcon = { Icon(if (diar) Icons.Outlined.Check else Icons.Outlined.RecordVoiceOver, null, Modifier.size(18.dp)) },
+                    modifier = Modifier.padding(end = 8.dp).testTag("asr_diarization"))
                 FilledIconButton(
                     onClick = { vm.toggleMic() }, enabled = (ready && !vm.loading) || vm.transcribing,
                     modifier = Modifier.size(64.dp).testTag("asr_mic"),
@@ -427,11 +437,9 @@ private fun AsrSettings(vm: AsrViewModel) {
     }
     Section(tr("asr.settings.diarization"), icon = Icons.Outlined.RecordVoiceOver) {
         val missing = vm.speakerMissing
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text(tr("asr.diarization.toggle"), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-            androidx.compose.material3.Switch(vm.diarization, { vm.diarization = it }, enabled = missing == null,
-                modifier = Modifier.testTag("asr_diarization"))
-        }
+        // The on/off is the chip next to the mic; here what it does and how it runs.
+        Text(tr(if (vm.diarization && missing == null) "asr.diarization.on" else "asr.diarization.off"),
+            style = MaterialTheme.typography.bodyLarge)
         Text(when (missing) {
             null -> tr("asr.diarization.note") + (if (vm.speakerOnCpu) " " + tr("asr.diarization.cpu") else "") +
                 (if (vm.speakerCount > 0) " " + tr("asr.diarization.count", vm.speakerCount) else "")
