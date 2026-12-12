@@ -550,6 +550,7 @@ public:
     void reset()
     {
         samples_.clear();
+        growingMel_.reset();
         updatedAt_ = 0;
         windowInputs_.clear();
         windowFeatures_.clear();
@@ -570,6 +571,7 @@ private:
     std::vector<int> prefix_, suffix_;
 
     std::vector<float> samples_;
+    GrowingMel growingMel_;   // samples_'s mel, its settled frames kept
     size_t updatedAt_ = 0;   // samples at the last update
 
     // Finished windows, whose audio tokens sit in the KV cache after the prompt's head
@@ -598,7 +600,7 @@ private:
         stopped_ = false;
 
         auto t = Clock::now();
-        Mel mel = logMel(samples_.data(), samples_.size());
+        Mel mel = growingMel_.compute(samples_.data(), samples_.size());   // the new frames only
         tm.melMs = msSince(t);
         const std::vector<Window> wins = windows(mel.frames, net_.modelCfg.windowChunks);
 

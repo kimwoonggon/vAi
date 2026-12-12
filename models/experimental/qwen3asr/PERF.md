@@ -116,3 +116,29 @@ conformance.py), fails as it must: 5 of 39 ids match. locked-final still fails.
 
 **Next.** Mel is recomputed over the whole segment on every update, about 7 ms per
 second of audio on the phone (86 ms at 12 s). It could compute only the new frames.
+
+## 4. Mel of the new frames only (processing.h, asr.h)
+
+**Bottleneck.** Every streaming update computed the log-mel of the whole segment from
+the start: about 7 ms per second of audio on the phone (25 ms at 3 s, 74-86 ms at
+11-12 s). In the simpleperf profile of a streamed run, `logMel` and its FFT were 24% of
+all CPU time.
+
+**Cause.** A mel frame depends only on its own 400-sample window. Once its window lies
+in samples already received, it stays clear of the end's reflection and of the 0.5 s
+zero padding, and more audio never changes it. Only the clamp at 8 decades below the
+clip's peak looks at every frame.
+
+**Change.** `GrowingMel` keeps the frames that can no longer change, before the clamp,
+and computes only the ones after them. It then applies the peak clamp over all frames,
+as `logMel` does. `logMel` and `GrowingMel` share one frame routine, so a frame is
+computed by the same code from the same samples either way. `StreamingSession` uses
+`GrowingMel` and resets it with the session.
+
+| --stream 500, mel per update at 12 s of audio | before | after |
+|---|---|---|
+| Mac (M-series, KosmicKrisp) | 30.1 ms | 4-7 ms |
+| Xclipse 960 | 74-86 ms | not measured yet (phone disconnected) |
+
+**Check.** Bit-exact. The streamed `--verify` check "features = offline" (limit 0)
+passed with max |diff| 0 on all eight goldens, and the offline `--verify` still passes.

@@ -61,17 +61,13 @@ struct Mel
 };
 
 
-// 16 kHz mono samples -> log-mel [128, n / 160], n the clip's length after padding to 0.5 s
-inline Mel logMel(const float* samples, size_t count)
+namespace detail {
+
+// The clip reflect-padded by half a window on each side (torch.stft's center = True),
+// after zero-padding it to 0.5 s; n is the padded clip's length.
+inline std::vector<float> stftInput(const float* samples, size_t count, size_t n)
 {
-    using namespace model::experimental::whisper;
-    static_assert(kFftSize == 400 && whisper::kHopLength == kHopLength);
-
-    const size_t n = std::max<size_t>(count, kMinSamples);
-    const uint32_t frames = uint32_t(n / kHopLength);
-
-    // Reflect-pad by half a window on each side (torch.stft's center = True)
-    const uint32_t pad = kFftSize / 2;
+    const uint32_t pad = whisper::kFftSize / 2;
     std::vector<float> x(n + 2 * pad, 0.0f);
     std::copy_n(samples, count, x.begin() + pad);
     for (uint32_t i = 0; i < pad; ++i)
@@ -79,48 +75,111 @@ inline Mel logMel(const float* samples, size_t count)
         x[pad - 1 - i] = x[pad + 1 + i];
         x[pad + n + i] = x[pad + n - 2 - i];
     }
+    return x;
+}
 
-    std::vector<float> window(kFftSize);
-    std::vector<std::complex<float>> twiddles(kFftSize);
-    for (uint32_t k = 0; k < kFftSize; ++k)
+// log10 of one frame's mel energies (before the clamp), the frame read from x at f * hop
+inline void rawMelFrame(const std::vector<float>& x, uint32_t f, float* out)
+{
+    using namespace model::experimental::whisper;
+    static_assert(kFftSize == 400 && whisper::kHopLength == kHopLength);
+    struct Tables
     {
-        const double a = 2.0 * std::numbers::pi * k / kFftSize;
-        window[k] = float(0.5 - 0.5 * std::cos(a));   // periodic Hann
-        twiddles[k] = std::polar(1.0f, float(-a));
-    }
-
-    static const std::vector<float> filters = melFilters(kNumMels);
-    Mel mel{ frames, std::vector<float>(size_t(kNumMels) * frames) };
-    std::vector<float> frame(kFftSize), power(kFreqBins);
-    std::vector<std::complex<float>> spectrum(kFftSize);
-
-    // The last STFT frame is dropped, as HF does: n / 160 frames in all.
-    for (uint32_t f = 0; f < frames; ++f)
-    {
-        const float* src = x.data() + size_t(f) * kHopLength;
-        for (uint32_t k = 0; k < kFftSize; ++k)
-            frame[k] = src[k] * window[k];
-
-        detail::fft(frame.data(), kFftSize, 1, twiddles.data(), spectrum.data());
-        for (uint32_t k = 0; k < kFreqBins; ++k)
-            power[k] = std::norm(spectrum[k]);
-
-        for (uint32_t m = 0; m < kNumMels; ++m)
+        std::vector<float> window = std::vector<float>(kFftSize);
+        std::vector<std::complex<float>> twiddles = std::vector<std::complex<float>>(kFftSize);
+        std::vector<float> filters = melFilters(kNumMels);
+        Tables()
         {
-            const float* fl = filters.data() + size_t(m) * kFreqBins;
-            float e = 0.0f;
-            for (uint32_t k = 0; k < kFreqBins; ++k)
-                e += fl[k] * power[k];
-            mel.values[size_t(m) * frames + f] = std::log10(std::max(e, 1e-10f));
+            for (uint32_t k = 0; k < kFftSize; ++k)
+            {
+                const double a = 2.0 * std::numbers::pi * k / kFftSize;
+                window[k] = float(0.5 - 0.5 * std::cos(a));   // periodic Hann
+                twiddles[k] = std::polar(1.0f, float(-a));
+            }
         }
-    }
+    };
+    static const Tables t;
+    thread_local std::vector<float> frame(kFftSize), power(kFreqBins);
+    thread_local std::vector<std::complex<float>> spectrum(kFftSize);
 
+    const float* src = x.data() + size_t(f) * kHopLength;
+    for (uint32_t k = 0; k < kFftSize; ++k)
+        frame[k] = src[k] * t.window[k];
+    whisper::detail::fft(frame.data(), kFftSize, 1, t.twiddles.data(), spectrum.data());
+    for (uint32_t k = 0; k < kFreqBins; ++k)
+        power[k] = std::norm(spectrum[k]);
+    for (uint32_t m = 0; m < kNumMels; ++m)
+    {
+        const float* fl = t.filters.data() + size_t(m) * kFreqBins;
+        float e = 0.0f;
+        for (uint32_t k = 0; k < kFreqBins; ++k)
+            e += fl[k] * power[k];
+        out[m] = std::log10(std::max(e, 1e-10f));
+    }
+}
+
+// raw [frames, kNumMels] -> the clamped, scaled Mel [kNumMels, frames]
+inline Mel finishMel(const std::vector<float>& raw, uint32_t frames)
+{
     // Clamp to 8 decades below the clip's peak, then scale to roughly [-1, 1]
-    const float peak = *std::max_element(mel.values.begin(), mel.values.end());
-    for (float& v : mel.values)
-        v = (std::max(v, peak - 8.0f) + 4.0f) / 4.0f;
+    const float peak = *std::max_element(raw.begin(), raw.begin() + size_t(frames) * kNumMels);
+    Mel mel{ frames, std::vector<float>(size_t(kNumMels) * frames) };
+    for (uint32_t f = 0; f < frames; ++f)
+        for (uint32_t m = 0; m < kNumMels; ++m)
+            mel.values[size_t(m) * frames + f] = (std::max(raw[size_t(f) * kNumMels + m], peak - 8.0f) + 4.0f) / 4.0f;
     return mel;
 }
+
+}   // namespace detail
+
+
+// 16 kHz mono samples -> log-mel [128, n / 160], n the clip's length after padding to 0.5 s.
+// The last STFT frame is dropped, as HF does: n / 160 frames in all.
+inline Mel logMel(const float* samples, size_t count)
+{
+    const size_t n = std::max<size_t>(count, kMinSamples);
+    const uint32_t frames = uint32_t(n / kHopLength);
+    const std::vector<float> x = detail::stftInput(samples, count, n);
+    std::vector<float> raw(size_t(frames) * kNumMels);
+    for (uint32_t f = 0; f < frames; ++f)
+        detail::rawMelFrame(x, f, raw.data() + size_t(f) * kNumMels);
+    return detail::finishMel(raw, frames);
+}
+
+
+// logMel() of a growing clip, bit for bit, computing each frame once: a frame whose
+// window lies in samples already there (and clear of the 0.5 s zero padding and the end's
+// reflection) never changes as more come, so only the frames after those are computed
+// again. The peak clamp, which every new frame may move, is applied anew each time.
+class GrowingMel
+{
+public:
+    void reset()
+    {
+        raw_.clear();
+        settled_ = 0;
+    }
+
+    // samples: the whole clip so far (the previous call's samples and more after them)
+    Mel compute(const float* samples, size_t count)
+    {
+        const size_t n = std::max<size_t>(count, kMinSamples);
+        const uint32_t frames = uint32_t(n / kHopLength);
+        const std::vector<float> x = detail::stftInput(samples, count, n);
+        raw_.resize(size_t(frames) * kNumMels);
+        for (uint32_t f = settled_; f < frames; ++f)
+            detail::rawMelFrame(x, f, raw_.data() + size_t(f) * kNumMels);
+        // Frame f reads samples f * hop - 200 .. f * hop + 199, and frame 0's left
+        // reflection samples 1 .. 200: settled while those are real samples.
+        const size_t half = whisper::kFftSize / 2;
+        settled_ = count > half ? std::min<uint32_t>(frames, uint32_t((count - half - 1) / kHopLength + 1)) : 0;
+        return detail::finishMel(raw_, frames);
+    }
+
+private:
+    std::vector<float> raw_;   // [frames, kNumMels], before the clamp
+    uint32_t settled_ = 0;     // frames that no more samples change
+};
 
 
 // An attention window: up to 8 chunks, encoded on its own (the encoder's attention is
