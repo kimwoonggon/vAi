@@ -21,7 +21,8 @@ clips: three Korean voices (one of them with the zh-cn checkpoint), a 1 s cut (u
 100-frame context segment after the stride), a 15 s read (several segments, the last one
 partial), and the two other Chinese examples.
 
-FP16 is part of the conformance: the phone runs FP16 only.
+FP16 is part of the conformance: the phone runs FP16 only. The CPU fallback (cpu-net.h, --cpu,
+FP32) runs every held-out golden against the same FP32 limits.
 
 Two hooks of the shared checker are VLA-shaped (the corrupted golden edits actions*, the raw-run
 determinism reads an action chunk); this file swaps in CAM++'s equivalents without changing the
@@ -155,6 +156,16 @@ CONFIG = {
     "corrupt_args": [],
     "references": [_ref(n, m, s) for n, (m, s) in {**CALIBRATION, **HELD_OUT}.items()],
     "cases": _cases(),
+    # The CPU fallback against the same goldens and limits (no GPU, so no device check).
+    "unit_tests": [
+        {
+            "name": f"CPU fallback {name} {model} FP32",
+            "target": "demo-campplus",
+            "args": ["--cpu", "--model", model, "--verify"],
+            "data": "{repo}/data/verify/conformance/campplus/" + name,
+        }
+        for name, (model, _) in HELD_OUT.items()
+    ],
 }
 
 if __name__ == "__main__":

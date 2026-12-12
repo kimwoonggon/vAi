@@ -2,14 +2,15 @@
   Written by   (contributor)
   Demo         CAM++ speaker embeddings on vAi.
 
-               demo-campplus [--fp16] [--model zh_en-advanced|zh-cn] [--repeat N]
+               demo-campplus [--fp16 | --cpu] [--model zh_en-advanced|zh-cn] [--repeat N]
                              WAV [WAV ...]
-               demo-campplus [--fp16] [--model ...] --verify DIR
+               demo-campplus [--fp16 | --cpu] [--model ...] --verify DIR
                              [--perturb no-mean-norm|whole-context|no-tdnn-bn]
 
                WAVs: 16 kHz mono PCM16. Each gets its embedding (192 values) and
                its time; with two or more, the cosine score of every pair.
                --fp16   FP16 weights and activations (the filterbank stays FP32)
+               --cpu    the CPU fallback (cpu-net.h, FP32), not vAi
                --model  which official checkpoint (data/ckpts/campplus/<model>)
                --repeat time N forwards of each clip after the first
                --verify run DIR/audio.wav and compare every stage with the
@@ -21,6 +22,7 @@
 =============================================================================*/
 
 #include "campplus-weights.h"
+#include "cpu-net.h"
 #include "models/experimental/silerovad/processing.h"
 #include "net.h"
 #include "processing.h"
@@ -40,6 +42,7 @@ namespace {
 struct Options
 {
     bool fp16 = false;
+    bool cpu = false;
     std::string model = "zh_en-advanced";
     std::string verifyDir;
     std::string perturb;
@@ -60,6 +63,8 @@ Options parseOptions(int argc, char** argv)
         };
         if (arg == "--fp16")
             o.fp16 = true;
+        else if (arg == "--cpu")
+            o.cpu = true;
         else if (arg == "--model")
             o.model = value();
         else if (arg == "--verify")
@@ -78,6 +83,8 @@ Options parseOptions(int argc, char** argv)
     if (!o.perturb.empty() && o.perturb != "no-mean-norm" && o.perturb != "whole-context" &&
         o.perturb != "no-tdnn-bn")
         throw std::invalid_argument("unknown --perturb " + o.perturb);
+    if (o.cpu && (o.fp16 || !o.perturb.empty()))
+        throw std::invalid_argument("--cpu runs FP32 and takes no --perturb");
     return o;
 }
 
@@ -98,7 +105,10 @@ vai::Tensor fbankTensor(const std::vector<float>& audio, bool meanNorm, std::vec
     return t;
 }
 
-int verify(campplus::Net& net, const Options& o)
+// Every stage channel-major [C, T], as the reference saves them.
+using Stages = campplus::CpuNet::Stages;
+
+int verify(campplus::Net* net, const campplus::CpuNet* cpu, const Options& o)
 {
     campplus::Verifier v(o.verifyDir, o.fp16);
     const std::vector<float> audio = model::experimental::silerovad::readWav(o.verifyDir + "/audio.wav");
@@ -106,41 +116,37 @@ int verify(campplus::Net& net, const Options& o)
     const vai::Tensor in = fbankTensor(audio, o.perturb != "no-mean-norm", &features);
     const uint32_t frames = campplus::fbankFrames(audio.size());
 
-    vai::Tensor emb, head, tdnn, b1, b2, b3, framesOut, stats;
+    Stages st;
+    std::vector<float> embedding;
     const auto t0 = std::chrono::steady_clock::now();
-    net.forward(in, &emb, { &head, &tdnn, &b1, &b2, &b3, &framesOut, &stats });
-    const std::vector<float> embedding = campplus::toFloats(emb);
+    if (cpu)
+        embedding = cpu->forward(features, frames, &st);
+    else
+    {
+        // the GPU keeps the x-vector part time-major, [T2, C]
+        vai::Tensor emb, head, tdnn, b1, b2, b3, framesOut, stats;
+        net->forward(in, &emb, { &head, &tdnn, &b1, &b2, &b3, &framesOut, &stats });
+        embedding = campplus::toFloats(emb);
+        auto ct = [](const vai::Tensor& t) {
+            const auto& shape = t.shape();
+            return campplus::Verifier::transpose(campplus::toFloats(t), shape[shape.size() - 2], shape.back());
+        };
+        st = { campplus::toFloats(head), ct(tdnn), ct(b1), ct(b2), ct(b3), ct(framesOut), campplus::toFloats(stats) };
+    }
     const double ms = msSince(t0);
 
-    std::printf("=== %s: %.2f s, %u frames, forward %.1f ms (first, with pipeline setup) ===\n", o.verifyDir.c_str(),
-                audio.size() / 16000.0, frames, ms);
+    std::printf("=== %s: %.2f s, %u frames, %s forward %.1f ms%s ===\n", o.verifyDir.c_str(), audio.size() / 16000.0,
+                frames, cpu ? "CPU" : "vAi", ms, cpu ? "" : " (first, with pipeline setup)");
     // the reference's fbank is [T, 80]; ours is bin-major [80, T]
     v.checkRel("fbank", campplus::Verifier::transpose(features, campplus::ModelConfig::bins, frames), v.load("fbank"),
                v.limit("fbank"));
-    v.checkRel("FCM output", campplus::toFloats(head), v.load("head"), v.limit("head"));
-    {
-        std::vector<uint32_t> shape;
-        const std::vector<float> ref = v.load("tdnn", &shape);   // [128, T2]; ours [T2, 128]
-        v.checkRel("TDNN output", campplus::Verifier::transpose(campplus::toFloats(tdnn), shape[1], shape[0]), ref,
-                   v.limit("tdnn"));
-    }
-    vai::Tensor* blocks[] = { &b1, &b2, &b3 };
-    const char* names[] = { "block 1 (transit)", "block 2 (transit)", "block 3 (transit)" };
-    const char* keys[] = { "block1", "block2", "block3" };
-    for (int i = 0; i < 3; ++i)
-    {
-        std::vector<uint32_t> shape;
-        const std::vector<float> ref = v.load(keys[i], &shape);   // [C, T2]
-        v.checkRel(names[i], campplus::Verifier::transpose(campplus::toFloats(*blocks[i]), shape[1], shape[0]), ref,
-                   v.limit(keys[i]));
-    }
-    {
-        std::vector<uint32_t> shape;
-        const std::vector<float> ref = v.load("frames", &shape);
-        v.checkRel("frames", campplus::Verifier::transpose(campplus::toFloats(framesOut), shape[1], shape[0]), ref,
-                   v.limit("frames"));
-    }
-    v.checkRel("statistics", campplus::toFloats(stats), v.load("stats"), v.limit("stats"));
+    v.checkRel("FCM output", st.head, v.load("head"), v.limit("head"));
+    v.checkRel("TDNN output", st.tdnn, v.load("tdnn"), v.limit("tdnn"));
+    v.checkRel("block 1 (transit)", st.block1, v.load("block1"), v.limit("block1"));
+    v.checkRel("block 2 (transit)", st.block2, v.load("block2"), v.limit("block2"));
+    v.checkRel("block 3 (transit)", st.block3, v.load("block3"), v.limit("block3"));
+    v.checkRel("frames", st.frames, v.load("frames"), v.limit("frames"));
+    v.checkRel("statistics", st.stats, v.load("stats"), v.limit("stats"));
     const std::vector<float> ref = v.load("embedding");
     v.checkRel("embedding", embedding, ref, v.limit("embedding"));
     v.reportCosine(embedding, ref);
@@ -148,8 +154,35 @@ int verify(campplus::Net& net, const Options& o)
     return v.passed() ? 0 : 1;
 }
 
+int runCpu(const Options& o)
+{
+    const auto tl = std::chrono::steady_clock::now();
+    const campplus::CpuNet cpu(vai::Checkpoint(VAI_DATA_DIR "/ckpts/campplus/" + o.model));
+    std::printf("CAM++ %s (CPU fallback, FP32) loaded in %.0f ms\n", o.model.c_str(), msSince(tl));
+    if (!o.verifyDir.empty())
+        return verify(nullptr, &cpu, o);
+    for (const std::string& path : o.wavs)
+    {
+        const std::vector<float> audio = model::experimental::silerovad::readWav(path);
+        const uint32_t frames = campplus::fbankFrames(audio.size());
+        const std::vector<float> f = campplus::fbank(audio.data(), audio.size());
+        double best = 1e30;
+        for (int r = 0; r <= o.repeat; ++r)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            cpu.forward(f, frames);
+            best = std::min(best, msSince(t0));
+        }
+        std::printf("%-40s %6.2f s  CPU forward %7.1f ms (best of %d)\n", path.c_str(), audio.size() / 16000.0, best,
+                    o.repeat + 1);
+    }
+    return 0;
+}
+
 int run(const Options& o)
 {
+    if (o.cpu)
+        return runCpu(o);
     const vai::Dtype dt = o.fp16 ? vai::Dtype::Fp16 : vai::Dtype::Fp32;
     campplus::Net net({ .wDefaultDtype = dt, .oDefaultDtype = dt });
     const auto tl = std::chrono::steady_clock::now();
@@ -167,7 +200,7 @@ int run(const Options& o)
     }
 
     if (!o.verifyDir.empty())
-        return verify(net, o);
+        return verify(&net, nullptr, o);
 
     std::vector<std::vector<float>> embeddings;
     for (const std::string& path : o.wavs)
