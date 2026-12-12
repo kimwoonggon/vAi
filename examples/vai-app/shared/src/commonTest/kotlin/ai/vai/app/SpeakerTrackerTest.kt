@@ -136,6 +136,20 @@ class SpeakerTrackerTest {
         assertEquals(listOf("S1", "S2", "S1"), vm.transcriptText().lines().drop(1).map { it.substringBefore(":") })
         // Diarization off: copy/share carry no speaker (the screen hides the chips the same way).
         assertTrue(vm.transcriptText(null).lines().none { it.startsWith("S1:") || it.startsWith("S2:") })
+        // Names: speaker 1 named (past lines too), speaker 2 left blank keeps its number.
+        assertEquals(listOf(1, 2), vm.knownSpeakers)
+        vm.nameSpeaker(1, "  Alice ")
+        vm.nameSpeaker(2, "")
+        assertEquals(listOf("Alice", "S2", "Alice"), vm.transcriptText().lines().drop(1).map { it.substringBefore(":") })
+        vm.nameSpeaker(1, "")
+        assertEquals(listOf("S1", "S2", "S1"), vm.transcriptText().lines().drop(1).map { it.substringBefore(":") })
+        vm.nameSpeaker(2, "Bob")
+        // A new session numbers from 1 again: the old lines keep "Bob", the new session has no names.
+        vm.transcribeFile("x.wav", paced = false)
+        advanceUntilIdle()
+        assertTrue(vm.speakerNames.isEmpty())
+        assertEquals("Bob", vm.lines[2].speakerName)
+        assertEquals(listOf("S1", "Bob", "S1"), vm.transcriptText().lines().drop(1).take(3).map { it.substringBefore(":") })
         coroutineContext.cancelChildren()
     }
 

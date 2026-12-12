@@ -21,6 +21,7 @@ package ai.vai.app.asr
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
@@ -71,7 +72,12 @@ data class AsrLine(
     val speakerPending: Boolean = false,
     /** The cosine that named [speaker]; null when inherited (a short segment) or a new speaker. */
     val speakerScore: Float? = null,
+    /** The name the user gave [speaker], kept on the line when a new session numbers its speakers again. */
+    val speakerName: String? = null,
 ) {
+    /** The speaker's name: the user's (this line's, else [names] of the session), else null ("Speaker N"). */
+    fun nameOf(names: Map<Int, String>): String? = speakerName ?: speaker?.let { names[it] }
+
     val stableText: String get() = if (stableChars < 0) "" else text.take(stableChars)
     val tentativeText: String get() = if (stableChars < 0) text else text.drop(stableChars)
 }
@@ -168,6 +174,36 @@ class AsrViewModel(
     /** Names the speakers; its threshold is tunable (debug). Reset at each start and by clear(). */
     val speakers = SpeakerTracker()
     private var speakerEngine: SpeakerEngine? = null
+    /**
+     * Names the user gave this session's speakers (number -> name; none: "Speaker N"), any time, even while
+     * listening: every line of that speaker shows it, the past ones too.
+     */
+    val speakerNames = mutableStateMapOf<Int, String>()
+
+    /** Names speaker [n]; blank: back to "Speaker N". */
+    fun nameSpeaker(n: Int, name: String) {
+        val t = name.trim()
+        if (t.isEmpty()) speakerNames.remove(n) else speakerNames[n] = t
+    }
+
+    /** The speakers so far: those the tracker named and those on lines (the dialog lists them). */
+    val knownSpeakers: List<Int> get() =
+        (1..speakerCount).toSet().plus(lines.mapNotNull { if (it.speakerName == null) it.speaker else null }).sorted()
+
+    /**
+     * A new session numbers its speakers from 1 again: names given so far stay on their lines (a new
+     * speaker 1 may be someone else), and the new session starts without names.
+     */
+    private fun newSpeakerSession() {
+        if (speakerNames.isNotEmpty())
+            for (i in lines.indices) {
+                val l = lines[i]
+                val name = l.speaker?.let { speakerNames[it] }
+                if (l.speakerName == null && name != null) lines[i] = l.copy(speakerName = name)
+            }
+        speakerNames.clear()
+        speakers.reset(); speakerCount = 0
+    }
     /** Diarization will label the next final (checked, and CAM++ can run). */
     private val diarizing: Boolean get() = diarization && speakerMissing == null
     /**
@@ -320,7 +356,7 @@ class AsrViewModel(
         segmenter.minIntervalMs = 0
         inputStart = kotlin.time.TimeSource.Monotonic.markNow()
         fedSamples = 0; fedAtS = 0.0
-        speakers.reset(); speakerCount = 0
+        newSpeakerSession()
         segmenter.reset()
         framer.reset()
         val ch = Channel<FloatArray>(Channel.UNLIMITED)
@@ -731,13 +767,17 @@ class AsrViewModel(
     fun clear() {
         lines.clear()
         if (!recording) partial = null
+        speakerNames.clear()
         speakers.reset(); speakerCount = 0
     }
 
-    /** The final lines as plain text, one per line; [speakerName] labels a diarized line ("Speaker 1: ..."), null: none. */
+    /**
+     * The final lines as plain text, one per line; [speakerName] labels a diarized line ("Speaker 1: ...")
+     * where the user gave no name ("Name: ..."), null: no speakers.
+     */
     fun transcriptText(speakerName: ((Int) -> String)? = { "S$it" }): String =
         lines.filter { !it.vadOnly }.joinToString("\n") { l ->
-            l.speaker?.let { s -> speakerName?.let { it(s) + ": " + l.text } } ?: l.text
+            l.speaker?.let { s -> speakerName?.let { (l.nameOf(speakerNames) ?: it(s)) + ": " + l.text } } ?: l.text
         }
 
     /** Segment boundaries as "start-end" seconds, one per line (QA log). */

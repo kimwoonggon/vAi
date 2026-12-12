@@ -80,6 +80,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -241,22 +246,26 @@ private fun Transcript(vm: AsrViewModel, modifier: Modifier) {
         }
         return
     }
+    // A speaker chip opens the names dialog (any time, listening too), that speaker's field focused.
+    var naming by remember { mutableStateOf<Int?>(null) }
+    naming?.let { n -> SpeakerNamesDialog(vm, n) { naming = null } }
+    val chip = SpeakerChipInfo(vm.diarization, vm.speakerNames) { naming = it }
     LazyColumn(modifier.fillMaxWidth().testTag("asr_transcript"), state = list, contentPadding = PaddingValues(12.dp)) {
         // Speaker chips only while diarization is on (lines labelled earlier keep their speaker for later).
-        items(vm.lines.size) { i -> TranscriptLine(vm.lines[i], vm.diarization, Modifier.testTag("asr_line_$i")) }
+        items(vm.lines.size) { i -> TranscriptLine(vm.lines[i], chip, Modifier.testTag("asr_line_$i")) }
         // While diarization is on, the open segment's speaker is not known yet: a pending chip.
         if (p != null) item { TranscriptLine(if (vm.diarization && vm.speakerMissing == null && !p.vadOnly) p.copy(speakerPending = true) else p,
-            vm.diarization, Modifier.testTag("asr_partial")) }
+            chip, Modifier.testTag("asr_partial")) }
     }
 }
 
 @Composable
-private fun TranscriptLine(l: AsrLine, showSpeaker: Boolean, modifier: Modifier) {
+private fun TranscriptLine(l: AsrLine, chip: SpeakerChipInfo, modifier: Modifier) {
     Row(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text(clockTime(l.startS), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.width(56.dp).padding(top = 3.dp))
         Column(Modifier.weight(1f)) {
-            if (showSpeaker && (l.speaker != null || l.speakerPending)) SpeakerChip(l)
+            if (chip.show && (l.speaker != null || l.speakerPending)) SpeakerChip(l, chip)
             if (l.vadOnly) {
                 Text(if (l.final) tr("asr.segment", clockTime(l.endS), duration((l.endS - l.startS) * 1000)) else tr("asr.speaking") + "…",
                     style = MaterialTheme.typography.bodyLarge,
@@ -319,15 +328,58 @@ private val speakerColors = listOf(
 )
 
 /** The line's speaker (diarization), above its text: "Speaker 2", or "Speaker …" until it is known. */
+/** How the lines show speakers: shown at all (diarization on), the names given, a chip tapped. */
+private class SpeakerChipInfo(val show: Boolean, val names: Map<Int, String>, val onName: (Int) -> Unit)
+
+/**
+ * Names for this session's speakers, one field each ("Speaker N" as the hint; left blank, it stays that).
+ * Saved on OK: every line of a named speaker shows the name, copy and share too.
+ */
 @Composable
-private fun SpeakerChip(l: AsrLine) {
+private fun SpeakerNamesDialog(vm: AsrViewModel, focus: Int, onDone: () -> Unit) {
+    val speakers = remember { vm.knownSpeakers.ifEmpty { listOf(focus) } }
+    val edits = remember { mutableStateMapOf<Int, String>().apply { speakers.forEach { put(it, vm.speakerNames[it] ?: "") } } }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text(tr("asr.speakers.title")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(tr("asr.speakers.note"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                speakers.forEach { n ->
+                    val color = speakerColors[(n - 1) % speakerColors.size]
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                        Box(Modifier.size(10.dp).background(color, CircleShape))
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedTextField(edits[n] ?: "", { edits[n] = it.take(24) }, singleLine = true,
+                            label = { Text(tr("asr.speaker", n)) }, placeholder = { Text(tr("asr.speaker", n)) },
+                            modifier = Modifier.weight(1f).testTag("asr_speaker_name_$n")
+                                .let { if (n == focus) it.focusRequester(focusRequester) else it })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { edits.forEach { (n, name) -> vm.nameSpeaker(n, name) }; onDone() },
+                modifier = Modifier.testTag("asr_speaker_names_ok")) { Text(tr("common.ok")) }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text(tr("common.cancel")) } },
+    )
+}
+
+@Composable
+private fun SpeakerChip(l: AsrLine, chip: SpeakerChipInfo) {
     val n = l.speaker
     val color = if (n == null) MaterialTheme.colorScheme.outline else speakerColors[(n - 1) % speakerColors.size]
+    // A line named in an earlier session keeps its name and is not renamed from here.
+    val onClick = if (n != null && l.speakerName == null) { { chip.onName(n) } } else null
     Surface(shape = RoundedCornerShape(6.dp), color = color.copy(alpha = if (n == null) 0.12f else 0.18f),
+        onClick = onClick ?: {}, enabled = onClick != null,
         modifier = Modifier.padding(bottom = 3.dp).testTag(if (n == null) "asr_speaker_pending" else "asr_speaker_chip")) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)) {
             Box(Modifier.size(8.dp).background(color, CircleShape))
-            Text(if (n == null) tr("asr.speaker.pending") else tr("asr.speaker", n),
+            Text(if (n == null) tr("asr.speaker.pending") else l.nameOf(chip.names) ?: tr("asr.speaker", n),
                 style = MaterialTheme.typography.labelMedium, color = if (n == null) MaterialTheme.colorScheme.onSurfaceVariant else color,
                 modifier = Modifier.padding(start = 4.dp))
         }
@@ -350,7 +402,8 @@ private fun Controls(vm: AsrViewModel) {
     val platform = LocalPlatform.current
     val clipboard = LocalClipboardManager.current
     val speakerWord = tr("asr.speaker", "{0}")
-    // Copy and share name the speakers only while diarization is on, as the transcript shows them.
+    // Copy and share name the speakers only while diarization is on, as the transcript shows them
+    // (by the names the user gave, else "Speaker N").
     val speakerName: ((Int) -> String)? = if (vm.diarization) { n -> speakerWord.replace("{0}", n.toString()) } else null
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
