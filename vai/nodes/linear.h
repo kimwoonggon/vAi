@@ -624,7 +624,7 @@ inline Linear::PipeParamsTile ggmlScalarWarptile(int tier, eva::Device device)
         };
 
     // Samsung Xclipse (no coopmat): its M tier is a 64 x 64 tile on one 64-wide subgroup,
-    // 64 outputs per thread. Above 32 rows it beats every other tile tried on Xclipse 960
+    // 64 outputs per thread. Above 32 rows it beats every other tile tried on Xclipse
     // (Qwen3-ASR decoder prefill, 171 rows x K 1024-3072: linears 133 ms on the S tile,
     // 86 ms on ggml's M, 61-64 ms here; k blocks of 16 or 64, 128 threads, 128 x 64 and
     // 64 x 128 tiles all slower). See ggmlGuessTier for when it is used.
@@ -688,7 +688,7 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
         return 0;
 
     // Samsung Xclipse (no coopmat): ggml's rule gives it the large tile above M = 64, which
-    // runs 10-27x slower than the small one there (Xclipse 960, Qwen3-ASR prefill of 83-174
+    // runs 10-27x slower than the small one there (Xclipse, Qwen3-ASR prefill of 83-174
     // rows x K 1024: 1050 -> 87 ms, 4215 -> 155 ms for the whole decoder). The small tile up
     // to 32 rows; above, its own M tile (ggmlScalarWarptile), 2.1x the small one at 171 rows.
     if (!coopmat && device.driverID() == eva::DRIVER_ID::SAMSUNG_PROPRIETARY)

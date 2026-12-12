@@ -44,7 +44,7 @@ public:
         // (VAI_SUBMIT_SLICING, for SAM's seconds-long forwards). Qwen3-ASR's forwards are
         // 20-400 ms and come one after another; one piece in flight makes the CPU wait on
         // each. 64 nodes with 2 in flight keep each submission short for the compositor and
-        // the GPU fed: on Xclipse 960 (21 s clip through the voice tab) updates 340 -> 297 ms,
+        // the GPU fed: on Xclipse (21 s clip through the voice tab) updates 340 -> 297 ms,
         // a final's 77 ids 0.87-0.91 -> 0.64-0.76 s (whole forwards, 0,0: 295 ms, 0.62 s).
         // `adb shell setprop debug.vai.asr.slice N,M` overrides it at the next load.
         unsigned nodes = 64, inFlight = 2;

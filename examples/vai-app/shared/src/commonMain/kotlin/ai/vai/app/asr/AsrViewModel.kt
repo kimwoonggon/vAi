@@ -138,7 +138,7 @@ class AsrViewModel(
     /**
      * The segment's soft cap, ms (12/20/30 s); cut at a breath in its last 3 s; 30 s hard cap.
      * 12 s by default: a shorter segment re-checks less text at each update and at its end
-     * (on Xclipse 960, a 21 s clip: updates 296 -> 269 ms, the first final 1.06 -> 0.70-0.81 s).
+     * (on Xclipse, a 21 s clip: updates 296 -> 269 ms, the first final 1.06 -> 0.70-0.81 s).
      */
     var capMs by mutableStateOf(12_000)
     var settingsOpen by mutableStateOf(false)

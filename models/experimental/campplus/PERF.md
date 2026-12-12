@@ -1,7 +1,7 @@
 # CAM++ speed log
 
 What was changed to make CAM++ faster, and why it helped. Measured on the phone
-(Samsung Xclipse 960, FP16, `demo-campplus --fp16 --repeat 3`) unless noted.
+(Samsung Xclipse, FP16, `demo-campplus --fp16 --repeat 3`) unless noted.
 Diarization embeds each finished segment once, so the cost that matters is a
 segment of a length the net has not seen yet.
 

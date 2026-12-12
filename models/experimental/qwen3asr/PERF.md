@@ -1,7 +1,7 @@
 # Qwen3-ASR speed log
 
 Every speed-up gets an entry here: what was slow, what changed, and the numbers before
-and after. The phone is a Samsung Xclipse 960 (no cooperative matrix), FP16. The
+and after. The phone is a Samsung Xclipse (no cooperative matrix), FP16. The
 reference clip is `heldout-ko-12s` (12.9 s of Korean). Timings come from
 `demo-qwen3asr --fp16 --language Korean` with `--bench`, `--stream 500` or `--profile`.
 
@@ -24,7 +24,7 @@ M when the device has no coopmat (as KosmicKrisp already had it). A/B with
 `VAI_LINEAR_TIER`: the small tile won at every length. The medium tile came close at
 5 s but lost the encoder at 12 s.
 
-| heldout-ko-12s, Xclipse 960 FP16 | before | after |
+| heldout-ko-12s, Xclipse FP16 | before | after |
 |---|---|---|
 | prefill, 5 s of audio | 1062 ms | 88 ms |
 | prefill, 12 s of audio | 4215 ms | 155-204 ms |
@@ -59,7 +59,7 @@ place on the last step's output.
 output tensor, as `transcribe()` does. It reads back the same id, so the output is the
 same.
 
-| heldout-ko-12s, language detected, --stream 500, Xclipse 960 FP16 | before | after |
+| heldout-ko-12s, language detected, --stream 500, Xclipse FP16 | before | after |
 |---|---|---|
 | streaming decode step | 27.5 ms | 23.0 ms |
 | command recordings over the run | 380 | 246 |
@@ -103,7 +103,7 @@ Only picks greedy decoding makes are kept, so the ids match token-by-token decod
 Where a near tie could round differently between a 17-row forward and a 1-row forward,
 the goldens are the check, as for the existing checked prefill.
 
-| final pass, Xclipse 960 FP16, --stream 500 | decode before | decode after | drafts (ids kept) |
+| final pass, Xclipse FP16, --stream 500 | decode before | decode after | drafts (ids kept) |
 |---|---|---|---|
 | en-long (35 ids re-decoded) | 760 ms | 281-364 ms | 3 (29) |
 | ko-long (38 ids) | 814 ms | 293-299 ms | 3 (34) |
@@ -138,7 +138,7 @@ computed by the same code from the same samples either way. `StreamingSession` u
 | --stream 500, mel per update at 12 s of audio | before | after |
 |---|---|---|
 | Mac (M-series, KosmicKrisp) | 30.1 ms | 4-7 ms |
-| Xclipse 960 | 74-86 ms | 5-15 ms |
+| Xclipse | 74-86 ms | 5-15 ms |
 
 **Check.** Bit-exact. The streamed `--verify` check "features = offline" (limit 0)
 passed with max |diff| 0 on all eight goldens, on the Mac and on the phone, and the
@@ -178,7 +178,7 @@ flight. Each submission stays short and the GPU never waits on the CPU. The
 `debug.vai.asr.slice` property overrides it, for A/B runs. Results are bit-identical:
 slicing changes only how the same commands are submitted.
 
-| voice tab, 21 s clip, Xclipse 960, thermal status 0 | updates, mean | final decode (77 ids) |
+| voice tab, 21 s clip, Xclipse, thermal status 0 | updates, mean | final decode (77 ids) |
 |---|---|---|
 | 16,1 (the app's default, before) | 340-345 ms | 871-911 ms |
 | 64,2 (after) | 296-301 ms | 639-758 ms |
@@ -208,7 +208,7 @@ both costs grow with the segment's length, and the voice tab let a segment run t
 (12/20/30 s). A segment is still cut only at a breath: from its last 3 s at the cap on,
 at the quietest frame, else at the first dip after the cap, else at the 30 s hard cap.
 
-| voice tab, 21 s clip (two sentences), Xclipse 960, 2 runs each | cap 20 s | cap 12 s |
+| voice tab, 21 s clip (two sentences), Xclipse, 2 runs each | cap 20 s | cap 12 s |
 |---|---|---|
 | segments | 1 (21.8 s) | 2 (15.2 s + 6.7 s), cut between the sentences |
 | updates, mean | 295-297 ms | 267-270 ms |
@@ -228,7 +228,7 @@ on the small tile (32 x 32, fix 1). The one exception was Down (K 3072), which r
 
 **Search.** `VAI_LINEAR_WARPTILE` (new, for tile searches like this one) replaces the
 scalar warptile. The decoder's linear time is from `demo-qwen3asr --profile`, 12 s
-prefill, Xclipse 960, FP16:
+prefill, Xclipse, FP16:
 
 | tile (threads, outputs per thread) | linears, 12 s prefill |
 |---|---|
@@ -246,7 +246,7 @@ At 28 rows (1 s), the small tile stays as fast as or faster than the others.
 N up to 32). Above that it uses the M tier, which on Xclipse with 64-wide subgroups is
 the 64 x 64 tile on one subgroup.
 
-| Xclipse 960, FP16 | before | after |
+| Xclipse, FP16 | before | after |
 |---|---|---|
 | linears, 12 s prefill (171 rows, profile) | 133 ms | 61-66 ms |
 | decoder forward, 12 s prefill (wall) | 154 ms | 95-101 ms |
