@@ -665,6 +665,13 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
     if (!coopmat && device.driverID() == kMesaKosmicKrisp)
         return 0;
 
+    // Samsung Xclipse (no coopmat) likewise: ggml's rule gives it the large tile above M = 64,
+    // which runs 10-27x slower than the small one there (Xclipse 960, Qwen3-ASR prefill of
+    // 83-174 rows x K 1024: 1050 -> 87 ms, 4215 -> 155 ms for the whole decoder; the medium
+    // tile falls between the two).
+    if (!coopmat && device.driverID() == eva::DRIVER_ID::SAMSUNG_PROPRIETARY)
+        return 0;
+
     const bool appleLike  = vendor == eva::VENDOR_ID::APPLE          // medium only
                          || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
 

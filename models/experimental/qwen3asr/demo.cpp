@@ -65,6 +65,7 @@ struct Options
     std::string verifyDir;
     std::string perturb;
     bool bench = false;
+    bool profile = false;
     uint32_t liveStepMs = 0;
     uint32_t streamStepMs = 0;
     std::string audioPath = VAI_DATA_DIR "/audio/jfk.wav";
@@ -94,6 +95,8 @@ Options parseOptions(int argc, char** argv)
             options.perturb = value();
         else if (arg == "--bench")
             options.bench = true;
+        else if (arg == "--profile")
+            options.profile = true;
         else if (arg == "--live")
             options.liveStepMs = uint32_t(std::stoul(value()));
         else if (arg == "--stream")
@@ -181,6 +184,75 @@ void bench(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const qw
                runs[0].generated);
         if (n == audio.size())
             break;
+    }
+}
+
+
+// GPU time per decoder node kind (summed over the blocks) for one prefill of the clip cut
+// to 1, 5 and 12 s, then for the decode steps after it.
+void profile(qwen3asr::Net& net, qwen3asr::Transcriber& asr, const std::vector<float>& audio,
+             const qwen3asr::Options& options)
+{
+    for (auto& b : net.decoder.blocks)
+    {
+        b.norm1.setProfileTag("Dec.Norm");
+        b.norm2.setProfileTag("Dec.Norm");
+        auto& a = b.mhAttn;
+        if constexpr (requires { a.projQ; })
+        {
+            a.projQ.setProfileTag("Dec.Attn.LinearQ");
+            a.projK.setProfileTag("Dec.Attn.LinearK");
+            a.projV.setProfileTag("Dec.Attn.LinearV");
+            a.perQ.setProfileTag("Dec.Attn.Permute");
+            a.perK.setProfileTag("Dec.Attn.Permute");
+            a.perV.setProfileTag("Dec.Attn.Permute");
+        }
+        if (a.normQ)
+            a.normQ->setProfileTag("Dec.Attn.QkNorm");
+        if (a.normK)
+            a.normK->setProfileTag("Dec.Attn.QkNorm");
+        if (a.cacheMgr)
+            a.cacheMgr->setProfileTag("Dec.Attn.CacheRope");
+        a.attn.setProfileTag("Dec.Attn.Attention");
+        a.projOut.setProfileTag("Dec.Attn.LinearO");
+        if (b.lastRow)
+            b.lastRow->setProfileTag("Dec.Slice");
+        b.ffn.gateValue.setProfileTag("Dec.Ffn.LinearGateUp");
+        b.ffn.gatedMul.setProfileTag("Dec.Ffn.GatedMul");
+        b.ffn.out.setProfileTag("Dec.Ffn.LinearDown");
+    }
+    net.decoder.finalNorm.setProfileTag("Dec.Norm");
+    net.catTokens.setProfileTag("Embed.Concat");
+    net.embedding.setProfileTag("Embed.Tokens");
+    net.embedPrefix.setProfileTag("Embed.Tokens");
+    net.lmHead.setProfileTag("Head.Linear");
+    net.argmax.setProfileTag("Head.Argmax");
+
+    for (double seconds : { 1.0, 5.0, 12.0 })
+    {
+        const size_t n = std::min(audio.size(), size_t(seconds * qwen3asr::kSampleRate));
+        qwen3asr::Options one = options;
+        one.maxNewTokens = 1;
+        asr.transcribe(audio.data(), n, one);   // records this shape
+        net.resetProfileRecords();
+        const qwen3asr::Timings t = asr.transcribe(audio.data(), n, one).timings;
+        printf("\n=== Profile: prefill of %.2f s (%u rows), wall %.1f ms ===\n", double(n) / qwen3asr::kSampleRate,
+               t.promptTokens, t.prefillMs);
+        net.printProfile();
+        if (n == audio.size())
+            break;
+    }
+    // Decode steps: 33 tokens after a 12 s prefill; the profile averages per forward, so
+    // the prefill above is subtracted by running 1 token first.
+    {
+        qwen3asr::Options many = options;
+        many.maxNewTokens = 33;
+        asr.transcribe(audio.data(), audio.size(), many);
+        net.resetProfileRecords();
+        const qwen3asr::Timings t = asr.transcribe(audio.data(), audio.size(), many).timings;
+        printf("\n=== Profile: prefill + %u decode steps (averaged per forward), decode %.1f tok/s ===\n",
+               t.generated, t.decodeTokPerSec());
+        net.printProfile();
     }
 }
 
@@ -456,6 +528,11 @@ int run(Options options)
         asr.transcribe(audio.data(), audio.size(), warm);
     }
 
+    if (options.profile)
+    {
+        profile(net, asr, audio, asrOptions);
+        return 0;
+    }
     if (options.bench)
     {
         bench(asr, audio, asrOptions);
