@@ -1,0 +1,60 @@
+/*=============================================================================
+ segment-mean.comp:
+     O[b, t, c] = mean(I[b, s0 .. s1 - 1, c]) + plusWhole * mean(I[b, 0 .. T - 1, c])
+
+ - [s0, s1) is t's run of `segment` rows from row 0; the last run is what is left.
+ - One thread per (b, c); it reads its column twice (the whole sum, then each
+   run's), sums in fp32. Neighbouring threads read neighbouring channels.
+ - I / O [B, T, C] fp32 or fp16 (same-binding aliases).
+ Dispatch (host): dispatch2(B * C).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/dtype_io.h"
+#include "common/spec_constants.h"
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint B, T, C, segment, plusWhole;
+};
+
+float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
+void writeO(uint i, float v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = float16_t(v); }
+
+void main()
+{
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= B * C)
+        return;
+    const uint c = idx % C;
+    const uint base = (idx / C) * T * C + c;
+
+    float whole = 0.0;
+    if (plusWhole != 0u)
+    {
+        for (uint t = 0u; t < T; ++t)
+            whole += readI(base + t * C);
+        whole /= float(T);
+    }
+    for (uint s0 = 0u; s0 < T; s0 += segment)
+    {
+        const uint s1 = min(s0 + segment, T);
+        float sum = 0.0;
+        for (uint t = s0; t < s1; ++t)
+            sum += readI(base + t * C);
+        const float v = sum / float(s1 - s0) + whole;
+        for (uint t = s0; t < s1; ++t)
+            writeO(base + t * C, v);
+    }
+}

@@ -11,9 +11,11 @@ namespace vai::node {
   Input : in0    [..., inChannels, T]
   Params: weight [outChannels, inChannels, kernelSize]
           bias   [outChannels], applied when the loader filled it
-  Output: out0   [..., outChannels, To],  To = (T + padLeft + padRight - kernelSize) / stride + 1
+  Output: out0   [..., outChannels, To],  To = (T + padLeft + padRight - span) / stride + 1,
+                                          span = dilation * (kernelSize - 1) + 1
 
-  out0[b, co, t] = activation( sum_{ci, k} weight[co, ci, k] * pad(in0)[b, ci, t * stride + k] + bias[co] )
+  out0[b, co, t] = activation( sum_{ci, k} weight[co, ci, k] * pad(in0)[b, ci, t * stride + k * dilation]
+                               + bias[co] )
 
   The padding is zeros (torch's padding=) or a reflection that excludes the edge
   sample (F.pad(mode="reflect"), which needs every pad < T); the two sides may differ.
@@ -45,6 +47,7 @@ public:
         uint32_t outChannels;
         uint32_t kernelSize;
         uint32_t stride = 1;
+        uint32_t dilation = 1;   // taps dilation apart (torch's dilation=)
         uint32_t padLeft = 0;
         uint32_t padRight = 0;
         PadMode padMode = PadMode::Zeros;
@@ -67,7 +70,7 @@ inline Conv1d::Conv1d(Config config)
 : config_(config)
 {
     VAI_ASSERT(config_.inChannels > 0 && config_.outChannels > 0);
-    VAI_ASSERT(config_.kernelSize > 0 && config_.stride > 0);
+    VAI_ASSERT(config_.kernelSize > 0 && config_.stride > 0 && config_.dilation > 0);
     addSlot("out0", NodeSlot::output);
     addSlot("in0", NodeSlot::input);
     addSlot("weight", NodeSlot::persistent);
@@ -90,8 +93,9 @@ inline void Conv1d::prepare()
     if (config_.padMode == PadMode::Reflect)
         VAI_ASSERT(config_.padLeft < inLength_ && config_.padRight < inLength_);
     const uint32_t padded = inLength_ + config_.padLeft + config_.padRight;
-    VAI_ASSERT(padded >= config_.kernelSize);
-    outLength_ = (padded - config_.kernelSize) / config_.stride + 1;
+    const uint32_t span = config_.dilation * (config_.kernelSize - 1) + 1;
+    VAI_ASSERT(padded >= span);
+    outLength_ = (padded - span) / config_.stride + 1;
 
     const bool bias = hasBias();
     if (bias)
@@ -135,7 +139,7 @@ inline void Conv1d::run(eva::CommandBuffer cmdBuff)
 
     struct
     {
-        uint32_t B, Ci, T, Co, To, K, stride, padL, padMode;
+        uint32_t B, Ci, T, Co, To, K, stride, padL, padMode, dilation;
     } constants = {
         batch_,
         config_.inChannels,
@@ -145,7 +149,8 @@ inline void Conv1d::run(eva::CommandBuffer cmdBuff)
         config_.kernelSize,
         config_.stride,
         config_.padLeft,
-        (uint32_t)config_.padMode
+        (uint32_t)config_.padMode,
+        config_.dilation
     };
 
     cmdBuff.bindPipeline(pipe)

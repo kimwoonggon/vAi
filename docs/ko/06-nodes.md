@@ -1,6 +1,6 @@
 # 제공 노드들
 
-빌트인 노드 30종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
+빌트인 노드 39종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
 
 ## 목록
 
@@ -9,9 +9,12 @@
 | [Activation](#activation) | Applies an element-wise activation. | `activation.comp` |
 | [Add](#add) | element-wise addition for residual connections | `add.comp` |
 | [Argmax](#argmax) | Row-wise argmax / greedy sampling | `argmax.comp` |
-| [Attention](#attention) | causal attention (GQA) over K / V rows, split between five paths | `attention-cm-xe3.comp`, `linear-cm-xe3.comp`, `attention-prep-xe3.comp`, `attention-softmax-xe3.comp`, `attention-fa-intel.comp`, `attention-fa-cm-intel.comp`, `attention-fa-cm.comp`, `attention-fa.comp`, `attention-fa-reduce-intel.comp`, `attention-fa-reduce.comp`, `attention.comp`, `rope.comp` |
+| [Attention](#attention) | causal attention (GQA) over K / V rows, split between five paths | `attention-cm-xe3.comp`, `linear-cm-xe3.comp`, `attention-prep-xe3.comp`, `attention-softmax-xe3.comp`, `attention-fa-tile.comp`, `attention-fa-intel.comp`, `attention-fa-cm-intel.comp`, `attention-fa-cm.comp`, `attention-fa.comp`, `attention-fa-reduce-intel.comp`, `attention-fa-reduce.comp`, `attention.comp`, `rope.comp` |
+| [Binning](#binning) | one (tile << 32 \| depth, Gaussian) pair per tile a Gaussian covers | `splat-emit-keys.comp` |
 | [CacheManager](#cachemanager) | K turned by RoPE and K / V written into a KV cache from the start position to the end position, which the node then writes, in one dispatch; without a cache, K turned alone | `cache-manager.comp` |
+| [ComplexMagnitude](#complexmagnitude) | \|re + i im\| where the two halves of an axis are re and im | `complex-magnitude.comp` |
 | [Concat](#concat) | join inputs along one axis | `concat.comp` |
+| [Conv1d](#conv1d) | a 1-D convolution over the last axis, torch.nn.Conv1d with groups 1 | `conv1d.comp` |
 | [Convolution](#convolution) | 2D convolution with device-selected direct, implicit, or Winograd plans | `conv-k1s1-gemm-cm.comp`, `conv-k1s1-gemm.comp`, `conv-k3s2-gemm-cm.comp`, `conv-k3s1-implicit-gemm-cm.comp`, `conv-k3s2-implicit-gemm-cm.comp`, `conv-k3s1-implicit-gemm.comp`, `conv-implicit-gemm.comp`, `conv-k7s2-direct.comp`, `conv-k7s2-direct-weight.comp`, `conv-implicit-gemm-cm.comp`, `conv-k3s2-gemm.comp`, `cm-transform.comp`, `conv-k3s1-winograd-filter-transform.comp`, `conv-k3s1-winograd-input.comp`, `conv-k3s1-winograd-output.comp`, `bn-reduce.comp`, `conv-k3s1-winograd-gemm.comp`, `conv-k3s1-winograd-gemm-cm.comp` |
 | [CyclicTableReader](#cyclictablereader) | read successive table rows, wrapping at the end | `cyclic-table-reader.comp` |
 | [EleAffine](#eleaffine) | element-wise affine, O = scale * in0 + shift | `ele-affine.comp` |
@@ -23,14 +26,20 @@
 | [IndexCopy](#indexcopy) | write source slices at listed indices, as torch.index_copy | `index-copy.comp` |
 | [LayerNorm](#layernorm) | layer normalization over the feature axis, single kernel | `layer-norm.comp` |
 | [Linear](#linear) | O = I · Wᵀ, split between two output decompositions | `linear-pack-intel.comp`, `linear-preshuffle.comp`, `linear-pack-xe3.comp`, `linear-glu-rows.comp`, `linear-slab.comp`, `cast.comp`, `linear-cm-xe3.comp`, `linear-tile-intel.comp`, `linear-cm-amd.comp`, `linear-cm-nv.comp`, `linear-cm.comp`, `linear-tile.comp`, `linear-reduce.comp` |
+| [Lstm](#lstm) | one unidirectional LSTM layer over a sequence, torch.nn.LSTM's math | `lstm.comp` |
+| [MeanStd](#meanstd) | statistics pooling over rows: each channel's mean and standard deviation | `mean-std.comp` |
 | [Mul](#mul) | Element-wise multiplication | `mul.comp` |
 | [NearestUpsample](#nearestupsample) | Replicates CHW pixels by an integer scale factor. | `upsample.comp` |
 | [Permute](#permute) | Permutes the axes of a tensor of any rank. | `permute.comp` |
 | [Pool2d](#pool2d) | 2D pooling with a square kernel (MaxPool2d, AvgPool2d) | `pool2d.comp` |
+| [Preprocess](#preprocess) | activate, project and cull 3D Gaussians for one pinhole camera Inputs (fp32): means [N, 3] world position scales [N, 3] log scale quats [N, 4] rotation (w, x, y, z), any norm opacities [N] or [N, 1] logit colors [N, 3] SH degree-0 coefficients (shColors) or linear RGB camera [20] world-to-camera 4x4, row-major, OpenCV axes (x right, y down, z forward), then fx, fy, cx, cy in pixels | `splat-preprocess.comp` |
+| [RadixSort](#radixsort) | stable ascending sort of 64-bit keys with a 32-bit payload | `splat-radix-count.comp`, `splat-radix-scatter.comp` |
+| [Rasterize](#rasterize) | per-tile front-to-back alpha blending of tile-sorted Gaussians | `splat-fill.comp`, `splat-tile-ranges.comp`, `splat-rasterize.comp` |
 | [Reshape](#reshape) | Reshape tensor to specified dimensions | — |
 | [RmsNorm](#rmsnorm) | RMS normalization over the feature axis, single kernel | `rms-norm.comp` |
 | [Rope](#rope) | rotary position embedding (half-split rotation) | `rope.comp` |
 | [RowSliceScatter](#rowslicescatter) | write slices into rows, as torch.slice_scatter on dim 0 | — |
+| [SegmentMean](#segmentmean) | each row replaced by the mean of its segment of rows | `segment-mean.comp` |
 | [Slice](#slice) | Take a run of consecutive indices along one axis | `slice.comp` |
 | [TokenEmbedding](#tokenembedding) | token embedding, optionally fused with positional embedding | `token-embedding.comp` |
 | [TopKSampling](#topksampling) | row-wise top-k sampling, one kernel run as two passes | `topk-sampling.comp` |
@@ -246,6 +255,7 @@ count, which grows under a recording, so the kernel derives that per forward.
 - `vai/shaders/linear-cm-xe3.comp`
 - `vai/shaders/attention-prep-xe3.comp`
 - `vai/shaders/attention-softmax-xe3.comp`
+- `vai/shaders/attention-fa-tile.comp`
 - `vai/shaders/attention-fa-intel.comp`
 - `vai/shaders/attention-fa-cm-intel.comp`
 - `vai/shaders/attention-fa-cm.comp`
@@ -254,6 +264,40 @@ count, which grows under a recording, so the kernel derives that per forward.
 - `vai/shaders/attention-fa-reduce.comp`
 - `vai/shaders/attention.comp`
 - `vai/shaders/rope.comp`
+
+---
+
+## Binning
+
+one (tile << 32 \| depth, Gaussian) pair per tile a Gaussian covers
+
+소스: [`vai/nodes/splat-binning.h`](../../vai/nodes/splat-binning.h)
+
+**시그니처**
+
+- 입력: geom [N, 8], depth [N], tiles [N] (Preprocess's)
+- 출력: keys [capacity, 2] raw uint32 (depth bits, tile id): the 64-bit key's low and high words, tile id = ty * tilesX + tx values [capacity] raw uint32 Gaussian index stats [4] raw uint32 (pairs written, pairs asked for, capacity, 0)
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `width` | `uint32_t` | `0` |  |
+| `height` | `uint32_t` | `0` |  |
+| `capacity` | `uint32_t` | `0` | pairs; 0: 8 per Gaussian |
+
+**동작 및 제약**
+
+An exclusive scan of tiles places each Gaussian's pairs; it writes them row-
+major over its tile rectangle. The pair count is known only on the GPU, so
+the outputs hold `capacity` pairs and stats[0] says how many are valid: the
+sort and the rasterizer read it there. Pairs past the capacity are dropped
+(the image then misses them); stats[0] < stats[1] reports it, and a caller
+re-renders with a larger capacity. capacity 0 sizes it as 8 pairs per Gaussian.
+
+**커널**
+
+- `vai/shaders/splat-emit-keys.comp`
 
 ---
 
@@ -315,6 +359,30 @@ Rewrite it on the host only after sync().
 
 ---
 
+## ComplexMagnitude
+
+\|re + i im\| where the two halves of an axis are re and im
+
+소스: [`vai/nodes/complex-magnitude.h`](../../vai/nodes/complex-magnitude.h)
+
+**시그니처**
+
+- 입력: in0 [..., 2F, T] rows 0 .. F-1 the real parts, rows F .. 2F-1 the imaginary parts (an STFT done as a Conv1d with stacked cos / sin kernels, e.g. Silero VAD's)
+- 출력: out0 [..., F, T] sqrt(re^2 + im^2), computed in fp32
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+
+**커널**
+
+- `vai/shaders/complex-magnitude.comp`
+
+---
+
 ## Concat
 
 join inputs along one axis
@@ -359,6 +427,58 @@ Off, every input is required, so a recording that cannot supply one drops this n
 **커널**
 
 - `vai/shaders/concat.comp`
+
+---
+
+## Conv1d
+
+a 1-D convolution over the last axis, torch.nn.Conv1d with groups 1
+
+소스: [`vai/nodes/conv1d.h`](../../vai/nodes/conv1d.h)
+
+**시그니처**
+
+- 입력: in0 [..., inChannels, T]
+- 파라미터: weight [outChannels, inChannels, kernelSize] bias [outChannels], applied when the loader filled it
+- 출력: out0 [..., outChannels, To], To = (T + padLeft + padRight - span) / stride + 1, span = dilation * (kernelSize - 1) + 1
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+| `bias` | persistent |  |
+| `weight` | persistent |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `inChannels` | `uint32_t` | — |  |
+| `outChannels` | `uint32_t` | — |  |
+| `kernelSize` | `uint32_t` | — |  |
+| `stride` | `uint32_t` | `1` |  |
+| `dilation` | `uint32_t` | `1` | taps dilation apart (torch's dilation=) |
+| `padLeft` | `uint32_t` | `0` |  |
+| `padRight` | `uint32_t` | `0` |  |
+| `padMode` | `PadMode` | `PadMode::Zeros` |  |
+| `actType` | `vai::ActType` | `vai::ActType::None` |  |
+
+**동작 및 제약**
+
+out0[b, co, t] = activation( sum_{ci, k} weight[co, ci, k] * pad(in0)[b, ci, t * stride + k * dilation]
++ bias[co] )
+
+The padding is zeros (torch's padding=) or a reflection that excludes the edge
+sample (F.pad(mode="reflect"), which needs every pad < T); the two sides may differ.
+Every leading axis is a batch. One thread per output element, the sum in fp32:
+this is the node for short sequences and small channel counts (an audio
+front-end, a VAD), not a tuned GEMM.
+
+**커널**
+
+- `vai/shaders/conv1d.comp`
 
 ---
 
@@ -901,6 +1021,86 @@ weight loader filled it.
 
 ---
 
+## Lstm
+
+one unidirectional LSTM layer over a sequence, torch.nn.LSTM's math
+
+소스: [`vai/nodes/lstm.h`](../../vai/nodes/lstm.h)
+
+**시그니처**
+
+- 입력: in0 [T, inputSize] x_1 .. x_T state [2, hiddenSize] fp32 h_0, then c_0
+- 파라미터: weight_ih [4 * hiddenSize, inputSize] rows: gates i, f, g, o weight_hh [4 * hiddenSize, hiddenSize] (PyTorch's order, not ONNX's i, o, f, c) bias_ih, bias_hh [4 * hiddenSize]
+- 출력: out0 [T, hiddenSize] h_1 .. h_T stateN [2, hiddenSize] fp32 h_T, then c_T
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `state` | input |  |
+| `out0` | output |  |
+| `stateN` | output |  |
+| `bias_hh` | persistent |  |
+| `bias_ih` | persistent |  |
+| `weight_hh` | persistent |  |
+| `weight_ih` | persistent |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `inputSize` | `uint32_t` | — |  |
+| `hiddenSize` | `uint32_t` | — |  |
+
+**동작 및 제약**
+
+i, f, g, o = split(W_ih x_t + b_ih + W_hh h_{t-1} + b_hh)
+c_t = sigmoid(f) c_{t-1} + sigmoid(i) tanh(g),  h_t = sigmoid(o) tanh(c_t)
+
+One workgroup runs the steps in order (they depend on one another), keeping x,
+h, c and the gates in shared memory, every sum and the state in fp32. Built
+for small recurrent heads (Silero VAD's 128-wide decoder); inputSize <= 512 and
+hiddenSize <= 256. stateN may be fed back as the next call's state, even as the
+same tensor: the kernel reads state whole before it writes stateN.
+
+**커널**
+
+- `vai/shaders/lstm.comp`
+
+---
+
+## MeanStd
+
+statistics pooling over rows: each channel's mean and standard deviation
+
+소스: [`vai/nodes/mean-std.h`](../../vai/nodes/mean-std.h)
+
+**시그니처**
+
+- 입력: in0 [..., T, C] T >= 2
+- 출력: out0 [..., 2C] [mean(in0[:, c]) for c] then [std(in0[:, c]) for c]
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+
+**동작 및 제약**
+
+The standard deviation is the unbiased one (torch's x.std(), divisor T - 1), as
+x-vector style speaker embedders pool frames (CAM++, ECAPA's plain stats pooling).
+Two passes over each column, fp32: the mean, then the squared deviations from it.
+One thread per (batch, channel).
+
+**커널**
+
+- `vai/shaders/mean-std.comp`
+
+---
+
 ## Mul
 
 Element-wise multiplication
@@ -1031,6 +1231,107 @@ ViT's patches viewed as [G, G, D]), so no transpose is needed around the pool.
 **커널**
 
 - `vai/shaders/pool2d.comp`
+
+---
+
+## Preprocess
+
+activate, project and cull 3D Gaussians for one pinhole camera Inputs (fp32): means [N, 3] world position scales [N, 3] log scale quats [N, 4] rotation (w, x, y, z), any norm opacities [N] or [N, 1] logit colors [N, 3] SH degree-0 coefficients (shColors) or linear RGB camera [20] world-to-camera 4x4, row-major, OpenCV axes (x right, y down, z forward), then fx, fy, cx, cy in pixels
+
+소스: [`vai/nodes/splat-preprocess.h`](../../vai/nodes/splat-preprocess.h)
+
+**시그니처**
+
+- 출력: geom [N, 8] (x, y, conicA, conicB, conicC, opacity, rectX, rectY): pixel centre, inverse 2D covariance, sigmoid opacity, the tile range [min, max) per axis as raw uint min | max << 16 depth [N] camera z rgb [N, 4] (r, g, b, 0): max(0.5 + C0 * sh, 0) or the RGB as given tiles [N] raw uint32: 16x16 tiles the 3-sigma box covers, 0 when culled
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `width` | `uint32_t` | `0` |  |
+| `height` | `uint32_t` | `0` |  |
+| `shColors` | `bool` | `true` | colors are SH degree-0 coefficients; false: linear RGB |
+| `nearPlane` | `float` | `0.01f` |  |
+| `eps2d` | `float` | `0.3f` | low-pass dilation of the 2D covariance |
+
+**동작 및 제약**
+
+Covariance R diag(s)^2 R^T, then J W Sigma W^T J^T with the Jacobian's x/y
+clamped to 1.3x the field of view, plus eps2d (0.3) on the diagonal. The box
+is ceil(3 sqrt(diag)) per axis. Culled: z < nearPlane, opacity < 1/255, a
+singular 2D covariance, or a box off the image. Only tiles is written for a
+culled Gaussian; read the others where tiles > 0.
+
+**커널**
+
+- `vai/shaders/splat-preprocess.comp`
+
+---
+
+## RadixSort
+
+stable ascending sort of 64-bit keys with a 32-bit payload
+
+소스: [`vai/nodes/splat-radix-sort.h`](../../vai/nodes/splat-radix-sort.h)
+
+**시그니처**
+
+- 입력: keys [C, 2] raw uint32 (low word, high word) per key values [C] raw uint32 payload count [>= 1] raw uint32; count[0] <= C pairs are sorted (Binning's stats)
+- 출력: sorted_keys [C, 2], sorted_values [C]: the first count[0] pairs sorted by key, equal keys in input order; the rest undefined.
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `keyBits` | `uint32_t` | `64` | sort on bits [0, keyBits); 1..64 |
+
+**동작 및 제약**
+
+LSD radix, 8 bits a pass over the low keyBits bits (higher bits must be zero):
+per pass a 256-bin histogram per block of 4096 pairs, one exclusive scan of
+all histograms (bin-major), then a stable scatter. The count lives on the
+GPU, so every pass dispatches for C and the blocks past count[0] leave early.
+
+**커널**
+
+- `vai/shaders/splat-radix-count.comp`
+- `vai/shaders/splat-radix-scatter.comp`
+
+---
+
+## Rasterize
+
+per-tile front-to-back alpha blending of tile-sorted Gaussians
+
+소스: [`vai/nodes/splat-rasterize.h`](../../vai/nodes/splat-rasterize.h)
+
+**시그니처**
+
+- 입력: keys [C, 2] raw uint32, sorted by (tile id, depth) (RadixSort's output) values [C] raw uint32 Gaussian index, in the same order count [>= 1] raw uint32; count[0] valid pairs (Binning's stats) geom [N, 8], rgb [N, 4] Preprocess's
+- 출력: out0 [height, width, 4] fp32 RGBA: (color + T * background, 1 - T)
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `width` | `uint32_t` | `0` |  |
+| `height` | `uint32_t` | `0` |  |
+| `bgR` | `float` | `0.0f` | background |
+| `bgG` | `float` | `0.0f` |  |
+| `bgB` | `float` | `0.0f` |  |
+
+**동작 및 제약**
+
+First each tile's [start, end) in the sorted pairs, then one workgroup per
+16x16 tile blends its Gaussians at the pixel centres (x + 0.5, y + 0.5):
+alpha = min(0.99, opacity exp(-sigma)), skipped below 1/255; a pixel stops
+before the Gaussian that would take its transmittance T to 1e-4 or below.
+
+**커널**
+
+- `vai/shaders/splat-fill.comp`
+- `vai/shaders/splat-tile-ranges.comp`
+- `vai/shaders/splat-rasterize.comp`
 
 ---
 
@@ -1190,6 +1491,45 @@ write slices into rows, as torch.slice_scatter on dim 0
 in1 may be left out of a recording, and out0 then aliases in0 with nothing recorded.
 Rows move as bytes, so in0 and in1 share a dtype. The row starts are host state
 that the recorded copies bake in: setRowStarts re-records only when they change.
+
+---
+
+## SegmentMean
+
+each row replaced by the mean of its segment of rows
+
+소스: [`vai/nodes/segment-mean.h`](../../vai/nodes/segment-mean.h)
+
+**시그니처**
+
+- 입력: in0 [..., T, C]
+- 출력: out0 [..., T, C] out0[t, c] = mean(in0[s0 .. s1 - 1, c]) (+ mean(in0[0 .. T - 1, c]) with plusWhole) where [s0, s1) is t's segment: rows split into runs of `segment` from the first one, the last run as long as what is left (segment 0: one run, all T)
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `segment` | `uint32_t` | `0` | rows per segment; 0: the whole sequence |
+| `plusWhole` | `bool` | `false` | add the mean over all rows |
+
+**동작 및 제약**
+
+The segment mean is torch's avg_pool1d(kernel = stride = segment, ceil_mode=True)
+over T, expanded back to T rows; with plusWhole, the mean over all rows is added
+(CAM++'s context-aware masking takes x.mean(-1) + seg_pooling(x)). Sums in fp32.
+One thread per (batch, channel) walks T: consecutive threads read consecutive
+addresses. For channels-last sequences of a few thousand rows.
+
+**커널**
+
+- `vai/shaders/segment-mean.comp`
 
 ---
 

@@ -1,6 +1,6 @@
 /*=============================================================================
  conv1d.comp:
-     O[b, co, to] = act( sum_{ci, k} W[co, ci, k] * Ipad[b, ci, to * stride + k] + bias[co] )
+     O[b, co, to] = act( sum_{ci, k} W[co, ci, k] * Ipad[b, ci, to * stride + k * dilation] + bias[co] )
 
  - Ipad is I padded by padL in front and padR behind along T: zeros, or the
    reflection that excludes the edge sample (padMode 1, torch's "reflect":
@@ -38,6 +38,7 @@ layout(set = 0, binding = 3) readonly buffer B_BUF { uint bB[]; };
 layout(push_constant) uniform PushConstants {
     uint B, Ci, T, Co, To, K, stride, padL;
     uint padMode;   // 0: zeros, 1: reflect
+    uint dilation;
 };
 
 float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
@@ -60,7 +61,7 @@ void main()
         const uint wRow = (co * Ci + ci) * K;
         for (uint k = 0u; k < K; ++k)
         {
-            const int t = start + int(k);
+            const int t = start + int(k * dilation);
             const bool inside = t >= 0 && t < int(T);
             if (!inside && padMode == 0u)
                 continue;

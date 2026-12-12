@@ -36,6 +36,8 @@ from ._pyvai import (
     Conv1dNode,
     ComplexMagnitudeNode,
     LstmNode,
+    SegmentMeanNode,
+    MeanStdNode,
     # linear / normalization
     LinearNode,
     LayerNormNode,
@@ -76,6 +78,8 @@ __all__ = [
     "NearestUpsampleNode",
     "Conv1dNode",
     "ComplexMagnitudeNode",
+    "SegmentMeanNode",
+    "MeanStdNode",
     "LstmNode",
     "LinearNode",
     "LayerNormNode",
