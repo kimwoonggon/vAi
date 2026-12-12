@@ -146,6 +146,11 @@ class AsrViewModel(
         private set
     /** CAM++ in FP16 (a load-time cast; on the Xclipse phone the only choice). */
     var speakerFp16 = true
+    /** Where CAM++ runs: vAi by default; the CPU fallback when vAi cannot load it (or chosen, debug). */
+    var speakerGpu = true
+    /** CAM++ runs on the CPU fallback (vAi failed to load it, or speakerGpu is off). */
+    var speakerOnCpu by mutableStateOf(false)
+        private set
     /** The last segment's embedding time, ms (the debug line). */
     var speakerMs by mutableStateOf(0.0)
         private set
@@ -553,16 +558,30 @@ class AsrViewModel(
         if (pending) diarize(j)
     }
 
-    /** Loads CAM++ (engine thread) if it is not loaded; false when it cannot run. */
+    /** Loads CAM++ (engine thread) if it is not loaded: on vAi, else the CPU fallback; false when neither runs. */
     private fun openSpeaker(): Boolean {
         if (speakerEngine != null) return true
+        var gpuError: Throwable? = null
+        if (speakerGpu) {
+            try {
+                speakerEngine = provider.openSpeaker(gpu = true, fp16 = speakerFp16)
+                ui { speakerOnCpu = false }
+                return true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                gpuError = e
+            }
+        }
         return try {
-            speakerEngine = provider.openSpeaker(speakerFp16)
+            speakerEngine = provider.openSpeaker(gpu = false, fp16 = false)
+            ui { speakerOnCpu = true }
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            ui { error = e.message ?: e.toString(); diarization = false }
+            val why = (gpuError ?: e).message ?: e.toString()
+            ui { error = why; diarization = false }
             false
         }
     }

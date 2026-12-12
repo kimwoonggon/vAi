@@ -425,7 +425,8 @@ private fun AsrSettings(vm: AsrViewModel) {
                 modifier = Modifier.testTag("asr_diarization"))
         }
         Text(when (missing) {
-            null -> tr("asr.diarization.note") + (if (vm.speakerCount > 0) " " + tr("asr.diarization.count", vm.speakerCount) else "")
+            null -> tr("asr.diarization.note") + (if (vm.speakerOnCpu) " " + tr("asr.diarization.cpu") else "") +
+                (if (vm.speakerCount > 0) " " + tr("asr.diarization.count", vm.speakerCount) else "")
             is AsrUnavailable.ModelsMissing -> tr("asr.diarization.missing", ModelCatalog.campplus.displayName)
             AsrUnavailable.EngineMissing -> tr("asr.diarization.engine")
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,

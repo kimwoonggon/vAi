@@ -3,7 +3,8 @@
   Header       The voice tab's speaker embeddings for diarization: CAM++
                (models/experimental/campplus) over one finished speech
                segment, its 192-value embedding out. The filterbank runs on
-               the CPU, the network on vAi (the engine thread calls it).
+               the CPU; the network on vAi (the engine thread calls it), or,
+               the fallback, on the CPU (cpu-net.h, FP32, any one thread).
 =============================================================================*/
 
 #ifndef VAI_APP_SPEAKER_ENGINE_H
@@ -26,8 +27,9 @@ public:
 };
 
 // modelDir: model.safetensors from campplus-weights-convertor.py (or the app's CampplusPt).
-// fp16: FP16 weights and activations (the phone); else FP32. Throws std::runtime_error.
-std::unique_ptr<SpeakerEngine> createSpeakerEngine(const std::string& modelDir, bool fp16);
+// gpu: vAi, fp16 its FP16 weights and activations (the phone), else FP32; !gpu: the CPU
+// fallback (FP32, fp16 ignored). Throws std::runtime_error.
+std::unique_ptr<SpeakerEngine> createSpeakerEngine(const std::string& modelDir, bool gpu, bool fp16);
 
 }   // namespace vai_app
 

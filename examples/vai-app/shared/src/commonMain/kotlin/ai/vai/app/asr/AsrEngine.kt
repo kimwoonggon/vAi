@@ -144,8 +144,12 @@ interface AsrEngineProvider {
     /** Null when [openSpeaker] can run (diarization), else why not. */
     fun speakerUnavailable(): AsrUnavailable? = AsrUnavailable.EngineMissing
 
-    /** Loads CAM++ for diarization (a few MB); fp16: a load-time cast of the official FP32 weights. */
-    fun openSpeaker(fp16: Boolean = true): SpeakerEngine = throw IllegalStateException("no speaker model in this build")
+    /**
+     * Loads CAM++ for diarization (a few MB). gpu: on vAi, fp16 a load-time cast of the official FP32
+     * weights; else the CPU fallback (FP32).
+     */
+    fun openSpeaker(gpu: Boolean = true, fp16: Boolean = true): SpeakerEngine =
+        throw IllegalStateException("no speaker model in this build")
 
     /** True for the debug stub: the screen marks its output so it is never taken for real text. */
     val isStub: Boolean get() = false

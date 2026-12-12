@@ -100,8 +100,8 @@ object VaiNative {
     external fun vadReset(handle: Long)
     external fun vadUnload(handle: Long)
 
-    /** CAM++ from a folder with model.safetensors, on vAi (this engine thread); handle > 0. */
-    external fun speakerLoad(modelDir: String, fp16: Boolean): Long
+    /** CAM++ from a folder with model.safetensors; gpu: vAi (this engine thread), else the CPU fallback; handle > 0. */
+    external fun speakerLoad(modelDir: String, gpu: Boolean, fp16: Boolean): Long
     external fun speakerLoadMs(handle: Long): Double
     /** A finished segment's speaker embedding (192 values) from 16 kHz mono samples. */
     external fun speakerEmbed(handle: Long, samples: FloatArray): FloatArray

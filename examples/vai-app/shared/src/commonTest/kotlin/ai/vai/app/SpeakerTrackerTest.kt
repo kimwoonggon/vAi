@@ -136,6 +136,33 @@ class SpeakerTrackerTest {
     }
 
     @Test
+    fun whenVaiCannotLoadTheSpeakerModelTheCpuFallbackRuns() = runTest {
+        val speaker = StubSpeaker()
+        val opened = mutableListOf<Boolean>()
+        val base = StubAsrProvider(asr = { StubStreamingAsr() })
+        val provider = object : ai.vai.app.asr.AsrEngineProvider by base {
+            override fun speakerUnavailable(): ai.vai.app.asr.AsrUnavailable? = null
+            override fun openSpeaker(gpu: Boolean, fp16: Boolean): SpeakerEngine {
+                opened += gpu
+                if (gpu) error("no Vulkan device")
+                return speaker
+            }
+        }
+        val tone = FloatArray(ASR_SAMPLE_RATE / 2) + FloatArray(5 * ASR_SAMPLE_RATE / 2) { (0.3 * sin(2 * PI * 300 * it / 16000)).toFloat() } +
+            FloatArray(3 * ASR_SAMPLE_RATE / 2)
+        val d = StandardTestDispatcher(testScheduler)
+        val vm = AsrViewModel(provider, NoAudioInput, this, d, d, readAudio = { tone })
+        vm.diarization = true
+        vm.transcribeFile("x.wav", paced = false)
+        advanceUntilIdle()
+        assertEquals(listOf(true, false), opened)
+        assertTrue(vm.speakerOnCpu)
+        assertNull(vm.error)
+        assertEquals(listOf(1), vm.lines.map { it.speaker })
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
     fun withoutASpeakerModelTheOptionStaysOff() = runTest {
         val d = StandardTestDispatcher(testScheduler)
         val vm = AsrViewModel(StubAsrProvider(asr = { StubStreamingAsr() }), NoAudioInput, this, d, d)

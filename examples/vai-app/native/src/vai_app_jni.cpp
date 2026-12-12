@@ -18,7 +18,7 @@
                  vadLoad(dir, gpu)                   Silero VAD handle (> 0): vAi or the CPU fallback
                  vadProbability(handle, frame)       one 512-sample frame's speech probability
                  vadReset / vadUnload(handle)        a new stream / frees it
-                 speakerLoad(dir, fp16)              CAM++ handle (> 0), on vAi
+                 speakerLoad(dir, gpu, fp16)         CAM++ handle (> 0): vAi or the CPU fallback
                  speakerEmbed(handle, samples)       a segment's 192-value embedding
                  speakerLastMs / speakerUnload       the last embed's time / frees it
                  asrLoad(dir, fp16)                  Qwen3-ASR handle (> 0)
@@ -526,15 +526,15 @@ extern "C"
         trimAfterUnload();
     }
 
-    // CAM++ speaker embeddings (speaker_engine.h), on the engine thread.
+    // CAM++ speaker embeddings (speaker_engine.h). gpu: on vAi, so the engine thread calls it; CPU: any one thread.
     JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_speakerLoad(JNIEnv* env, jobject, jstring jDir,
-                                                                         jboolean fp16)
+                                                                         jboolean gpu, jboolean fp16)
     {
         try
         {
             const LoadInFlight loading;
             takePipelineCache();
-            auto engine = createSpeakerEngine(toString(env, jDir), fp16);
+            auto engine = createSpeakerEngine(toString(env, jDir), gpu, fp16);
             std::lock_guard lock(gEnginesMutex);
             const jlong handle = gNextHandle++;
             gSpeakerEngines[handle] = std::move(engine);

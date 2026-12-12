@@ -8,7 +8,8 @@
                a damaged file is refused; and CAM++ on vAi through libvai_app
                (-Pvai.campplusDir, a folder with model.safetensors, and
                -Pvai.speakerWavs: <speaker>_<anything>.wav, comma separated)
-               scores the same speaker over the others.
+               scores the same speaker over the others, on vAi in FP32 and
+               FP16 and on the CPU fallback.
 =============================================================================*/
 
 package ai.vai.app
@@ -48,8 +49,9 @@ class CampplusTest {
         val dir = System.getProperty("vai.campplusDir") ?: return println("-Pvai.campplusDir not set: skipped")
         val wavs = System.getProperty("vai.speakerWavs")?.split(",") ?: return println("-Pvai.speakerWavs not set: skipped")
         assertTrue(VaiNative.available, VaiNative.loadError ?: "")
-        for (fp16 in listOf(false, true)) {
-            val engine = NativeSpeaker(dir, fp16)
+        // vAi FP32, vAi FP16, the CPU fallback
+        for ((gpu, fp16) in listOf(true to false, true to true, false to false)) {
+            val engine = NativeSpeaker(dir, gpu, fp16)
             try {
                 val emb = wavs.associate { w -> File(w).name.substringBefore("_") + "/" + File(w).name to
                     SpeakerTracker.normalized(engine.embed(readAudioFileDesktop(w))) }
@@ -59,7 +61,7 @@ class CampplusTest {
                     val s = SpeakerTracker.dot(emb.getValue(keys[i]), emb.getValue(keys[j]))
                     (if (keys[i].substringBefore("/") == keys[j].substringBefore("/")) same else diff) += s
                 }
-                println("CAM++ ${if (fp16) "FP16" else "FP32"}: same ${same.map { "%.3f".format(it) }}, other ${diff.map { "%.3f".format(it) }}, last ${"%.1f".format(engine.lastMs)} ms")
+                println("CAM++ ${if (!gpu) "CPU" else if (fp16) "FP16" else "FP32"}: same ${same.map { "%.3f".format(it) }}, other ${diff.map { "%.3f".format(it) }}, last ${"%.1f".format(engine.lastMs)} ms")
                 assertTrue(same.isNotEmpty() && diff.isNotEmpty())
                 assertTrue(same.min() > diff.max() + 0.2f, "same $same, other $diff")
             } finally {

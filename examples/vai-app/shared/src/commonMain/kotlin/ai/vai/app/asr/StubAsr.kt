@@ -101,6 +101,6 @@ class StubAsrProvider(
     override fun openVad(backend: VadBackend) = vad()
     override fun openAsr(fp16: Boolean) = asr()
     override fun speakerUnavailable(): AsrUnavailable? = if (speaker == null) AsrUnavailable.EngineMissing else null
-    override fun openSpeaker(fp16: Boolean) = (speaker ?: error("no stub speaker"))()
+    override fun openSpeaker(gpu: Boolean, fp16: Boolean) = (speaker ?: error("no stub speaker"))()
     override val isStub get() = true
 }
