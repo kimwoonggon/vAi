@@ -138,7 +138,24 @@ computed by the same code from the same samples either way. `StreamingSession` u
 | --stream 500, mel per update at 12 s of audio | before | after |
 |---|---|---|
 | Mac (M-series, KosmicKrisp) | 30.1 ms | 4-7 ms |
-| Xclipse 960 | 74-86 ms | not measured yet (phone disconnected) |
+| Xclipse 960 | 74-86 ms | 5-15 ms |
 
 **Check.** Bit-exact. The streamed `--verify` check "features = offline" (limit 0)
-passed with max |diff| 0 on all eight goldens, and the offline `--verify` still passes.
+passed with max |diff| 0 on all eight goldens, on the Mac and on the phone, and the
+offline `--verify` still passes. trust-drafts and locked-final still fail on the phone.
+
+## Note: sustained load lowers the phone's speed
+
+What looked like decode slowing down at long contexts is the phone lowering its clocks
+under sustained GPU load. Decode steps profiled one at a time, with a sync after each,
+take 22 ms with 48 or 202 cached tokens alike. In `--bench`, the 12 s row runs last and
+slows everywhere at once: encoder, prefill and decode (45 -> 19-22 tok/s). After a
+long session of runs, streamed updates measured 800 ms mean against 308-411 ms on a
+cool phone, with thermal status 0, and the offline re-transcribe path, untouched by
+entries 2-4, slowed as much.
+
+Two consequences:
+- Compare before and after on the phone back to back, under the same conditions.
+  Prefer per-step or per-stage numbers to whole-run means.
+- For continuous speech this is a real limit. Less GPU work per second of audio,
+  for example a longer step when updates fall behind, keeps the clocks up longer.
