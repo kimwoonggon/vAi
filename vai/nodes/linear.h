@@ -643,6 +643,35 @@ inline int ggmlGuessTier(uint32_t M, uint32_t N, eva::Device device, bool coopma
     };
 
     const uint32_t vendor = device.vendorID();
+
+    // VAI_LINEAR_TIER=0 / 1 / 2 (S / M / L) forces the scalar tier where it fits, for A/B runs on a
+    // new device; coopmat tiles are not affected.
+    if (const char* env = std::getenv("VAI_LINEAR_TIER"); env && !coopmat)
+    {
+        int tier = std::clamp(std::atoi(env), 0, 2);
+        while (tier > 0 && !fits(tier))
+            --tier;
+        return tier;
+    }
+
+    // Mesa KosmicKrisp (Vulkan on Metal, macOS; VK_DRIVER_ID_MESA_KOSMICKRISP = 28, newer
+    // than eva's enum) runs the scalar kernel fastest on the small tile at every shape
+    // measured (M3 Pro, M x K x N from 32 x 1024 x 4096 to 82944 x 256 x 256): fp16 2-3.5x,
+    // fp32 2-5x over the medium tile ggml gives Apple. The tile changes the accumulation
+    // order, so results move by rounding only (the conformance of SAM 3.1, Evo-1,
+    // VLA-Adapter and VLA-JEPA holds on KosmicKrisp). Without
+    // coopmat only; the other Apple drivers keep ggml's rule.
+    constexpr auto kMesaKosmicKrisp = eva::DRIVER_ID(28);
+    if (!coopmat && device.driverID() == kMesaKosmicKrisp)
+        return 0;
+
+    // Samsung Xclipse (no coopmat) likewise: ggml's rule gives it the large tile above M = 64,
+    // which runs 10-27x slower than the small one there (the test phone, Qwen3-ASR prefill of
+    // 83-174 rows x K 1024: 1050 -> 87 ms, 4215 -> 155 ms for the whole decoder; the medium
+    // tile falls between the two).
+    if (!coopmat && device.driverID() == eva::DRIVER_ID::SAMSUNG_PROPRIETARY)
+        return 0;
+
     const bool appleLike  = vendor == eva::VENDOR_ID::APPLE          // medium only
                          || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
 
@@ -2670,6 +2699,7 @@ inline void Linear::packWeightIntel()
         .dispatch(gx, gy, 1)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
 
     wTen = packed;
 }
@@ -2738,6 +2768,7 @@ inline Tensor Linear::packWeightAmd(const Tensor& source, WeightLayout target)
         .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / destination / eva::SYNC_SCOPE::COMPUTE_READ)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     return packed;
 }
 
@@ -2796,6 +2827,7 @@ inline Tensor Linear::packWeightXe3(const Tensor& source, WeightLayout target)
         .dispatch(gx, gy, 1u)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     return packed;
 }
 
@@ -2847,6 +2879,7 @@ inline void Linear::permuteGluRows(uint32_t G)
         .dispatch(gx, gy, 1u)
         .end();
     device().queue() << cmd << eva::waiting;
+    cmd.destroy();   // one-shot: back to its pool, not left there for each model load
     weight = std::move(permuted);
 }
 

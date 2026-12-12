@@ -1,0 +1,153 @@
+From 3d2f9e509e6ac19d38f8b7c01306f6bee53586d3 Mon Sep 17 00:00:00 2001
+From: kimwoonggon <60002940+kimwoonggon@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:31:20 +0900
+Subject: [PATCH 2/3] feat(device): add a pipeline cache that can be saved and
+ seeded
+
+Every compute pipeline now goes through one VkPipelineCache per device.
+pipelineCacheData() returns its contents to save; mergePipelineCache()
+seeds it from an earlier run so the driver skips recompiling shaders it
+already has (seconds on mobile GPUs for the first forward). Data from
+another vendor, device or pipelineCacheUUID is refused before Vulkan sees
+it. A mutex keeps a merge from running while a pipeline is created.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/eva-runtime.cpp | 69 ++++++++++++++++++++++++++++++++++++++++++---
+ src/eva-runtime.h   |  8 ++++++
+ 2 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/src/eva-runtime.cpp b/src/eva-runtime.cpp
+index 67e07a3..02cf58e 100644
+--- a/src/eva-runtime.cpp
++++ b/src/eva-runtime.cpp
+@@ -10,6 +10,7 @@
+ #include <set>
+ #include <algorithm>// std::all_of, std::any_of
+ #include <fstream>
++#include <mutex>
+ #include <iostream> // std::cin (device selection)
+ #include "eva-native-factory.h"
+ #include "eva-runtime.h"
+@@ -303,6 +304,9 @@ struct Device::Impl {
+ #endif
+     } features;
+ 
++    VkPipelineCache vkPipelineCache = VK_NULL_HANDLE;   // every compute pipeline goes through it
++    mutable std::mutex pipelineCacheMutex;                     // vkMergePipelineCaches needs the cache external-synced
++
+     std::set<CommandPool::Impl**> cmdPools;
+     std::set<Fence::Impl**> fences;
+     std::set<Semaphore::Impl**> semaphores;
+@@ -1736,6 +1740,11 @@ Device Runtime::createDevice(const DeviceSettings& settings)
+     );
+     pImpl->enabledExtensions = std::move(reqExtentions);
+     pImpl->features = enabledFeatures;
++    {
++        const VkPipelineCacheCreateInfo cacheInfo{ .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++        if (vkCreatePipelineCache(vkDevice, &cacheInfo, nullptr, &pImpl->vkPipelineCache) != VK_SUCCESS)
++            pImpl->vkPipelineCache = VK_NULL_HANDLE;   // pipelines are still made, only not cached
++    }
+ 
+     if (!pImpl->features.synchronization2)
+     {
+@@ -1994,6 +2003,8 @@ Device::Impl::~Impl()
+     deleter(accelerationStructures);
+ #endif
+ 
++    if (vkPipelineCache)
++        vkDestroyPipelineCache(vkDevice, vkPipelineCache, nullptr);
+     vkDestroyDevice(vkDevice, nullptr);
+ }
+ 
+@@ -3549,10 +3560,15 @@ ComputePipeline Device::createComputePipeline(const ComputePipelineCreateInfo& i
+     }
+ 
+     VkPipeline vkHandle;
+-    ASSERT_SUCCESS(vkCreateComputePipelines(
+-        impl().vkDevice, VK_NULL_HANDLE,
+-        1, &createInfo,
+-        nullptr, &vkHandle));
++    {
++        // A pipeline cache is externally synchronized only for merges; creation may share it,
++        // but the lock keeps a merge from running under a creation.
++        std::lock_guard cacheLock(impl().pipelineCacheMutex);
++        ASSERT_SUCCESS(vkCreateComputePipelines(
++            impl().vkDevice, impl().vkPipelineCache,
++            1, &createInfo,
++            nullptr, &vkHandle));
++    }
+ 
+     auto pImpl = new ComputePipeline::Impl(
+         impl().vkDevice,
+@@ -3566,6 +3582,51 @@ ComputePipeline Device::createComputePipeline(const ComputePipelineCreateInfo& i
+     return *impl().computePipelines.insert(new ComputePipeline::Impl*(pImpl)).first;
+ }
+ 
++bool Device::mergePipelineCache(const void* data, size_t size)
++{
++    // VkPipelineCacheHeaderVersionOne: headerSize, headerVersion, vendorID, deviceID, pipelineCacheUUID.
++    if (!impl().vkPipelineCache || !data || size < 32)
++        return false;
++    VkPhysicalDeviceProperties props;
++    vkGetPhysicalDeviceProperties(impl().vkPhysicalDevice, &props);
++    uint32_t header[4];
++    std::memcpy(header, data, sizeof header);
++    if (header[0] < 32 || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header[2] != props.vendorID
++        || header[3] != props.deviceID
++        || std::memcmp(static_cast<const uint8_t*>(data) + 16, props.pipelineCacheUUID, VK_UUID_SIZE) != 0)
++        return false;
++
++    const VkPipelineCacheCreateInfo info{
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++        .initialDataSize = size,
++        .pInitialData = data,
++    };
++    VkPipelineCache loaded;
++    if (vkCreatePipelineCache(impl().vkDevice, &info, nullptr, &loaded) != VK_SUCCESS)
++        return false;
++    std::lock_guard cacheLock(impl().pipelineCacheMutex);
++    const bool ok = vkMergePipelineCaches(impl().vkDevice, impl().vkPipelineCache, 1, &loaded) == VK_SUCCESS;
++    vkDestroyPipelineCache(impl().vkDevice, loaded, nullptr);
++    return ok;
++}
++
++std::vector<uint8_t> Device::pipelineCacheData() const
++{
++    std::vector<uint8_t> out;
++    if (!impl().vkPipelineCache)
++        return out;
++    std::lock_guard cacheLock(impl().pipelineCacheMutex);
++    size_t size = 0;
++    if (vkGetPipelineCacheData(impl().vkDevice, impl().vkPipelineCache, &size, nullptr) != VK_SUCCESS || !size)
++        return out;
++    out.resize(size);
++    if (vkGetPipelineCacheData(impl().vkDevice, impl().vkPipelineCache, &size, out.data()) != VK_SUCCESS)
++        out.clear();
++    else
++        out.resize(size);
++    return out;
++}
++
+ PipelineLayout ComputePipeline::layout() const
+ {
+     return impl().layout;
+diff --git a/src/eva-runtime.h b/src/eva-runtime.h
+index 6b759b9..649dda0 100644
+--- a/src/eva-runtime.h
++++ b/src/eva-runtime.h
+@@ -308,6 +308,14 @@ public:
+     ShaderModule createShaderModule(const ShaderModuleCreateInfo& info);
+     ComputePipeline createComputePipeline(const ComputePipelineCreateInfo& info);
+ 
++    // The device's VkPipelineCache, used by every createComputePipeline. Seed it with what
++    // pipelineCacheData() returned in an earlier run (e.g. saved to a file) so the driver
++    // skips compiling the shaders it already has. Data from another driver, device or
++    // version is ignored (the header's vendor, device and pipelineCacheUUID are checked):
++    // returns false then, and the cache stays as it was.
++    bool mergePipelineCache(const void* data, size_t size);
++    std::vector<uint8_t> pipelineCacheData() const;
++
+     Buffer createBuffer(const BufferCreateInfo& info) ;
+     Image createImage(const ImageCreateInfo& info);
+     Sampler createSampler(const SamplerCreateInfo& info);

@@ -1,0 +1,75 @@
+/*=============================================================================
+ conv1d.comp:
+     O[b, co, to] = act( sum_{ci, k} W[co, ci, k] * Ipad[b, ci, to * stride + k] + bias[co] )
+
+ - Ipad is I padded by padL in front and padR behind along T: zeros, or the
+   reflection that excludes the edge sample (padMode 1, torch's "reflect":
+   index -1 reads 1, index T reads T - 2). One load at a folded index, not a
+   load in each arm of a branch: one Vulkan driver returned 0 for the
+   reflected arm's load in that form.
+ - One thread per output element; the sum runs in fp32 whatever the dtypes.
+ - I [B, Ci, T] / O [B, Co, To] are fp32 or fp16 (same-binding aliases);
+   W [Co, Ci, K] and bias [Co] are parameters read through dtype_io.h.
+ - hasBias: 0 leaves the bias out (binding 3 may be unbound).
+ Dispatch (host): dispatch2(B * Co * To).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/activation.h"
+#include "common/dtype_io.h"
+#include "common/spec_constants.h"
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;
+layout(constant_id = SPEC_ID_TYPE_W) const uint typeW = 0;
+layout(constant_id = SPEC_ID_HAS_BIAS) const uint hasBias = 0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+layout(set = 0, binding = 2) readonly buffer W_BUF { uint bW[]; };
+layout(set = 0, binding = 3) readonly buffer B_BUF { uint bB[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint B, Ci, T, Co, To, K, stride, padL;
+    uint padMode;   // 0: zeros, 1: reflect
+};
+
+float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
+void writeO(uint i, float v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = float16_t(v); }
+
+void main()
+{
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= B * Co * To)
+        return;
+    const uint to = idx % To;
+    const uint co = (idx / To) % Co;
+    const uint b = idx / (To * Co);
+
+    const int start = int(to * stride) - int(padL);
+    float acc = 0.0;
+    for (uint ci = 0u; ci < Ci; ++ci)
+    {
+        const uint iRow = (b * Ci + ci) * T;
+        const uint wRow = (co * Ci + ci) * K;
+        for (uint k = 0u; k < K; ++k)
+        {
+            const int t = start + int(k);
+            const bool inside = t >= 0 && t < int(T);
+            if (!inside && padMode == 0u)
+                continue;
+            int r = abs(t);
+            r = min(r, 2 * int(T) - 2 - r);
+            acc += READ_F(bW, wRow + k, typeW) * readI(iRow + uint(r));
+        }
+    }
+    if (hasBias != 0u)
+        acc += READ_F(bB, co, typeW);
+    writeO(idx, applyActivation(acc));
+}

@@ -86,7 +86,7 @@ struct Net : public vai::NeuralNet
     vai::node::Slice sliceActions;
     vai::node::Linear velocityHead;
 
-    eva::Buffer actionMask;
+    vai::OwnedBuffer actionMask;
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)

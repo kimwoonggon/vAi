@@ -2,7 +2,8 @@
  activation.comp:
      O[i] = activation(I[i])     (element-wise; activation via spec constant)
 
- - actType : 0 none, 1 relu, 2 gelu, 3 silu, 4 sigmoid
+ - actType : 0 none, 1 relu, 2 gelu, 3 gelu (tanh), 4 silu, 5 sigmoid, 6 tanh
+   (vai::ActType; common/activation.h)
  - inPlace : when 1, reads from and writes to the output buffer (in0 unbound)
  - O (typeO) and I (typeI) are fp32 or fp16, accessed through same-binding
    buffer aliases. Dispatch (host): dispatch2(N).

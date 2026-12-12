@@ -6,7 +6,7 @@
   the merge ranks, the added tokens, the normalizer, the pre-tokenizer's split
   regex, and the post-processor's leading/trailing special tokens. No
   model-specific code, so the same class serves GPT-2, Llama, Qwen, Mistral,
-  Gemma and anything else whose tokenizer.json uses a BPE model.
+  Gemma, CLIP and anything else whose tokenizer.json uses a BPE model.
 
   Two vocabulary encodings are supported, told apart by the decoder the file
   declares:

@@ -35,7 +35,7 @@ class TopKSampling : public vai::Node
 {
     eva::ComputePipeline pipe;
     eva::DescriptorSet descSet;
-    eva::Buffer randomState_;   // host-visible { seed, draws taken since rewind() }
+    OwnedBuffer randomState_;   // host-visible { seed, draws taken since rewind() }
 
 public:
     // wgSize threads hold perThread logits each in registers, so a pass-1

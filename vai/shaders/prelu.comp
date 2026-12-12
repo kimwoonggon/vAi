@@ -1,0 +1,67 @@
+/*=============================================================================
+ prelu.comp:
+     O[e] = I[e] > 0 ? I[e] : W[(e / inner) % channels] * I[e]
+
+ - channels == 0: one slope W[0] for every element.
+ - inner / channels are spec constants, so the divisions are by constants.
+ - O (typeO), I (typeI) and W (typeW) are fp32 or fp16 each, accessed through
+   same-binding buffer aliases.
+ - aligned == 1: one thread per vec4; the host sets it only when one slope
+   covers each vec4 (channels == 0, or inner % 4 == 0).
+ - Dispatch (host): workgroups folded over grid x/y and re-linearized here
+   with gridX.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint inner = 1;
+layout(constant_id = 1) const uint channels = 0;              // 0: one slope
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;    // O (output) dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;    // I (input) dtype
+layout(constant_id = SPEC_ID_TYPE_W) const uint typeW = 0;    // W (slope) dtype
+layout(constant_id = SPEC_ID_ALIGNED) const uint aligned = 0; // 1: vec4 threads
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32  { float bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16  { float16_t bO_f16[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_4F32 { vec4 bO_4f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_4F16 { f16vec4 bO_4f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32  { float bI_f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16  { float16_t bI_f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_4F32 { vec4 bI_4f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_4F16 { f16vec4 bI_4f16[]; };
+layout(set = 0, binding = 2) readonly buffer W_BUF_F32  { float bW_f32[]; };
+layout(set = 0, binding = 2) readonly buffer W_BUF_F16  { float16_t bW_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint items;   // threads with work: N, or N / 4 when aligned
+    uint gridX;   // workgroups along x, so the y fold can be undone here
+};
+
+float slopeAt(uint e)
+{
+    const uint c = (channels == 0u) ? 0u : (e / inner) % channels;
+    return (typeW == DTYPE_F32) ? bW_f32[c] : float(bW_f16[c]);
+}
+
+void main()
+{
+    const uint t = (gl_WorkGroupID.y * gridX + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (t >= items) return;
+
+    if (aligned != 0u)
+    {
+        const vec4 v = (typeI == DTYPE_F32) ? bI_4f32[t] : vec4(bI_4f16[t]);
+        const vec4 o = mix(slopeAt(4u * t) * v, v, greaterThan(v, vec4(0.0)));
+        if (typeO == DTYPE_F32) bO_4f32[t] = o; else bO_4f16[t] = f16vec4(o);
+    }
+    else
+    {
+        const float v = (typeI == DTYPE_F32) ? bI_f32[t] : float(bI_f16[t]);
+        const float o = v > 0.0 ? v : slopeAt(t) * v;
+        if (typeO == DTYPE_F32) bO_f32[t] = o; else bO_f16[t] = float16_t(o);
+    }
+}

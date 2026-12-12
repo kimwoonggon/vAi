@@ -1,7 +1,9 @@
 #ifndef VAI_ENGINE_PIPELINE_POOL_H
 #define VAI_ENGINE_PIPELINE_POOL_H
 
+#include "spirv-rte.h"
 #include "tensor.h"
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -60,10 +62,14 @@ private:
     };
 
     eva::Device device_;
+    std::mutex mutex_;   // shared by the nets of the process, which may be built on different threads
     std::unordered_map<Key, eva::ComputePipeline, KeyHash> pool_;
 
 public:
     PipelinePool(eva::Device device) : device_(std::move(device)) {}
+
+    const eva::Device& device() const { return device_; }
+    size_t size() { std::lock_guard lock(mutex_); return pool_.size(); }
 
     // Cached pipeline for the shader specialized this way; created on first
     // request. The shader is loaded from the directory and name the key
@@ -91,11 +97,12 @@ inline eva::ComputePipeline PipelinePool::request(
 {
     Key key{shaderDir, shaderName, std::move(spec), cfg};
 
+    std::lock_guard lock(mutex_);
     auto it = pool_.find(key);
     if (it == pool_.end())
     {
-        eva::SpvBlob spv = eva::SpvBlob::readFrom(
-            (shaderDir + "/" + shaderName + ".comp.spv").c_str());
+        eva::SpvBlob spv = roundFp16ToNearest(eva::SpvBlob::readFrom(
+            (shaderDir + "/" + shaderName + ".comp.spv").c_str()), device_);
         eva::ComputePipeline pipe = device_.createComputePipeline({
             .csStage = {spv, eva::SpecializationConstant(key.spec)},
             .requiredSubgroupSize = cfg.requiredSubgroupSize,

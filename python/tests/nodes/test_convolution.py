@@ -18,6 +18,13 @@ from pyvai import nodes
         pytest.param(8, 16, 3, 2, 15, "NONE", False, id="k3s2"),
         pytest.param(4, 8, 5, 1, 9, "NONE", False, id="k5s1"),
         pytest.param(8, 8, 3, 1, 10, "NONE", True, id="k3s1_scaled"),
+        # SimSwap's last layer: 64 -> 3, 7x7 stride 1 (the general implicit GEMM), tanh fused
+        pytest.param(16, 3, 7, 1, 20, "TANH", False, id="k7s1_tanh"),
+        # Few output channels take their own tile (4 rows x 256 pixels): several pixel tiles,
+        # a K that is no multiple of the tile's, one and four output channels
+        pytest.param(64, 3, 7, 1, 37, "TANH", False, id="k7s1_co3_tiles"),
+        pytest.param(5, 1, 5, 1, 23, "NONE", True, id="k5s1_co1"),
+        pytest.param(12, 4, 7, 1, 30, "RELU", False, id="k7s1_co4"),
     ],
 )
 def test_convolution(ci, co, k, stride, hw, activation, has_scale):

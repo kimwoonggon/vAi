@@ -8,6 +8,8 @@
 #include "rope.h"
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 
@@ -253,6 +255,7 @@ public:
     bool usingCm() const { return useFa && pipeParamsFA.coopmat; }
     bool usingIntel() const { return useFa && pipeParamsFA.intel; }
     bool usingXe3() const { return xe3_; }
+    bool usingTileFa() const { return tileFa_; }
     const PipeParamsFA& getPipeParamsFA() const { return pipeParamsFA; }
     uint32_t getSplitKCount() const { return splitKCount; }
     uint32_t getGqaRatio() const { return gqaRatioOf(pipeParamsFA); }
@@ -269,6 +272,12 @@ private:
     PipeParamsReduce pipeParamsReduce;
     PipeParamsNaive pipeParamsNaive;
     bool useFa = false;
+    // attention-fa-tile: the register-tiled kernel for long fp16 prefills without coopmat
+    // (tileFaUsable); it replaces the scalar FA tile for those shapes.
+    bool tileFa_ = false;
+    eva::ComputePipeline pipeTileFa_;
+    eva::DescriptorSet descSetTileFa_;
+    uint32_t tileWg_ = 128u, tileRt_ = 2u, tileP32_ = 1u, tileQ32_ = 1u;   // threads, rows a thread, P / Q in fp32
     uint32_t B = 0;             // per-forward: sequences the leading axes carry
     uint32_t Tq_ = 0;           // per-forward: query rows
     uint32_t splitKCount = 1;   // KV splits = the grid multiplier
@@ -835,6 +844,17 @@ inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRo
     t.stagingF16 = false;   // shaderFloat16 unknown: fp32 staging
     t.accF16 = false;
 
+    // Mesa KosmicKrisp (Vulkan on Metal, macOS; VK_DRIVER_ID_MESA_KOSMICKRISP = 28, newer
+    // than eva's enum): 4 query rows x 64 keys per tile. Measured on an M3 Pro (Dh 64,
+    // 5184 x 5184 and 9 x 576 x 576 keys, fp16 and fp32): 2.5-3x over 8 x 32 on long rows,
+    // 1.5x on short ones; wider row tiles (16, 32) are 4-7x slower there.
+    constexpr auto kMesaKosmicKrisp = eva::DRIVER_ID(28);
+    if (device.driverID() == kMesaKosmicKrisp && nRows > 4u && t.rowGroups == 1u)
+    {
+        t.wgRows = 4u;
+        t.wgKv = 64u;
+    }
+
     return scalarFlashAttentionTile(t, Dh, device);
 }
 
@@ -918,6 +938,23 @@ inline Attention::PipeParamsReduce selectFlashAttentionReduce(const Attention::P
 /////////////////////////////////////////////////////////////////////////////////////////
 // FA or naive: the first decision
 /////////////////////////////////////////////////////////////////////////////////////////
+
+// attention-fa-tile (32 query rows x 64 keys a step, 128 threads, 26 KB of shared
+// memory; VAI_ATTN_TILE_CFG=threads,rows-per-thread,p32,q32 overrides) in place of the
+// scalar FA tile for long fp16 prefills on devices without coopmat: Dh 32 or 64, 64+ rows
+// and keys, every row a key (no key count, mask or ring). The default where it applies;
+// VAI_ATTN_TILE=0 keeps the scalar FA kernel (A/B runs). At the scalar kernel's precision it
+// still reorders the sums, so near-tied scores may swap order (SAM 3.1's heldout-c, FP16:
+// two duplicate decoder queries), which the conformance matches order-insensitively.
+inline bool tileFaUsable(uint32_t Dh, uint32_t Tq, uint32_t kvRows, vai::Dtype iDtype, vai::Dtype kvDtype,
+                         bool plainKeys, eva::Device device)
+{
+    if (const char* env = std::getenv("VAI_ATTN_TILE"); env && env[0] == '0')
+        return false;
+    return !ggmlCoopmatShape(device).valid() && plainKeys && iDtype == vai::Dtype::Fp16 &&
+           kvDtype == vai::Dtype::Fp16 && (Dh == 32u || Dh == 64u) && Tq >= 64u && kvRows >= 64u &&
+           device.subgroupSize() >= 8u && device.maxComputeSharedMemorySize() >= 32u * 1024u;
+}
 
 inline bool supportsFlashAttention(uint32_t Dh, eva::Device device)
 {
@@ -1171,7 +1208,35 @@ inline void Attention::prepare()
         (*this)["xe3Q"] = three && padQ ? Tensor({ groups * groupRows, xe3Dh16_ }, Dtype::Fp16) : Tensor();
     }
 
-    useFa = !xe3_ && supportsFlashAttention(Dh, device());
+    tileFa_ = !xe3_ && tileFaUsable(Dh, Tq, kvRows, iDtype, kvDtype,
+                                    !keyCount_ && !causalMask && !config_.ringKeys, device());
+    if (tileFa_)
+    {
+        // clang-format off
+        tileWg_ = 128u, tileRt_ = 2u, tileP32_ = 1u, tileQ32_ = 1u;
+        if (const char* env = std::getenv("VAI_ATTN_TILE_CFG"))   // wg,rows-per-thread,p32 (experiments)
+            std::sscanf(env, "%u,%u,%u,%u", &tileWg_, &tileRt_, &tileP32_, &tileQ32_);
+        pipeTileFa_ = pipelinePool().request("attention-fa-tile", {
+            eva::constant_id<0>(tileWg_),
+            eva::constant_id<1>(tileRt_),
+            eva::constant_id<2>(tileP32_),
+            eva::constant_id<3>(Dh),
+            eva::constant_id<4>(tileQ32_),
+            eva::constant_id<SPEC_ID_ROPE_POS_TYPE>(ropePosType),      // Q's RoPE
+            eva::constant_id<SPEC_ID_ROPE_SECTION_H>(ropeSection[1]),
+            eva::constant_id<SPEC_ID_ROPE_SECTION_W>(ropeSection[2]),
+            eva::constant_id<SPEC_ID_ROPE_TILE_SIZE>(ropeTileSize),
+            eva::constant_id<SPEC_ID_TYPE_O>(oDtype)
+        });
+        // clang-format on
+        if (!descSetTileFa_)
+            descSetTileFa_ = gVaiDestSetPool(pipeTileFa_.descSetLayout(0));
+        splitKCount = 1;
+        (*this)["partialO"] = Tensor();
+        (*this)["partialML"] = Tensor();
+    }
+
+    useFa = !xe3_ && !tileFa_ && supportsFlashAttention(Dh, device());
 
     if (useFa)
     {
@@ -1331,7 +1396,7 @@ inline void Attention::prepare()
     }
 
     const PipeParamsNaive n = { .iDtype = iDtype, .kvDtype = K.dtype() };
-    if (!useFa && !xe3_ && (!pipeNaive || n != pipeParamsNaive))
+    if (!useFa && !xe3_ && !tileFa_ && (!pipeNaive || n != pipeParamsNaive))
     {
         pipeParamsNaive = n;
         // clang-format off
@@ -1349,7 +1414,7 @@ inline void Attention::prepare()
     }
 
     // The naive and Xe3 paths read Q per key: Q turns once, ahead of them.
-    const bool turnQ = rope && !useFa;
+    const bool turnQ = rope && !useFa && !tileFa_;
     if (turnQ)
     {
         // clang-format off
@@ -1386,6 +1451,23 @@ inline void Attention::run(eva::CommandBuffer cmdBuff)
     const bool mrope = config_.ropeCfg && config_.ropeCfg->posType == RopePosType::MRoPE;
     auto freqs = config_.ropeCfg ? (*this)["freqs"].buffer() : eva::Buffer();
     auto positions = mrope ? positions_ : eva::Buffer();
+
+    if (tileFa_)
+    {
+        struct {
+            uint32_t Dh, Hq, groupSize, Tq, kvRows, gqaRatio, kCount;
+            float scale;
+            uint32_t gridW;
+        } consts = { config_.headDim, config_.numQHeads, groupSize_, Tq_, kvRows_, 0u, 1u,
+                     1.0f / std::sqrt(float(config_.headDim)), gridWidth_ };
+        descSetTileFa_.write({ O, Q, K, V, freqs, positions });
+        cmdBuff.bindPipeline(pipeTileFa_)
+            .bindDescSets({ descSetTileFa_ })
+            .setPushConstants(0, sizeof(consts), &consts)
+            .dispatch(CEIL_DIV(Tq_, tileWg_ / 8u * tileRt_), config_.numQHeads, B)
+            .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / eva::SYNC_SCOPE::COMPUTE_READ);
+        return;
+    }
 
     if (config_.ropeCfg && !useFa)
     {

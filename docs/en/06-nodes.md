@@ -1,6 +1,6 @@
 # Built-in nodes
 
-30 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
+33 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
 
 ## List
 
@@ -10,6 +10,7 @@
 | [Add](#add) | element-wise addition for residual connections | `add.comp` |
 | [Argmax](#argmax) | Row-wise argmax / greedy sampling | `argmax.comp` |
 | [Attention](#attention) | causal attention (GQA) over K / V rows, split between five paths | `attention-cm-xe3.comp`, `linear-cm-xe3.comp`, `attention-prep-xe3.comp`, `attention-softmax-xe3.comp`, `attention-fa-intel.comp`, `attention-fa-cm-intel.comp`, `attention-fa-cm.comp`, `attention-fa.comp`, `attention-fa-reduce-intel.comp`, `attention-fa-reduce.comp`, `attention.comp`, `rope.comp` |
+| [BilinearUpsample](#bilinearupsample) | bilinear resize of CHW maps by an integer scale factor | `bilinear-upsample.comp` |
 | [CacheManager](#cachemanager) | K turned by RoPE and K / V written into a KV cache from the start position to the end position, which the node then writes, in one dispatch; without a cache, K turned alone | `cache-manager.comp` |
 | [Concat](#concat) | join inputs along one axis | `concat.comp` |
 | [Convolution](#convolution) | 2D convolution with device-selected direct, implicit, or Winograd plans | `conv-k1s1-gemm-cm.comp`, `conv-k1s1-gemm.comp`, `conv-k3s2-gemm-cm.comp`, `conv-k3s1-implicit-gemm-cm.comp`, `conv-k3s2-implicit-gemm-cm.comp`, `conv-k3s1-implicit-gemm.comp`, `conv-implicit-gemm.comp`, `conv-k7s2-direct.comp`, `conv-k7s2-direct-weight.comp`, `conv-implicit-gemm-cm.comp`, `conv-k3s2-gemm.comp`, `cm-transform.comp`, `conv-k3s1-winograd-filter-transform.comp`, `conv-k3s1-winograd-input.comp`, `conv-k3s1-winograd-output.comp`, `bn-reduce.comp`, `conv-k3s1-winograd-gemm.comp`, `conv-k3s1-winograd-gemm-cm.comp` |
@@ -25,6 +26,8 @@
 | [Linear](#linear) | O = I · Wᵀ, split between two output decompositions | `linear-pack-intel.comp`, `linear-preshuffle.comp`, `linear-pack-xe3.comp`, `linear-glu-rows.comp`, `linear-slab.comp`, `cast.comp`, `linear-cm-xe3.comp`, `linear-tile-intel.comp`, `linear-cm-amd.comp`, `linear-cm-nv.comp`, `linear-cm.comp`, `linear-tile.comp`, `linear-reduce.comp` |
 | [Mul](#mul) | Element-wise multiplication | `mul.comp` |
 | [NearestUpsample](#nearestupsample) | Replicates CHW pixels by an integer scale factor. | `upsample.comp` |
+| [PReLU](#prelu) | parametric ReLU, O = I > 0 ? I : weight * I | `prelu.comp` |
+| [Pad2d](#pad2d) | pads or crops the two last axes of [..., C, H, W] | `pad2d.comp` |
 | [Permute](#permute) | Permutes the axes of a tensor of any rank. | `permute.comp` |
 | [Pool2d](#pool2d) | 2D pooling with a square kernel (MaxPool2d, AvgPool2d) | `pool2d.comp` |
 | [Reshape](#reshape) | Reshape tensor to specified dimensions | None |
@@ -254,6 +257,45 @@ count, which grows under a recording, so the kernel derives that per forward.
 - `vai/shaders/attention-fa-reduce.comp`
 - `vai/shaders/attention.comp`
 - `vai/shaders/rope.comp`
+
+---
+
+## BilinearUpsample
+
+bilinear resize of CHW maps by an integer scale factor
+
+Source: [`vai/nodes/bilinear-upsample.h`](../../vai/nodes/bilinear-upsample.h)
+
+**Signature**
+
+- Input: in0 [..., C, H, W]
+- Output: out0 [..., C, H*scale, W*scale]
+
+**Slots**
+
+| Slot | Type | Notes |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+
+**Config**
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `scale` | `uint32_t` | `2` | >= 2 |
+| `alignCorners` | `bool` | `false` |  |
+
+**Behavior and constraints**
+
+torch's F.interpolate(mode="bilinear", scale_factor=scale):
+- alignCorners false (torch's default): output pixel o samples the input at
+(o + 0.5) / scale - 0.5, clamped at 0; the far edge repeats the last pixel.
+- alignCorners true: o samples o * (H - 1) / (Ho - 1), so the corner pixels
+of input and output coincide.
+
+**Kernels**
+
+- `vai/shaders/bilinear-upsample.comp`
 
 ---
 
@@ -956,6 +998,90 @@ interpolation.
 **Kernels**
 
 - `vai/shaders/upsample.comp`
+
+---
+
+## PReLU
+
+parametric ReLU, O = I > 0 ? I : weight * I
+
+Source: [`vai/nodes/prelu.h`](../../vai/nodes/prelu.h)
+
+**Signature**
+
+- Input: in0 [...]
+- Params: weight [1] (one slope for every element) or [C] (one per channel, the axis config_.axis of in0)
+- Output: out0 in0's shape
+
+**Slots**
+
+| Slot | Type | Notes |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+| `weight` | persistent |  |
+
+**Config**
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `axis` | `int32_t` | `-3` | the channel axis of a [C] weight; negative counts from the end |
+
+**Behavior and constraints**
+
+axis counts from the end when negative: -3 is the C of [..., C, H, W] (the
+default), -1 the D of [T, D]. torch.nn.PReLU's weight loads as it is; its
+channel axis is 1, so a [N, C, H, W] input is axis -3 and a [N, C] one -1.
+
+**Kernels**
+
+- `vai/shaders/prelu.comp`
+
+---
+
+## Pad2d
+
+pads or crops the two last axes of [..., C, H, W]
+
+Source: [`vai/nodes/pad2d.h`](../../vai/nodes/pad2d.h)
+
+**Signature**
+
+- Input: in0 [..., C, H, W]
+- Output: out0 [..., C, H + top + bottom, W + left + right]
+
+**Slots**
+
+| Slot | Type | Notes |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+
+**Config**
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `left` | `int32_t` | `0` |  |
+| `right` | `int32_t` | `0` |  |
+| `top` | `int32_t` | `0` |  |
+| `bottom` | `int32_t` | `0` |  |
+| `mode` | `vai::PadMode` | `vai::PadMode::Constant` |  |
+| `value` | `float` | `0.0f` | the border under PadMode::Constant |
+
+**Behavior and constraints**
+
+Each side is signed: a positive count adds that many pixels by `mode`
+(torch's F.pad(x, (left, right, top, bottom), mode)), a negative one removes
+them. Reflect needs every positive count below its axis' size.
+
+A convolution with no padding is a same-padded Convolution followed by a
+crop of k / 2 on each side (the cropped-away pixels are the only ones that
+saw the zeros), and torch's ReflectionPad2d(p) + Conv2d(k, padding=0) is
+Pad2d(p, Reflect) - Convolution(k) - Pad2d(-(k / 2)).
+
+**Kernels**
+
+- `vai/shaders/pad2d.comp`
 
 ---
 

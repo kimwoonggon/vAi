@@ -5,14 +5,14 @@
 //
 // - Declares `actType` at SPEC_ID_ACT_TYPE (reserved): an including shader
 //   must not reuse that spec constant ID for any other purpose.
-//   actType : 0 none, 1 relu, 2 gelu, 3 gelu (tanh), 4 silu, 5 sigmoid
+//   actType : 0 none, 1 relu, 2 gelu, 3 gelu (tanh), 4 silu, 5 sigmoid, 6 tanh
 // =============================================================================
 #ifndef VAI_COMMON_ACTIVATION_H
 #define VAI_COMMON_ACTIVATION_H
 #include "spec_constants.h"
 
 // clang-format off
-layout(constant_id = SPEC_ID_ACT_TYPE) const uint actType = 0;   // 0: none, 1: relu, 2: gelu, 3: gelu (tanh), 4: silu, 5: sigmoid
+layout(constant_id = SPEC_ID_ACT_TYPE) const uint actType = 0;   // 0: none, 1: relu, 2: gelu, 3: gelu (tanh), 4: silu, 5: sigmoid, 6: tanh
 // clang-format on
 
 // GLSL has no erf: Abramowitz-Stegun 7.1.26, within 1.5e-7 of it.
@@ -33,17 +33,24 @@ vec4 gelu(vec4 x)   { return 0.5 * x * (vec4(1.0) + erfApprox(x * 0.707106781186
 float geluTanh(float x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
+    // tanh's argument is clamped: some mobile drivers evaluate tanh as
+    // (e^2u - 1) / (e^2u + 1) and return NaN once e^2u overflows (|u| > ~44).
+    // tanh(10) already rounds to 1 in fp32, so the clamp changes no result.
+    return 0.5 * x * (1.0 + tanh(clamp(c * (x + 0.044715 * x * x * x), -10.0, 10.0)));
 }
 vec4 geluTanh(vec4 x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (vec4(1.0) + tanh(c * (x + 0.044715 * x * x * x)));
+    return 0.5 * x * (vec4(1.0) + tanh(clamp(c * (x + 0.044715 * x * x * x), vec4(-10.0), vec4(10.0))));
 }
 float silu(float x)    { return x / (1.0 + exp(-x)); }
 vec4 silu(vec4 x)      { return x / (vec4(1.0) + exp(-x)); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 vec4 sigmoid(vec4 x)   { return vec4(1.0) / (vec4(1.0) + exp(-x)); }
+// Clamped like geluTanh's argument: a driver that evaluates tanh through e^2x gives NaN
+// past |x| ~ 44; tanh(10) already rounds to 1 in fp32, so no result changes.
+float tanhClamped(float x) { return tanh(clamp(x, -10.0, 10.0)); }
+vec4 tanhClamped(vec4 x)   { return tanh(clamp(x, vec4(-10.0), vec4(10.0))); }
 
 float applyActivation(float x)
 {
@@ -53,7 +60,8 @@ float applyActivation(float x)
            (actType == 2) ? gelu(x) :
            (actType == 3) ? geluTanh(x) :
            (actType == 4) ? silu(x) :
-           (actType == 5) ? sigmoid(x) : x;
+           (actType == 5) ? sigmoid(x) :
+           (actType == 6) ? tanhClamped(x) : x;
     // clang-format on
 }
 
@@ -65,7 +73,8 @@ vec4 applyActivation(vec4 x)
            (actType == 2) ? gelu(x) :
            (actType == 3) ? geluTanh(x) :
            (actType == 4) ? silu(x) :
-           (actType == 5) ? sigmoid(x) : x;
+           (actType == 5) ? sigmoid(x) :
+           (actType == 6) ? tanhClamped(x) : x;
     // clang-format on
 }
 

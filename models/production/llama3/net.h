@@ -76,7 +76,7 @@ struct Net : public vai::NeuralNet
     vai::node::Linear lmHead;
     vai::node::TopKSampling topkSampling;
 
-    eva::Buffer causalMask;
+    vai::OwnedBuffer causalMask;
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)

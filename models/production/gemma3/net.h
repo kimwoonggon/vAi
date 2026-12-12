@@ -139,9 +139,9 @@ struct Net : public vai::NeuralNet
     vai::node::Linear lmHead;
     vai::node::TopKSampling topkSampling;
 
-    eva::Buffer causalMask;
-    eva::Buffer localMask;   // causalMask spanning the sliding window, the local blocks'
-    eva::Buffer imageIndex;   // the image tokens' rows in this chunk
+    vai::OwnedBuffer causalMask;
+    vai::OwnedBuffer localMask;   // causalMask spanning the sliding window, the local blocks'
+    vai::OwnedBuffer imageIndex;   // the image tokens' rows in this chunk
 
     Net(const vai::NeuralNetConfig& netCfg, const ModelConfig& modelCfg, const RuntimeConfig& runtimeCfg = {})
     : NeuralNet(netCfg)

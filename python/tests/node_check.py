@@ -35,6 +35,7 @@ ACTIVATIONS = {
     "GELU_TANH": lambda x: F.gelu(x, approximate="tanh"),
     "SILU": F.silu,
     "SIGMOID": torch.sigmoid,
+    "TANH": torch.tanh,
 }
 
 
@@ -139,3 +140,28 @@ def _compare(got, want, tol, out, what):
         np.testing.assert_array_equal(got, want.astype(np.float16), err_msg=what)
     else:
         np.testing.assert_allclose(got, want, rtol=tol[0], atol=tol[1], err_msg=what)
+
+
+def check_fp16(make, shape, ref, *, params=None, tol=FP16, seed=0):
+    """The fp16 data path of a one-input node: in0 cast to fp16, the node reading fp16 and
+    writing fp16 (the net's default output dtype), out0 cast back to fp32. The reference sees in0
+    rounded to fp16, so tol covers the node's own rounding only.
+    """
+    rng = np.random.default_rng(seed)
+    params = {slot: _draw(gen, rng) for slot, gen in (params or {}).items()}
+    x = _draw(shape, rng)
+
+    class Net(pyvai.NeuralNet):
+        def __init__(self):
+            super().__init__(w_default_dtype=pyvai.Dtype.F16, o_default_dtype=pyvai.Dtype.F16)
+            self.to16 = pyvai.nodes.TypeCastNode(o_dtype=pyvai.Dtype.F16)
+            self.node = make()
+            self.to32 = pyvai.nodes.TypeCastNode(o_dtype=pyvai.Dtype.F32)
+            self.input("in0") - self.to16 - self.node - self.to32 - self.output("out0")
+
+    net = Net()
+    for slot, array in params.items():
+        net.node[slot] = _tensor(array)
+    got = _forward(net, {"in0": x}, "f32")
+    x16 = x.astype(np.float16).astype(np.float32)
+    _compare(got, _expected(ref, {"in0": x16}, params), tol, "f32", "fp16 out0 vs the reference")

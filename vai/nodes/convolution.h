@@ -3261,7 +3261,7 @@ private:
     {
         PipelineBinding gemm;
         PipelineBinding weightTransform;
-        eva::Buffer transformedWeight;
+        OwnedBuffer transformedWeight;
         bool weightTransformed = false;
         bool directWeight = false;   // transformedWeight is conv-k7s2-direct's layout, not cooperative-matrix fragments
     };
@@ -3298,7 +3298,7 @@ private:
         PipelineBinding outputTransform;
         eva::ComputePipeline cmTailSharedDescriptorPipeline;
         PipelineBinding cmTailGemm;
-        eva::Buffer transformedWeight;
+        OwnedBuffer transformedWeight;
         CooperativeMatrixResources cm;
         bool weightTransformed = false;
     };
@@ -3777,6 +3777,14 @@ inline bool validImplicitGemmPlan(
 
     return convSharedMemoryBytes(plan, weightDtype) <= device.maxComputeSharedMemorySize();
 }
+
+// A general convolution with few output channels (SimSwap's last layer, 64 -> 3 at 7x7)
+// on the scalar implicit GEMM: M is the output channels, so the default 64-row tile left
+// 61 of 64 rows idle (28 GFLOPS on the test phone against ~600 for its 512-channel convs).
+// Four rows by 256 pixels keep every thread busy. On the test phone FP16, SimSwap's last
+// conv at batch 4 went from 142 to 76 ms (models/experimental/faceswap/PERF.md entry 2).
+inline constexpr uint32_t kFewOutputChannels = 4u;
+inline constexpr ImplicitGemmPlan gFewOutputChannelsPlan{ .wgSize = 64u, .wgM = 4u, .wgN = 256u, .wgK = 8u, .tM = 4u };
 
 inline constexpr std::array<ImplicitGemmPlan, 4> gConvFallbacks{
     {
@@ -6198,6 +6206,15 @@ inline ConvPlan selectGeneralFallbackPlan(
             }
         }
 
+        // The general shader only (3x3 stride 1 has its own implicit GEMM).
+        if (!implicitSelected && workload.co <= kFewOutputChannels &&
+            !(workload.kernel == 3u && workload.stride == 1u) &&
+            validImplicitGemmPlan(gFewOutputChannelsPlan, device, caps, workload.wDtype))
+        {
+            fallback.implicit = gFewOutputChannelsPlan;
+            implicitSelected = true;
+        }
+
         if (!implicitSelected)
         {
             for (const ImplicitGemmPlan& candidate : gConvFallbacks)
@@ -7136,6 +7153,7 @@ inline void Convolution::transformWeight(const Workload& workload)
     VAI_ASSERT(recorded);
     transformCmd.end();
     device().queue() << transformCmd << eva::waiting;
+    transformCmd.destroy();   // one-shot: back to its pool
 }
 
 inline void Convolution::runK3S1Implicit(eva::CommandBuffer cmdBuff, const Workload& workload)

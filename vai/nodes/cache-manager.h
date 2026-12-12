@@ -36,9 +36,9 @@ class CacheManager : public vai::Node
     eva::ComputePipeline pipe_;
     eva::DescriptorSet descSet_;
 
-    eva::Buffer endPos_;       // keys the cache holds after this node, the attention's
+    OwnedBuffer endPos_;       // keys the cache holds after this node, the attention's
     eva::Buffer startPos_;     // where this forward writes; endPos_ unless setStartPos()
-    eva::Buffer done_;         // workgroups finished, reset by the last one
+    OwnedBuffer done_;         // workgroups finished, reset by the last one
     eva::Buffer positions_;    // MRoPE (t, h, w) per K row
     uint32_t gridWidth_ = 0;   // Grid2D tokens per row
     bool borrowedStart_ = false;

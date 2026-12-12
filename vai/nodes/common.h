@@ -5,6 +5,7 @@
 // std headers the node implementations use, the vai::ActType enum, and the build
 // macros (SHADER_SPV / CEIL_DIV / SPEC_ID_ACT_TYPE). Each nodes/*.h includes
 // this so the domain headers are self-contained and independent of one another.
+#include "vai/engine/descriptor-set-pool.h"
 #include "vai/engine/neural-net.h"
 #include "vai/engine/graph-flow.h"
 
@@ -27,7 +28,7 @@ namespace vai {
 
 // Defined in neural-net.cpp; bound by initVAIEngine(). Every node header's
 // descriptor setup references it. For the device, use Node::device().
-extern eva::DescriptorPool gVaiDestSetPool;
+extern DescriptorSetPool gVaiDestSetPool;
 
 enum class ActType : uint32_t {
     None,
@@ -36,6 +37,7 @@ enum class ActType : uint32_t {
     GeluTanh,   // the tanh approximation (gelu_pytorch_tanh)
     Silu,
     Sigmoid,
+    Tanh,       // clamped to +-10 first, as GeluTanh's tanh is (tanh(10) is 1 in fp32)
     Max
 };
 

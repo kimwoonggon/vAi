@@ -1,0 +1,70 @@
+/*=============================================================================
+ bilinear-upsample.comp:
+     O[c, oy, ox] = bilinear sample of I[c] at (sy(oy), sx(ox))
+
+ - alignCorners == 0: s(o) = max((o + 0.5) * step - 0.5, 0), step = 1 / scale
+   (torch's align_corners=False). The upper neighbour is clamped to the edge.
+ - alignCorners == 1: s(o) = o * step, step = (in - 1) / (out - 1).
+ - One invocation per output pixel; the weights are computed in fp32.
+ - Dispatch (host): (Wo, Ho, C).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(constant_id = 0) const uint alignCorners = 0u;
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0u; // O (output) dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0u; // I (input) dtype
+
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint C;
+    uint Hi;
+    uint Wi;
+    uint Ho;
+    uint Wo;
+    float stepH;
+    float stepW;
+};
+
+float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
+
+// The source coordinate of output index o, split into the lower index, the
+// upper index and the upper weight.
+void source(uint o, float step, uint n, out uint i0, out uint i1, out float t)
+{
+    const float s = (alignCorners != 0u) ? float(o) * step : max((float(o) + 0.5) * step - 0.5, 0.0);
+    i0 = min(uint(s), n - 1u);
+    i1 = min(i0 + 1u, n - 1u);
+    t = s - float(i0);
+}
+
+void main()
+{
+    const uint ox = gl_GlobalInvocationID.x;
+    const uint oy = gl_GlobalInvocationID.y;
+    const uint c  = gl_GlobalInvocationID.z;
+    if (ox >= Wo || oy >= Ho || c >= C) return;
+
+    uint y0, y1, x0, x1;
+    float ty, tx;
+    source(oy, stepH, Hi, y0, y1, ty);
+    source(ox, stepW, Wi, x0, x1, tx);
+
+    const uint base = c * Hi * Wi;
+    const float top = mix(readI(base + y0 * Wi + x0), readI(base + y0 * Wi + x1), tx);
+    const float bot = mix(readI(base + y1 * Wi + x0), readI(base + y1 * Wi + x1), tx);
+    const float v = mix(top, bot, ty);
+
+    const uint o = (c * Ho + oy) * Wo + ox;
+    if (typeO == DTYPE_F32) bO_f32[o] = v;
+    else bO_f16[o] = float16_t(v);
+}

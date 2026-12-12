@@ -48,6 +48,7 @@ For new models, see [Writing custom models](../contributing/models.md).
 | Model | Supported model sizes |
 |---|---|
 | [Whisper](whisper.md) | tiny, base, small, medium, large-v3, large-v3-turbo |
+| [Qwen3-ASR](qwen3asr.md) (experimental) | 0.6B |
 
 ### LLM / VLM
 
@@ -58,6 +59,7 @@ For new models, see [Writing custom models](../contributing/models.md).
 | [Gemma 3](gemma3.md) | 270M, 1B, 4B, 12B (4B and 12B also take images) |
 | [PaliGemma](paligemma.md) | 3B-224, 3B-448 (take images) |
 | [LFM2.5-VL](lfm2vl.md) (experimental) | 450M, 1.6B, 3B (take images) |
+| [SmolVLM2](smolvlm2.md) (experimental) | 256M, 500M (take images) |
 
 ### VLA
 

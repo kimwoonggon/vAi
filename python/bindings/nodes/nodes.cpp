@@ -33,7 +33,8 @@ void bindNodes(nb::module_& m)
         .value("GELU", vai::ActType::Gelu, "Exact, through erf.")
         .value("GELU_TANH", vai::ActType::GeluTanh, "The tanh approximation (gelu_pytorch_tanh).")
         .value("SILU", vai::ActType::Silu)
-        .value("SIGMOID", vai::ActType::Sigmoid);
+        .value("SIGMOID", vai::ActType::Sigmoid)
+        .value("TANH", vai::ActType::Tanh, "Clamped to +-10 first (tanh(10) is 1 in fp32).");
 
     nb::enum_<vai::ResidualOrder>(
         m, "ResidualOrder", "Where a node adds its `residual` input, relative to the activation.")

@@ -1,6 +1,10 @@
 #include "neural-net.h"
+#include "descriptor-set-pool.h"
 #include "graph-controller.h"
 #include "node-profiler.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <queue>
 #include <optional>
@@ -13,7 +17,7 @@ namespace vai {
 // Process-wide device used when a net does not provide its own.
 static eva::Device gVaiDevice;
 
-eva::DescriptorPool gVaiDestSetPool;
+DescriptorSetPool gVaiDestSetPool;
 
 
 void initVAIEngine(eva::Device device)
@@ -25,13 +29,9 @@ void initVAIEngine(eva::Device device)
 
     gVaiDevice = device ? device : eva::Runtime::get().device({.enableComputeQueues = true});
 
-    gVaiDestSetPool = gVaiDevice.createDescriptorPool({
-        .maxTypes = {
-            eva::DESCRIPTOR_TYPE::STORAGE_BUFFER <= 10000,
-            eva::DESCRIPTOR_TYPE::UNIFORM_BUFFER <= 1000
-        },
-        .maxSets = 5000
-    });
+    // Grows by blocks as nodes take sets (they keep them for life), so loading
+    // model after model in one process does not exhaust a fixed pool.
+    gVaiDestSetPool = DescriptorSetPool(gVaiDevice);
 }
 
 
@@ -82,6 +82,7 @@ TensorUploader::~TensorUploader() noexcept
         // Destruction must not propagate upload errors.
     }
     uploadBuffer_.destroy();
+    cmdBuffer_.destroy();
 }
 
 void TensorUploader::upload(const void* hostData, size_t byteSize, vai::PooledBuffer& dstBuffer)
@@ -149,6 +150,33 @@ NeuralNet::~NeuralNet()
 {
     if (syncedCount_ != submitCount_)
         timeline_.wait(submitCount_);
+
+    // eva handles free nothing on their own: what this net made on the device goes with it,
+    // or loading model after model in one process leaves a little more behind each time.
+    // (Its pipelines live in the process-wide pool; its buffers in its BufferPool.)
+    cmdBuffer_.destroy();
+    for (auto& uploadCmd : uploadCmds_)
+        uploadCmd.destroy();
+    for (auto& slice : slicePool_)
+        slice.destroy();
+    timeline_.destroy();
+    sliceTimeline_.destroy();
+}
+
+// One pool for every net of the process: a shader specialized the same way is compiled
+// once, not again with each model load, and the pipelines do not pile up per net.
+static std::shared_ptr<PipelinePool> sharedPipelinePool(eva::Device device)
+{
+    static std::mutex mutex;
+    static std::shared_ptr<PipelinePool> pool;
+    std::lock_guard lock(mutex);
+    if (!pool || !(pool->device() == device))
+    {
+        if (!(device == getVaiDevice()))
+            return std::make_shared<PipelinePool>(device);   // a net on its own device: its own pool
+        pool = std::make_shared<PipelinePool>(device);
+    }
+    return pool;
 }
 
 NeuralNet::NeuralNet(const NeuralNetConfig& config)
@@ -156,6 +184,20 @@ NeuralNet::NeuralNet(const NeuralNetConfig& config)
 , config_(config)
 {
     NeuralNet::currentNet_ = this;
+
+    // VAI_SUBMIT_SLICING="nodes,inFlight": slicing for a process that cannot be configured
+    // in code (the Android app's self-test runs the model's own executables). Unset, and on
+    // the desktop, nothing changes; set, the work and its results are the same.
+    if (config_.submitSliceNodes == 0)
+        if (const char* env = std::getenv("VAI_SUBMIT_SLICING"))
+        {
+            unsigned nodes = 0, inFlight = 0;
+            if (std::sscanf(env, "%u,%u", &nodes, &inFlight) >= 1)
+            {
+                config_.submitSliceNodes = nodes;
+                config_.submitSlicesInFlight = inFlight;
+            }
+        }
 
     controller_ = std::make_unique<GraphController>();
     profiler_ = std::make_unique<NodeProfiler>(device_);
@@ -169,7 +211,7 @@ NeuralNet::NeuralNet(const NeuralNetConfig& config)
     if (config.pipelinePool)
         pipelinePool_ = config.pipelinePool;
     else
-        pipelinePool_ = std::make_shared<vai::PipelinePool>(device_);
+        pipelinePool_ = sharedPipelinePool(device_);
 
     cmdBuffer_ = device_.newCommandBuffer(
         eva::queue_compute,
@@ -420,8 +462,18 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
     for (auto& [name, node] : outputs_)
         node.reached_ = false;
 
-    cmdBuffer_.begin(eva::COMMAND_BUFFER_USAGE::SIMULTANEOUS_USE);
-    profiler_->beginRecord(cmdBuffer_);
+    // submitSliceNodes > 0 (and no profiling): the recording goes into slices of that many
+    // recorded nodes; otherwise into cmdBuffer_ alone, as always.
+    const bool slicing = config_.submitSliceNodes > 0 && !profiler_->enabled();
+    recordedSlices_ = 0;
+    sliceFirstNode_.clear();
+    if (slicing)
+        sliceFirstNode_.push_back(0);
+    eva::CommandBuffer cb = slicing ? sliceBuffer(recordedSlices_++) : cmdBuffer_;
+    uint32_t nodesInSlice = 0;
+
+    cb.begin(eva::COMMAND_BUFFER_USAGE::SIMULTANEOUS_USE);
+    profiler_->beginRecord(cb);
 
     for (size_t nodeIdx = 0; nodeIdx < sortedNodes_.size(); ++nodeIdx)
     {
@@ -496,12 +548,12 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
 
         
         if (profileTarget)
-            profiler_->beginNode(cmdBuffer_, node);
+            profiler_->beginNode(cb, node);
 
-        node->run(cmdBuffer_);
+        node->run(cb);
 
         if (profileTarget)
-            profiler_->endNode(cmdBuffer_);
+            profiler_->endNode(cb);
 
         // Release transient bindings so their pooled buffers can be reused.
         for (auto& [name, slot] : node->slots_)
@@ -511,10 +563,60 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
 
             slot.getValueRef() = Tensor();
         }
+
+        if (slicing && ++nodesInSlice >= config_.submitSliceNodes && nodeIdx + 1 < sortedNodes_.size())
+        {
+            cb.end();
+            sliceFirstNode_.push_back(nodeIdx + 1);
+            cb = sliceBuffer(recordedSlices_++);
+            cb.begin(eva::COMMAND_BUFFER_USAGE::SIMULTANEOUS_USE);
+            nodesInSlice = 0;
+        }
     }
 
-    profiler_->endRecord(cmdBuffer_);
-    cmdBuffer_.end();
+    profiler_->endRecord(cb);
+    cb.end();
+}
+
+int NeuralNet::sliceOfOutput(const std::string& name) const
+{
+    auto it = outputs_.find(name);
+    if (it == outputs_.end() || sliceFirstNode_.empty())
+        return -1;
+    const auto pos = std::find(sortedNodes_.begin(), sortedNodes_.end(), &it->second);
+    if (pos == sortedNodes_.end())
+        return -1;
+    const size_t index = size_t(pos - sortedNodes_.begin());
+    const auto slice = std::upper_bound(sliceFirstNode_.begin(), sliceFirstNode_.end(), index);
+    return int(slice - sliceFirstNode_.begin()) - 1;
+}
+
+eva::CommandBuffer NeuralNet::sliceBuffer(size_t index)
+{
+    while (slicePool_.size() <= index)
+        slicePool_.push_back(
+            device_.newCommandBuffer(eva::queue_compute, eva::COMMAND_POOL_CREATE::RESET_COMMAND_BUFFER));
+    return slicePool_[index];
+}
+
+// The slices in recording order on the one queue; only the last signals timeline_, so
+// submitCount_, sync() and the input-upload ring count forwards exactly as unsliced.
+void NeuralNet::submitSlices()
+{
+    if (!sliceTimeline_)
+        sliceTimeline_ = device_.createTimelineSemaphore();
+    const uint64_t cap = config_.submitSlicesInFlight;
+    for (size_t i = 0; i + 1 < recordedSlices_; ++i)
+    {
+        if (cap > 0 && sliceCount_ >= cap)
+        {
+            sliceTimeline_.wait(sliceCount_ + 1 - cap);
+            if (config_.onSliceDone)
+                config_.onSliceDone(uint32_t(i + 1 - cap), uint32_t(recordedSlices_));
+        }
+        device_.queue() << slicePool_[i] / sliceTimeline_(++sliceCount_);
+    }
+    device_.queue() << slicePool_[recordedSlices_ - 1] / timeline_(++submitCount_);
 }
 
 

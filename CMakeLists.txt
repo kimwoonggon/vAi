@@ -42,6 +42,9 @@ endif()
 # Easy Vulkan API Library
 ################################################################################
 if(NOT TARGET eva)
+    # vAi's changes to EVA, kept as patches over the upstream submodule commit.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/patches/eva/apply-patches.cmake)
+    vai_apply_eva_patches(${VAI_EXTERNAL_DIR}/eva ${CMAKE_CURRENT_SOURCE_DIR}/patches/eva)
     message(STATUS "[vAi] Configuring EVA library...")
     add_subdirectory(${VAI_EXTERNAL_DIR}/eva)
     message(STATUS "[vAi] EVA library configuration completed.")
@@ -71,6 +74,7 @@ add_library(vAi STATIC
     vai/engine/node-profiler.h
     vai/engine/tensor.h
     vai/engine/buffer-pool.h
+    vai/engine/descriptor-set-pool.h
     vai/engine/error.h
     vai/engine/safetensors-parser.h
     vai/engine/weights.h
@@ -90,10 +94,19 @@ add_library(vAi STATIC
 # Auto-detect and compile shaders
 eva_auto_compile_shaders(vAi ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 
-# Define shader output directory for runtime
+# Define shader output directory for runtime. VAI_SHADER_DIR, when set, names the folder
+# the program reads the .spv files from instead of the build's own (the build path does not
+# exist on a phone: an Android app copies them into its private files folder, a phone test
+# pushes them next to its programs).
+set(VAI_SHADER_DIR "" CACHE PATH "Run-time folder of vAi's .spv files (empty: the build's shaders/)")
+if(VAI_SHADER_DIR)
+    set(VAI_RUNTIME_SHADER_DIR "${VAI_SHADER_DIR}")
+else()
+    set(VAI_RUNTIME_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+endif()
 target_compile_definitions(vAi
 PUBLIC
-    SHADER_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders"
+    SHADER_OUTPUT_DIR="${VAI_RUNTIME_SHADER_DIR}"
 )
 
 # Include directories. Only the repo root, so a header in another folder is spelled in full
@@ -115,6 +128,15 @@ PUBLIC
 # Models with kernels of their own
 ################################################################################
 add_subdirectory(models)
+if(VAI_SHADER_DIR)
+    # <VAI_SHADER_DIR>/models/<impl>/<model>, as on the phone.
+    set(remapped "")
+    foreach(def ${VAI_MODEL_SHADER_DEFINITIONS})
+        string(REGEX REPLACE "=\"?.*/([^/]+)/([^/]+)/shaders\"?$" "=\"${VAI_SHADER_DIR}/models/\\1/\\2\"" def "${def}")
+        list(APPEND remapped "${def}")
+    endforeach()
+    set(VAI_MODEL_SHADER_DEFINITIONS ${remapped})
+endif()
 add_compile_definitions(${VAI_MODEL_SHADER_DEFINITIONS})
 
 

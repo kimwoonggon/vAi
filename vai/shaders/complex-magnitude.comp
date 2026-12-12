@@ -1,0 +1,42 @@
+/*=============================================================================
+ complex-magnitude.comp:
+     O[b, f, t] = sqrt( I[b, f, t]^2 + I[b, F + f, t]^2 )
+
+ - I [B, 2F, T]: the real parts' F rows, then the imaginary parts' F rows (an
+   STFT computed as a 1-D convolution with cos / sin kernels lays them out so).
+ - O [B, F, T]. Both fp32 or fp16 (same-binding aliases); math in fp32.
+ Dispatch (host): dispatch2(B * F * T).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+
+layout(push_constant) uniform PushConstants { uint B, F, T; };
+
+float readI(uint i) { return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]); }
+void writeO(uint i, float v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = float16_t(v); }
+
+void main()
+{
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= B * F * T)
+        return;
+    const uint ft = F * T;
+    const uint b = idx / ft;
+    const uint re = b * 2u * ft + (idx - b * ft);
+    const float x = readI(re);
+    const float y = readI(re + ft);
+    writeO(idx, sqrt(x * x + y * y));
+}

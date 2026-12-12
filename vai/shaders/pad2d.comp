@@ -1,0 +1,74 @@
+/*=============================================================================
+ pad2d.comp:
+     O[c, oy, ox] = I[c, src(oy - top, Hi), src(ox - left, Wi)]
+
+ - The source index s may fall outside [0, n): mode decides what is read.
+   MODE_CONSTANT: `value`. MODE_REFLECT: -s below, 2 (n - 1) - s above (the
+   host keeps every pad below n, so one reflection lands inside).
+   MODE_REPLICATE: s clamped to the edge.
+ - A negative top / left crops; nothing else changes.
+ - Dispatch (host): (Wo, Ho, C).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common/spec_constants.h"
+
+#define MODE_CONSTANT 0u
+#define MODE_REFLECT 1u
+#define MODE_REPLICATE 2u
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(constant_id = 0) const uint mode = MODE_CONSTANT;
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0u; // O (output) dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0u; // I (input) dtype
+
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint C;
+    uint Hi;
+    uint Wi;
+    uint Ho;
+    uint Wo;
+    int top;
+    int left;
+    float value;
+};
+
+// The index read for source position s on an axis of n; -1: outside (constant mode).
+// Returned, not passed through an out parameter: the Mac's Vulkan driver read the
+// wrong pixel past the right edge with `bool source(int, int, out int)`.
+int source(int s, int n)
+{
+    if (s >= 0 && s < n) return s;
+    if (mode == MODE_REFLECT) return (s < 0) ? -s : 2 * (n - 1) - s;
+    if (mode == MODE_REPLICATE) return clamp(s, 0, n - 1);
+    return -1;
+}
+
+void main()
+{
+    const uint ox = gl_GlobalInvocationID.x;
+    const uint oy = gl_GlobalInvocationID.y;
+    const uint c  = gl_GlobalInvocationID.z;
+    if (ox >= Wo || oy >= Ho || c >= C) return;
+
+    const int y = source(int(oy) - top, int(Hi));
+    const int x = source(int(ox) - left, int(Wi));
+    float v = value;
+    if (y >= 0 && x >= 0)
+    {
+        const uint i = (c * Hi + uint(y)) * Wi + uint(x);
+        v = (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]);
+    }
+
+    const uint o = (c * Ho + oy) * Wo + ox;
+    if (typeO == DTYPE_F32) bO_f32[o] = v;
+    else bO_f16[o] = float16_t(v);
+}
