@@ -239,7 +239,8 @@ class AsrPipelineTest {
         val audio = tone(18.5) + FloatArray(ASR_SAMPLE_RATE / 10) + tone(3.5) + FloatArray(3 * ASR_SAMPLE_RATE / 2)
         val d = StandardTestDispatcher(testScheduler)
         val vm = AsrViewModel(StubAsrProvider(asr = { engine }), NoAudioInput, this, d, d, readAudio = { audio })
-        assertEquals(20_000, vm.capMs)
+        assertEquals(12_000, vm.capMs)   // the default
+        vm.capMs = 20_000                // this case's speech runs past 12 s on purpose
         vm.transcribeFile("x.wav", paced = true)
         advanceUntilIdle()
         assertEquals(2, vm.lines.size, "${vm.lines.toList()}")

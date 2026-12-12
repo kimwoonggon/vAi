@@ -197,3 +197,25 @@ In the voice tab, drafts kept 53-56 of the 77 ids.
 - In the earlier mic test, the final passes were long mostly because the partials had
   fallen behind, which entries 2-5 address. Text never decoded during the segment has
   no draft to come from.
+
+## 6. The voice tab's segment cap: 20 s -> 12 s by default (vai-app AsrViewModel.kt)
+
+**Bottleneck.** Within a segment, every update re-prefills all the segment's text, which
+comes after its audio in the prompt. The final pass re-checks all of it as well. So
+both costs grow with the segment's length, and the voice tab let a segment run to 20 s.
+
+**Change.** The soft cap defaults to 12 s, one of the three settings already offered
+(12/20/30 s). A segment is still cut only at a breath: from its last 3 s at the cap on,
+at the quietest frame, else at the first dip after the cap, else at the 30 s hard cap.
+
+| voice tab, 21 s clip (two sentences), Xclipse 960, 2 runs each | cap 20 s | cap 12 s |
+|---|---|---|
+| segments | 1 (21.8 s) | 2 (15.2 s + 6.7 s), cut between the sentences |
+| updates, mean | 295-297 ms | 267-270 ms |
+| final pass of the first segment | 1053-1059 ms | 702-814 ms |
+
+Both caps give the same text, except "12 초" against "십이 초", the model's choice of
+numeral in context.
+
+**Check.** `AsrPipelineTest` (15 tests) passes. Its long-speech case now sets 20 s
+itself, since it needs speech that runs past the cap.

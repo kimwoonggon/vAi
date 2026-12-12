@@ -115,8 +115,12 @@ class AsrViewModel(
     var language by mutableStateOf("auto")
     var silenceMs by mutableStateOf(800)
     var intervalMs by mutableStateOf(1000)
-    /** The segment's soft cap, ms (12/20/30 s); cut at a breath in its last 3 s; 30 s hard cap. */
-    var capMs by mutableStateOf(20_000)
+    /**
+     * The segment's soft cap, ms (12/20/30 s); cut at a breath in its last 3 s; 30 s hard cap.
+     * 12 s by default: a shorter segment re-checks less text at each update and at its end
+     * (on Xclipse 960, a 21 s clip: updates 296 -> 269 ms, the first final 1.06 -> 0.70-0.81 s).
+     */
+    var capMs by mutableStateOf(12_000)
     var settingsOpen by mutableStateOf(false)
     /**
      * Debug only (comparisons; not in the settings): run Silero VAD on vAi instead. Null: the
