@@ -292,6 +292,11 @@ class MainActivity : ComponentActivity() {
             val s = state ?: return
             s.tab = ai.vai.app.ui.Tab.Asr
             intent.getIntExtra("asrCapMs", 0).takeIf { it > 0 }?.let { s.asr?.capMs = it }
+            // --ez asrDiar true|false: the diarization switch; --ef asrDiarThreshold: the tracker's threshold.
+            if (intent.hasExtra("asrDiar")) s.asr?.diarization = intent.getBooleanExtra("asrDiar", false)
+            if (intent.hasExtra("asrDiarThreshold")) s.asr?.speakers?.threshold = intent.getFloatExtra("asrDiarThreshold", 0.5f)
+            // --ez asrClear true: an empty transcript first (and a new session for the speakers).
+            if (intent.getBooleanExtra("asrClear", false)) s.asr?.clear()
             // --es asrVad gpu: Silero VAD on vAi instead of the CPU (comparisons only).
             intent.getStringExtra("asrVad")?.let { v ->
                 s.asr?.vadChoice = if (v.equals("gpu", true)) ai.vai.app.asr.VadBackend.GPU else ai.vai.app.asr.VadBackend.CPU

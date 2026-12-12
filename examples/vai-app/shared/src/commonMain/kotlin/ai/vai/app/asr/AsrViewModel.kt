@@ -608,6 +608,10 @@ class AsrViewModel(
             }
             val ms = engine.lastMs
             val count = speakers.speakerCount
+            debugLog?.invoke("{\"diarize\":${j.segment},\"segmentS\":${(durationS * 1000).toInt() / 1000.0}," +
+                "\"speaker\":${turn?.speaker},\"score\":${turn?.score?.takeIf { !it.isNaN() }?.let { (it * 1000).toInt() / 1000.0 }}," +
+                "\"newSpeaker\":${turn?.newSpeaker},\"inherited\":${turn?.inherited},\"embedMs\":${ms.toInt()}," +
+                "\"cpu\":${!engine.usesEngineThread},\"speakers\":$count}")
             ui { speakerMs = ms; speakerCount = count }
             label = { copy(speaker = turn?.speaker, speakerPending = false, speakerScore = turn?.score?.takeIf { !it.isNaN() }) }
         }

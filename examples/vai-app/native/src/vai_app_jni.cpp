@@ -563,6 +563,10 @@ extern "C"
             std::vector<float> samples(size_t(env->GetArrayLength(jSamples)));
             env->GetFloatArrayRegion(jSamples, 0, jsize(samples.size()), samples.data());
             const std::vector<float> e = engine->embed(samples.data(), samples.size());
+            // A slow embed built a new length bucket's pipelines (campplus PERF.md 1): keep them for
+            // the next launch. (Copying the cache costs; a steady embed is far under this.)
+            if (engine->lastMs > 250.0)
+                savePipelineCache();
             jfloatArray out = env->NewFloatArray(jsize(e.size()));
             env->SetFloatArrayRegion(out, 0, jsize(e.size()), e.data());
             return out;
