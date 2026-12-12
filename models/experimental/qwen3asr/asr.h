@@ -720,7 +720,10 @@ private:
             }
             if (hyp_.size() == budget)
                 break;
-            token = vai::Tensor({ 1 }).setData(&next);
+            // After the first step the token is the last step's output, already on the GPU:
+            // no upload, and the recorded decode is reused as it is.
+            if (!token.validShape())
+                token = vai::Tensor({ 1 }).setData(&next);
             net_.decode(&token);
             next = int(token.getData<uint32_t>()[0]);
         }

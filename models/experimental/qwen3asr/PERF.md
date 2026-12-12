@@ -39,3 +39,38 @@ streamed. Only the accumulation order changes, and only on Samsung.
 **Next.** Decode drops from 45 tok/s at 5 s to 22 tok/s at 12 s of context. Re-recording
 the command buffer costs about 57 ms each time on the phone, and a streaming update
 re-records several times.
+
+## 2. Streaming decode reuses its token on the GPU (asr.h)
+
+**Bottleneck.** On the phone, at the end of a sentence the app took 1.2-2.3 s to settle
+the final line: the final pass re-decoded 27-58 tokens at about 32 ms each. Measured in
+the demo, a streaming decode step took 27.5 ms, but the decode forward alone, with its
+GPU timestamps, takes 21-22 ms whatever the context (48 or 202 cached tokens). That is
+1.19 GB of weights per token at about 57 GB/s, at the phone's memory bandwidth. Text
+handling and the callbacks took about 0.1 ms in all. So the decode kernels were not the
+problem; the loop around them was.
+
+**Cause.** `StreamingSession` built a new one-element tensor for every decode step from
+the id it had just read back. Each step uploaded it again, and a new input buffer made
+the net record its commands again. `transcribe()` already avoided this: it decodes in
+place on the last step's output.
+
+**Change.** After the first step, the streaming loop decodes in place on the last step's
+output tensor, as `transcribe()` does. It reads back the same id, so the output is the
+same.
+
+| heldout-ko-12s, language detected, --stream 500, Xclipse 960 FP16 | before | after |
+|---|---|---|
+| streaming decode step | 27.5 ms | 23.0 ms |
+| command recordings over the run | 380 | 246 |
+| streaming update, mean | 311 ms | 308 ms |
+
+Updates gain little because they decode only 2-5 tokens each. A final pass that
+re-decodes 58 tokens gains about 260 ms.
+
+**Check.** On the phone, streamed `--verify` FP16 passed for all eight goldens; the
+locked-final perturbation still fails as it must.
+
+**Next.** About 30-57 ms goes to each recording, and a streaming update still records
+about three times: the encoder window, the checked prefill and the first decode step.
+That is roughly a third of an update.

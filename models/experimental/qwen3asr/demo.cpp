@@ -44,6 +44,7 @@
 #include "vai/utils/time-checker.h"
 #include "vai/utils/tokenizer.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -242,16 +243,28 @@ void profile(qwen3asr::Net& net, qwen3asr::Transcriber& asr, const std::vector<f
         if (n == audio.size())
             break;
     }
-    // Decode steps: 33 tokens after a 12 s prefill; the profile averages per forward, so
-    // the prefill above is subtracted by running 1 token first.
+    // Decode steps after a prefill of 1 s and of the whole clip: 16 steps, each waited for
+    // (the profile reads its timestamps at a sync), averaged per step.
+    for (double seconds : { 1.0, 30.0 })
     {
-        qwen3asr::Options many = options;
-        many.maxNewTokens = 33;
-        asr.transcribe(audio.data(), audio.size(), many);
+        const size_t n = std::min(audio.size(), size_t(seconds * qwen3asr::kSampleRate));
+        qwen3asr::Options one = options;
+        one.maxNewTokens = 1;
+        const qwen3asr::Result r = asr.transcribe(audio.data(), n, one);
+        int id = r.ids.empty() ? 0 : r.ids.back();
+        vai::Tensor token = vai::Tensor({ 1 }).setData(&id);
+        net.decode(&token);   // records the decode shape
+        net.sync();
         net.resetProfileRecords();
-        const qwen3asr::Timings t = asr.transcribe(audio.data(), audio.size(), many).timings;
-        printf("\n=== Profile: prefill + %u decode steps (averaged per forward), decode %.1f tok/s ===\n",
-               t.generated, t.decodeTokPerSec());
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 16; ++i)
+        {
+            net.decode(&token);
+            net.sync();
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        printf("\n=== Profile: decode after %.2f s (%u cached), wall %.1f ms per step ===\n",
+               double(n) / qwen3asr::kSampleRate, net.tokensSoFar(), ms / 16);
         net.printProfile();
     }
 }
