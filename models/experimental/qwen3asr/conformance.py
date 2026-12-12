@@ -145,6 +145,14 @@ def _streamed():
             "expect": "fail",
         }
     )
+    out.append(
+        {
+            "name": "en-long streamed, draft ids kept unchecked, FP16 (must fail)",
+            "golden": "en-long",
+            "args": ["--fp16", "--stream", "500", "--perturb", "trust-drafts"],
+            "expect": "fail",
+        }
+    )
     return out
 
 

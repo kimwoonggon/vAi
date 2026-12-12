@@ -4,7 +4,7 @@
                generated, and reports the timings; or compares itself with
                Hugging Face stage by stage; or measures the app's two uses.
                  demo-qwen3asr [--fp16] [--language NAME] [--max-new-tokens N]
-                               [--verify DIR] [--perturb rope-base|no-positions|no-window|locked-final]
+                               [--verify DIR] [--perturb rope-base|no-positions|no-window|locked-final|trust-drafts]
                                [--bench] [--live STEP_MS] [--stream STEP_MS] [audio.wav]
                --fp16     FP16 weights, activations and KV cache in place of FP32
                --language force it ("English", "Korean", ...); the model names it
@@ -18,7 +18,8 @@
                           out; no-window one attention span over the whole clip in
                           place of 8 s windows (changes clips over 8 s only);
                           locked-final (with --stream) finish() keeping stable ids
-                          unchecked, as the official streaming keeps its prefix
+                          unchecked, as the official streaming keeps its prefix;
+                          trust-drafts (with --stream) draft ids kept unchecked
                --bench    the clip cut to 1, 5 and 12 s, each transcribed 5 times:
                           encoder ms, time to the first token, decode tokens/s, RTF
                --live     the clip fed as a microphone would, re-transcribed every
@@ -431,12 +432,14 @@ void stream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const q
 // update after each. Its final result against the reference, as --verify checks an offline
 // pass (the logits aside: the session only picks), and against vAi's own offline pass.
 int verifyStream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, const qwen3asr::Options& options,
-                 uint32_t stepMs, qwen3asr::Verifier& verifier, const std::string& dir, bool recheckStable)
+                 uint32_t stepMs, qwen3asr::Verifier& verifier, const std::string& dir, bool recheckStable,
+                 bool checkDrafts)
 {
     printf("\n=== Streamed in %u ms pieces ===\n", stepMs);
     qwen3asr::Probe probe;
     qwen3asr::StreamingSession session(
-        asr, { .asr = options, .stepSec = stepMs / 1000.0, .recheckStable = recheckStable }, &probe);
+        asr, { .asr = options, .stepSec = stepMs / 1000.0, .recheckStable = recheckStable, .checkDrafts = checkDrafts },
+        &probe);
     const size_t step = size_t(stepMs) * qwen3asr::kSampleRate / 1000;
     uint32_t revisions = 0, updates = 0, reused = 0;
     for (size_t at = 0; at + step < audio.size(); at += step)
@@ -455,9 +458,10 @@ int verifyStream(qwen3asr::Transcriber& asr, const std::vector<float>& audio, co
     const qwen3asr::Result streamed = session.finish();
     {
         const auto& t = session.last().timings;
-        printf("[%5.2f s] final %6.1f ms (mel %4.1f enc %5.1f prefill %5.1f/%3u decode %5.1f/+%-2u, %u of %u ids kept)\n",
+        printf("[%5.2f s] final %6.1f ms (mel %4.1f enc %5.1f prefill %5.1f/%3u decode %5.1f/+%-2u, %u of %u ids kept, "
+               "%u drafts gave %u)\n",
                t.audioSec, t.totalMs, t.melMs, t.encodeMs, t.prefillMs, t.prefillTokens, t.decodeMs, t.newTokens,
-               t.keptTokens, t.checkedTokens);
+               t.keptTokens, t.checkedTokens, t.draftForwards, t.draftAccepted);
     }
     revisions = session.last().revisions;
     printf("%u updates, %u windows reused, stable text revised %u times (%s)\n", updates + 1, reused, revisions,
@@ -489,7 +493,7 @@ int run(Options options)
     else if (options.perturb == "no-window")
         modelCfg.windowChunks = 1u << 16;   // one window over the whole clip
     else if (options.perturb != "" && options.perturb != "no-positions" && options.perturb != "no-window" &&
-             options.perturb != "locked-final")
+             options.perturb != "locked-final" && options.perturb != "trust-drafts")
         throw std::invalid_argument("unknown --perturb " + options.perturb);
     if (!options.perturb.empty())
         printf("Perturbed on purpose: %s\n", options.perturb.c_str());
@@ -563,7 +567,7 @@ int run(Options options)
     }
     if (options.streamStepMs)
         return verifyStream(asr, audio, asrOptions, options.streamStepMs, *verifier, options.verifyDir,
-                            options.perturb != "locked-final");
+                            options.perturb != "locked-final", options.perturb != "trust-drafts");
 
     // The transcript is printed as it grows, a whole character at a time.
     qwen3asr::Probe probe;

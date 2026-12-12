@@ -71,6 +71,48 @@ re-decodes 58 tokens gains about 260 ms.
 **Check.** On the phone, streamed `--verify` FP16 passed for all eight goldens; the
 locked-final perturbation still fails as it must.
 
-**Next.** About 30-57 ms goes to each recording, and a streaming update still records
-about three times: the encoder window, the checked prefill and the first decode step.
-That is roughly a third of an update.
+**Correction.** The 30-57 ms per recording quoted here before was wrong. It came from
+recording time summed over a run divided by the recordings, and that sum included every
+pipeline's first compile at start-up. In a simpleperf profile of a streamed run, those
+compiles (48 pipelines, all before the first update) were 60% of the CPU time. Once
+they are done, a recording costs about 1.6 ms. Recording is not a bottleneck.
+
+## 3. Draft ids from the text so far, checked in one forward (asr.h)
+
+**Bottleneck.** The app's log on the phone, for a 10.7 s sentence's final pass: mel
+74 ms, encoder 45 ms, prefill 130 ms, decode **1860 ms for 58 ids**. When the final
+check changes an early id (1st or 5th), every id after it was decoded again one forward
+at a time, about 23-32 ms each, while the next sentence waited.
+
+**Cause.** After an early change the rest of the old text is usually still right,
+shifted by an id or two at most. Token-by-token decoding paid a full forward to
+rediscover each of those ids.
+
+**Change.** Prompt-lookup drafting inside `StreamingSession::update`. After each new id
+it looks in the text so far for the same last 3 (else 2, else 1) ids, near the same
+place, and takes the up to 16 ids that followed them as a draft. One `prefillPicks`
+forward feeds the last id and the draft and gives a greedy pick after each row. The
+draft is kept up to its first miss, the pick at the miss is the next id, and the cache
+forgets the rest. The forward is always padded to 17 rows: the tile kernel and one
+recording serve every draft. A short draft would otherwise run the slab kernel, which
+compiles one pipeline per row count on first use; one such compile cost 600 ms on the
+phone. Padding rows come after the draft and are dropped from the cache, so no pick
+that is used can see them.
+
+Only picks greedy decoding makes are kept, so the ids match token-by-token decoding.
+Where a near tie could round differently between a 17-row forward and a 1-row forward,
+the goldens are the check, as for the existing checked prefill.
+
+| final pass, Xclipse 960 FP16, --stream 500 | decode before | decode after | drafts (ids kept) |
+|---|---|---|---|
+| en-long (35 ids re-decoded) | 760 ms | 281-364 ms | 3 (29) |
+| ko-long (38 ids) | 814 ms | 293-299 ms | 3 (34) |
+| ko-short (18 ids) | 392 ms | 247-275 ms | 1 (12) |
+| heldout-jfk (10 ids) | 218 ms | 127-136 ms | 1 (8) |
+
+**Check.** Streamed `--verify` FP16 passed for all eight goldens on the phone and on the
+Mac. A new must-fail case, `--perturb trust-drafts` (draft ids kept unchecked, added to
+conformance.py), fails as it must: 5 of 39 ids match. locked-final still fails.
+
+**Next.** Mel is recomputed over the whole segment on every update, about 7 ms per
+second of audio on the phone (86 ms at 12 s). It could compute only the new frames.

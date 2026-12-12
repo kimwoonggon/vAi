@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -443,6 +444,7 @@ struct StreamingOptions
     uint32_t unfixedUpdates = 2;          // the official unfixed_chunk_num
     bool recheckStable = true;            // false: finish() keeps stable ids as the official
                                           // streaming does: cheaper, not transcribe()'s result
+    bool checkDrafts = true;              // false: draft ids kept unchecked (a must-fail test only)
 };
 
 
@@ -461,6 +463,8 @@ struct UpdateTimings
     uint32_t checkedTokens = 0;    // text ids from the last update, checked again
     uint32_t keptTokens = 0;       // of those, the ones the model still generates
     uint32_t newTokens = 0;
+    uint32_t draftForwards = 0;    // forwards that checked a draft of ids from the text so far
+    uint32_t draftAccepted = 0;    // the draft ids they kept
 };
 
 
@@ -674,6 +678,8 @@ private:
         int next = int(picks[kept - from]);
         if (kept < stableIds_)
             stableIds_ = kept;   // finish(): the offline transcript leaves the stable text here
+        // The text so far, as it was: where the decoding below looks for drafts.
+        const std::vector<int> oldHyp = hyp_;
         if (kept < hyp_.size())
         {
             net_.truncateCache(net_.tokensSoFar() - uint32_t(hyp_.size() - kept));
@@ -690,6 +696,7 @@ private:
         bool ended = false;
         std::string shown = partial_.text();
         vai::Tensor token;
+        std::deque<int> known;   // greedy ids a checked draft gave, in the cache already but the last
         while (hyp_.size() < budget)
         {
             if (next == asr_.eosIds_[0] || next == asr_.eosIds_[1])
@@ -720,6 +727,43 @@ private:
             }
             if (hyp_.size() == budget)
                 break;
+            if (!known.empty())
+            {
+                next = known.front();
+                known.pop_front();
+                continue;
+            }
+            // A draft from the text so far: the ids that followed the same few ids there. One
+            // forward checks them all (the last id and the draft in, a greedy pick after each);
+            // the draft is kept up to its first miss, and the pick there is the next id, so the
+            // ids are those token-by-token decoding gives, in a fraction of its forwards.
+            if (const std::vector<int> draft = lookupDraft(oldHyp, hyp_, std::min(kMaxDraft, budget - hyp_.size()));
+                !draft.empty())
+            {
+                // Always 1 + kMaxDraft rows, the draft padded with its last id: one shape, so
+                // one recording and one tile pipeline (a few rows would each want a slab
+                // pipeline of their own, compiled on first use). A padding row comes after
+                // the draft and the cache forgets it, so it changes no pick that counts.
+                std::vector<int> feed{ hyp_.back() };
+                feed.insert(feed.end(), draft.begin(), draft.end());
+                feed.resize(1 + kMaxDraft, feed.back());
+                vai::Tensor draftPicks;
+                net_.prefillPicks({}, {}, vai::Tensor({ uint32_t(feed.size()) }).setData(feed.data()),
+                                  uint32_t(feed.size()), &draftPicks);
+                const uint32_t* p = draftPicks.getData<uint32_t>();
+                size_t accepted = 0;
+                while (accepted < draft.size() && (int(p[accepted]) == draft[accepted] || !options_.checkDrafts))
+                    ++accepted;
+                net_.truncateCache(net_.tokensSoFar() - uint32_t(feed.size() - 1 - accepted));
+                known.assign(draft.begin(), draft.begin() + accepted);
+                known.push_back(int(p[accepted]));
+                ++tm.draftForwards;
+                tm.draftAccepted += uint32_t(accepted);
+                token = vai::Tensor{};   // the next decode step uploads its id
+                next = known.front();
+                known.pop_front();
+                continue;
+            }
             // After the first step the token is the last step's output, already on the GPU:
             // no upload, and the recorded decode is reused as it is.
             if (!token.validShape())
@@ -798,6 +842,28 @@ private:
     }
 
     // hyp_ as the language and the transcript
+    static constexpr size_t kMaxDraft = 16;
+
+    // Up to maxLen ids from old: those after the latest place where old has cur's last 3 ids
+    // (else 2, else 1), near where cur ends (old and cur differ by a few ids at most).
+    static std::vector<int> lookupDraft(const std::vector<int>& old, const std::vector<int>& cur, size_t maxLen)
+    {
+        if (maxLen == 0 || cur.empty())
+            return {};
+        const ptrdiff_t at = ptrdiff_t(cur.size()) - 1;
+        for (size_t n = std::min<size_t>(3, cur.size()); n >= 1; --n)
+        {
+            for (ptrdiff_t j = std::min<ptrdiff_t>(ptrdiff_t(old.size()) - 2, at + 8); j >= std::max<ptrdiff_t>(ptrdiff_t(n) - 1, at - 8); --j)
+            {
+                if (!std::equal(cur.end() - ptrdiff_t(n), cur.end(), old.begin() + (j - ptrdiff_t(n) + 1)))
+                    continue;
+                const size_t len = std::min(maxLen, old.size() - size_t(j) - 1);
+                return std::vector<int>(old.begin() + j + 1, old.begin() + j + 1 + ptrdiff_t(len));
+            }
+        }
+        return {};
+    }
+
     Split splitText(bool final) const
     {
         Split s;
