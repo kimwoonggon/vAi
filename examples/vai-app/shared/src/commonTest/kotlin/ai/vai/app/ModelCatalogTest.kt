@@ -32,10 +32,12 @@ class ModelCatalogTest {
                 assertTrue(hex64.matches(f.sha256), "${m.id}/${f.name} sha ${f.sha256}")
                 assertTrue(f.size > 0)
             }
-            // Hugging Face at the revision, or a raw GitHub URL at the same pinned commit.
+            // Hugging Face at the revision, a raw GitHub URL at the same pinned commit, or (CAM++)
+            // ModelScope's file API at the pinned revision.
             val url = m.url(m.files[0])
             assertTrue(url.startsWith("https://huggingface.co/${m.repo}/resolve/${m.revision}/") ||
-                url.startsWith("https://raw.githubusercontent.com/${m.repo}/${m.revision}/"), url)
+                url.startsWith("https://raw.githubusercontent.com/${m.repo}/${m.revision}/") ||
+                url.startsWith("https://modelscope.cn/api/v1/models/${m.repo}/repo?Revision=${m.revision}&FilePath="), url)
         }
     }
 
@@ -73,7 +75,7 @@ class ModelCatalogTest {
         for (m in ModelCatalog.all) assertTrue(MemoryBudget.total(m, true) < phoneHalf, "${m.id}: ${MemoryBudget.total(m, true)}")
         // Under the 4.5 GB conservative line:
         val safe = ModelCatalog.all.filter { MemoryBudget.fitsPhone(it) }.map { it.id }.toSet()
-        assertEquals(setOf("gemma3-1b", "llama3-1b", "smolvlm2-500m", "smolvlm2-256m", "lfm2vl-450m", "sam3", "qwen3asr-0.6b", "silero-vad"), safe)
+        assertEquals(setOf("gemma3-1b", "llama3-1b", "smolvlm2-500m", "smolvlm2-256m", "lfm2vl-450m", "sam3", "qwen3asr-0.6b", "silero-vad", "campplus"), safe)
         // Qwen3-VL 2B is over it in FP16 (about 4.9 GiB with its 4096 context for four images),
         // so the phone defaults to SmolVLM2 500M there.
         assertTrue(MemoryBudget.total(ModelCatalog.qwen3vl_2b, true) in (4_900L shl 20)..(5_100L shl 20))

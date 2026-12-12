@@ -18,6 +18,9 @@
                  vadLoad(dir, gpu)                   Silero VAD handle (> 0): vAi or the CPU fallback
                  vadProbability(handle, frame)       one 512-sample frame's speech probability
                  vadReset / vadUnload(handle)        a new stream / frees it
+                 speakerLoad(dir, fp16)              CAM++ handle (> 0), on vAi
+                 speakerEmbed(handle, samples)       a segment's 192-value embedding
+                 speakerLastMs / speakerUnload       the last embed's time / frees it
                  asrLoad(dir, fp16)                  Qwen3-ASR handle (> 0)
                  asrTranscribe(handle, pcm, lang, cb) one pass; the text so far to cb.onToken
                  asrStreamBegin/Push/Poll/Finish     incremental streaming of one segment
@@ -47,6 +50,7 @@
 #include "sam3_engine.h"
 #include "splat_engine.h"
 #include "text_engines.h"
+#include "speaker_engine.h"
 #include "vad_engine.h"
 #include "asr_engine.h"
 #include "vkinfo.h"
@@ -77,6 +81,7 @@ std::mutex gEnginesMutex;
 std::map<jlong, std::unique_ptr<TextEngine>>& gEngines = *new std::map<jlong, std::unique_ptr<TextEngine>>;
 std::map<jlong, std::unique_ptr<Sam3Engine>>& gSam3Engines = *new std::map<jlong, std::unique_ptr<Sam3Engine>>;   // same handle counter and mutex
 std::map<jlong, std::unique_ptr<VadEngine>>& gVadEngines = *new std::map<jlong, std::unique_ptr<VadEngine>>;     // same handle counter and mutex
+std::map<jlong, std::unique_ptr<SpeakerEngine>>& gSpeakerEngines = *new std::map<jlong, std::unique_ptr<SpeakerEngine>>;   // same
 std::map<jlong, std::unique_ptr<AsrEngine>>& gAsrEngines = *new std::map<jlong, std::unique_ptr<AsrEngine>>;     // same handle counter and mutex
 std::map<jlong, std::unique_ptr<SplatEngine>>& gSplatEngines = *new std::map<jlong, std::unique_ptr<SplatEngine>>;   // same handle counter and mutex
 jlong gNextHandle = 1;
@@ -96,7 +101,7 @@ size_t trimAfterUnload()
     bool none;
     {
         std::lock_guard lock(gEnginesMutex);
-        none = gLoadsInFlight == 0 && gEngines.empty() && gSam3Engines.empty() && gVadEngines.empty() &&
+        none = gLoadsInFlight == 0 && gEngines.empty() && gSam3Engines.empty() && gVadEngines.empty() && gSpeakerEngines.empty() &&
                gAsrEngines.empty() && gSplatEngines.empty();
     }
     return trimGpuMemory(none);
@@ -516,6 +521,83 @@ extern "C"
                 return;
             gone = std::move(it->second);
             gVadEngines.erase(it);
+        }
+        gone.reset();
+        trimAfterUnload();
+    }
+
+    // CAM++ speaker embeddings (speaker_engine.h), on the engine thread.
+    JNIEXPORT jlong JNICALL Java_ai_vai_app_engine_VaiNative_speakerLoad(JNIEnv* env, jobject, jstring jDir,
+                                                                         jboolean fp16)
+    {
+        try
+        {
+            const LoadInFlight loading;
+            takePipelineCache();
+            auto engine = createSpeakerEngine(toString(env, jDir), fp16);
+            std::lock_guard lock(gEnginesMutex);
+            const jlong handle = gNextHandle++;
+            gSpeakerEngines[handle] = std::move(engine);
+            return handle;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return 0;
+        }
+    }
+
+    JNIEXPORT jfloatArray JNICALL Java_ai_vai_app_engine_VaiNative_speakerEmbed(JNIEnv* env, jobject, jlong handle,
+                                                                                jfloatArray jSamples)
+    {
+        try
+        {
+            SpeakerEngine* engine = nullptr;
+            {
+                std::lock_guard lock(gEnginesMutex);
+                auto it = gSpeakerEngines.find(handle);
+                if (it == gSpeakerEngines.end())
+                    throw std::invalid_argument("speakerEmbed: no such handle");
+                engine = it->second.get();
+            }
+            std::vector<float> samples(size_t(env->GetArrayLength(jSamples)));
+            env->GetFloatArrayRegion(jSamples, 0, jsize(samples.size()), samples.data());
+            const std::vector<float> e = engine->embed(samples.data(), samples.size());
+            jfloatArray out = env->NewFloatArray(jsize(e.size()));
+            env->SetFloatArrayRegion(out, 0, jsize(e.size()), e.data());
+            return out;
+        }
+        catch (const std::exception& e)
+        {
+            throwJava(env, e.what());
+            return nullptr;
+        }
+    }
+
+    JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_speakerLastMs(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gSpeakerEngines.find(handle);
+        return it == gSpeakerEngines.end() ? 0.0 : it->second->lastMs;
+    }
+
+    JNIEXPORT jdouble JNICALL Java_ai_vai_app_engine_VaiNative_speakerLoadMs(JNIEnv*, jobject, jlong handle)
+    {
+        std::lock_guard lock(gEnginesMutex);
+        auto it = gSpeakerEngines.find(handle);
+        return it == gSpeakerEngines.end() ? 0.0 : it->second->loadMs;
+    }
+
+    JNIEXPORT void JNICALL Java_ai_vai_app_engine_VaiNative_speakerUnload(JNIEnv*, jobject, jlong handle)
+    {
+        std::unique_ptr<SpeakerEngine> gone;
+        {
+            std::lock_guard lock(gEnginesMutex);
+            auto it = gSpeakerEngines.find(handle);
+            if (it == gSpeakerEngines.end())
+                return;
+            gone = std::move(it->second);
+            gSpeakerEngines.erase(it);
         }
         gone.reset();
         trimAfterUnload();

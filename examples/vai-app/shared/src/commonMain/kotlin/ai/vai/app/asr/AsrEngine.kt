@@ -141,6 +141,12 @@ interface AsrEngineProvider {
     /** Loads the ASR model (seconds); FP16 is a load-time cast of the official weights. */
     fun openAsr(fp16: Boolean = true): AsrEngine
 
+    /** Null when [openSpeaker] can run (diarization), else why not. */
+    fun speakerUnavailable(): AsrUnavailable? = AsrUnavailable.EngineMissing
+
+    /** Loads CAM++ for diarization (a few MB); fp16: a load-time cast of the official FP32 weights. */
+    fun openSpeaker(fp16: Boolean = true): SpeakerEngine = throw IllegalStateException("no speaker model in this build")
+
     /** True for the debug stub: the screen marks its output so it is never taken for real text. */
     val isStub: Boolean get() = false
 }

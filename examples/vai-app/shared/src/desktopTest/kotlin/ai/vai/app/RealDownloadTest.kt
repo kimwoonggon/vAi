@@ -5,6 +5,9 @@
                (LFM2.5-VL 450M, ~0.9 GB) into the model store at its pinned
                revision, SHA-256 checked, through the same ModelsViewModel the
                Models tab uses. Present files are re-hashed, not re-fetched.
+               And CAM++ (diarization, 28 MB) from ModelScope into a scratch
+               store: downloaded, converted on the device (CampplusPt), the
+               result checked by the catalog's SHA-256, the .pt dropped.
 =============================================================================*/
 
 package ai.vai.app
@@ -50,5 +53,26 @@ class RealDownloadTest {
             put("bytes", spec.downloadBytes); put("alreadyPresentBytes", before); put("seconds", seconds)
             put("progressUpdatesSeen", updates); put("sha256Verified", true)
         }.toString())
+    }
+
+    @Test
+    fun campplusFromModelScopeConvertedOnTheDevice() {
+        assumeTrue("real download off (-Pvai.download=true)", System.getProperty("vai.download") == "true")
+        val spec = ModelCatalog.campplus
+        val root = kotlin.io.path.createTempDirectory("vai-campplus").toFile()
+        try {
+            val store = FileModelStore(root)
+            runBlocking {
+                val vm = ModelsViewModel(store, this, Dispatchers.IO)
+                vm.download(spec)!!.join()
+                assertNull(vm.errors[spec.id], "download error")
+            }
+            assertTrue(store.state(spec).complete)
+            val dir = File(store.dir(spec))
+            assertTrue(File(dir, "model.safetensors").length() == spec.converted!!.size)
+            assertTrue(!File(dir, spec.files[0].name).exists(), "the .pt is dropped once converted")
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

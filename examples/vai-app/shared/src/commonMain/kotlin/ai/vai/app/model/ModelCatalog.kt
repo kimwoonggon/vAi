@@ -227,7 +227,27 @@ object ModelCatalog {
         vaiSource = "models/experimental/silerovad", params = 309_633L, kvBytesPerToken = 0, defaultContext = 0,
     )
 
-    val all = listOf(gemma3_1b, llama3_1b, smolvlm2_500m, smolvlm2_256m, qwen3vl_2b, lfm2vl_450m, sam3, qwen3asr_06b, sileroVad)
+    /**
+     * CAM++ speaker embeddings for the voice tab's diarization: 3D-Speaker's official
+     * zh_en-advanced checkpoint (Apache-2.0) from ModelScope at the pinned revision, SHA-256
+     * checked, then copied into model.safetensors on the device (CampplusPt, the twin of the
+     * port's campplus-weights-convertor.py: the same bytes, checked by its SHA-256). The PyTorch
+     * file is deleted afterwards.
+     */
+    val campplus = ModelSpec(
+        id = "campplus", task = Task.ASR, displayName = "CAM++ (speakers)",
+        repo = "iic/speech_campplus_sv_zh_en_16k-common_advanced", revision = "73001f7ab0bbf7a18739f6e0a48bc1bc74f7a271",
+        files = listOf(
+            ModelFile("campplus_cn_en_common.pt", 28044640L, "92f29b94e6948786a26778c9e302525d185bb08c8b9f5252ed98776902840199",
+                url = "https://modelscope.cn/api/v1/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/repo" +
+                    "?Revision=73001f7ab0bbf7a18739f6e0a48bc1bc74f7a271&FilePath=campplus_cn_en_common.pt"),
+        ),
+        converted = ModelFile("model.safetensors", 27816688L, "1df88e43a003df629178e2f903c793bc5bade2044e78cbea7df604125c50d1f2"),
+        licence = Licence("Apache-2.0", "https://github.com/modelscope/3D-Speaker/blob/main/LICENSE", true),
+        vaiSource = "models/experimental/campplus", params = 6_930_720L, kvBytesPerToken = 0, defaultContext = 0,
+    )
+
+    val all = listOf(gemma3_1b, llama3_1b, smolvlm2_500m, smolvlm2_256m, qwen3vl_2b, lfm2vl_450m, sam3, qwen3asr_06b, sileroVad, campplus)
 
     /**
      * VLA: listed so the category is there, not offered. No VLA inference in this app yet

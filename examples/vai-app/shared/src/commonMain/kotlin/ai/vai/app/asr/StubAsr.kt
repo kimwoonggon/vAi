@@ -93,10 +93,14 @@ class StubStreamingAsr : AsrEngine by StubAsr() {
 class StubAsrProvider(
     val vad: () -> VadEngine = { StubVad() },
     val asr: () -> AsrEngine = { StubAsr() },
+    /** Diarization's speaker model, or null (then diarization is not available). */
+    val speaker: (() -> SpeakerEngine)? = null,
 ) : AsrEngineProvider {
     override fun vadUnavailable(): AsrUnavailable? = null
     override fun asrUnavailable(): AsrUnavailable? = null
     override fun openVad(backend: VadBackend) = vad()
     override fun openAsr(fp16: Boolean) = asr()
+    override fun speakerUnavailable(): AsrUnavailable? = if (speaker == null) AsrUnavailable.EngineMissing else null
+    override fun openSpeaker(fp16: Boolean) = (speaker ?: error("no stub speaker"))()
     override val isStub get() = true
 }

@@ -20,6 +20,8 @@ class CatalogAsrProvider(
     private val vad: ((dir: String, backend: VadBackend) -> VadEngine)? = null,
     /** Opens Qwen3-ASR from its model folder, or null when this build has none. */
     private val asr: ((dir: String, fp16: Boolean) -> AsrEngine)? = null,
+    /** Opens CAM++ (diarization) from its model folder, or null when this build has none. */
+    private val speaker: ((dir: String, fp16: Boolean) -> SpeakerEngine)? = null,
 ) : AsrEngineProvider {
     private fun missing(spec: ModelSpec) = spec.files.isEmpty() || !store.state(spec).complete
 
@@ -37,6 +39,15 @@ class CatalogAsrProvider(
 
     override fun openVad(backend: VadBackend): VadEngine =
         (vad ?: throw IllegalStateException("Silero VAD is not in this build"))(store.dir(ModelCatalog.sileroVad), backend)
+
+    override fun speakerUnavailable(): AsrUnavailable? = when {
+        missing(ModelCatalog.campplus) -> AsrUnavailable.ModelsMissing(listOf(ModelCatalog.campplus.id))
+        speaker == null -> AsrUnavailable.EngineMissing
+        else -> null
+    }
+
+    override fun openSpeaker(fp16: Boolean): SpeakerEngine =
+        (speaker ?: throw IllegalStateException("CAM++ is not in this build"))(store.dir(ModelCatalog.campplus), fp16)
 
     override fun openAsr(fp16: Boolean): AsrEngine =
         (asr ?: throw IllegalStateException("Qwen3-ASR is not in this build"))(store.dir(ModelCatalog.qwen3asr_06b), fp16)

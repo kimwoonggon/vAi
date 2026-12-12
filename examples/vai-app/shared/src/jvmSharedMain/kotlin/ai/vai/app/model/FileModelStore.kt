@@ -8,8 +8,8 @@
                deletes it. A cancel keeps the .part for the next try. Plain
                java.net / java.security, so Android can use it as it is.
                SAM 3.1 (no file list) goes through Sam3Preparer instead.
-               A spec with a converted file (Silero VAD) downloads its source
-               (the official ONNX), makes the converted file from it on the
+               A spec with a converted file (Silero VAD, CAM++) downloads its source
+               (the official ONNX / PyTorch file), makes the converted file from it on the
                device, checks that by its own SHA-256 and drops the source.
 =============================================================================*/
 
@@ -41,6 +41,7 @@ class FileModelStore(
     /** The on-device conversion for a spec with a converted file: the downloads' folder in, the bytes out. */
     private fun converter(spec: ModelSpec): ((File) -> ByteArray)? = when (spec.id) {
         ModelCatalog.sileroVad.id -> { d -> ai.vai.app.asr.SileroOnnx.toSafetensors(File(d, spec.files[0].name).readBytes()) }
+        ModelCatalog.campplus.id -> { d -> ai.vai.app.asr.CampplusPt.toSafetensors(File(d, spec.files[0].name), ai.vai.app.asr.CampplusPt.ZH_EN) }
         ModelCatalog.qwen3asr_06b.id -> { d ->
             ai.vai.app.asr.QwenTokenizerJson.build(File(d, "vocab.json").readText(), File(d, "merges.txt").readText(),
                 File(d, "tokenizer_config.json").readText()).encodeToByteArray()

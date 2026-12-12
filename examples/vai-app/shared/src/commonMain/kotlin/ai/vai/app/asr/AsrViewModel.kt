@@ -10,6 +10,11 @@
                without streaming re-transcribes the segment every interval
                instead (partials coalesced; a final cancels its segment's
                running partial). Audio is never written to disk.
+               Diarization (an option; from the next segment on once it is
+               checked): each final segment's audio also goes to CAM++ on the
+               engine thread after its text, and SpeakerTracker names its
+               speaker; the line shows its text first and its speaker label
+               when that comes (Diarization.kt).
 =============================================================================*/
 
 package ai.vai.app.asr
@@ -60,10 +65,19 @@ data class AsrLine(
     val finalizing: Boolean = false,
     /** Debug: the segment's end reaching the app to its text being shown at the pause, ms. */
     val shownAfterMs: Double? = null,
+    /** Diarization: the segment's speaker (1, 2, ...), or null (off, or not known yet). */
+    val speaker: Int? = null,
+    /** Diarization is on and the speaker is still being worked out (the label comes after the text). */
+    val speakerPending: Boolean = false,
+    /** The cosine that named [speaker]; null when inherited (a short segment) or a new speaker. */
+    val speakerScore: Float? = null,
 ) {
     val stableText: String get() = if (stableChars < 0) "" else text.take(stableChars)
     val tentativeText: String get() = if (stableChars < 0) text else text.drop(stableChars)
 }
+
+/** The filterbank's 3 frames (CAM++'s shortest input): 25 ms + 2 x 10 ms. */
+private const val MIN_EMBED_SAMPLES = 400 + 2 * 160
 
 class AsrViewModel(
     private val provider: AsrEngineProvider,
@@ -122,6 +136,27 @@ class AsrViewModel(
      */
     var capMs by mutableStateOf(12_000)
     var settingsOpen by mutableStateOf(false)
+    /**
+     * Speaker diarization (the settings' check box). It acts from the next segment that ends: that
+     * segment's line and every later one get a speaker label; unchecked, new lines get none.
+     */
+    var diarization by mutableStateOf(false)
+    /** Why diarization cannot run (CAM++ not installed, no engine), or null. */
+    var speakerMissing by mutableStateOf(provider.speakerUnavailable())
+        private set
+    /** CAM++ in FP16 (a load-time cast; on the Xclipse phone the only choice). */
+    var speakerFp16 = true
+    /** The last segment's embedding time, ms (the debug line). */
+    var speakerMs by mutableStateOf(0.0)
+        private set
+    /** How many speakers the session has named so far. */
+    var speakerCount by mutableStateOf(0)
+        private set
+    /** Names the speakers; its threshold is tunable (debug). Reset at each start and by clear(). */
+    val speakers = SpeakerTracker()
+    private var speakerEngine: SpeakerEngine? = null
+    /** Diarization will label the next final (checked, and CAM++ can run). */
+    private val diarizing: Boolean get() = diarization && speakerMissing == null
     /**
      * Debug only (comparisons; not in the settings): run Silero VAD on vAi instead. Null: the
      * default. A change takes effect at the next start.
@@ -196,6 +231,7 @@ class AsrViewModel(
     fun refresh() {
         unavailable = provider.vadUnavailable()
         asrMissing = provider.asrUnavailable()
+        speakerMissing = provider.speakerUnavailable()
     }
 
     private fun ui(block: () -> Unit) { scope.launch { block() } }
@@ -271,6 +307,7 @@ class AsrViewModel(
         segmenter.minIntervalMs = 0
         inputStart = kotlin.time.TimeSource.Monotonic.markNow()
         fedSamples = 0; fedAtS = 0.0
+        speakers.reset(); speakerCount = 0
         segmenter.reset()
         framer.reset()
         val ch = Channel<FloatArray>(Channel.UNLIMITED)
@@ -348,6 +385,7 @@ class AsrViewModel(
                     asr = provider.openAsr(true)
                     ui { enginesLoaded = true }
                 }
+                if (diarizing) openSpeaker()
             }
             openBackend = backend
         } finally {
@@ -496,6 +534,7 @@ class AsrViewModel(
                 "\"shownAfterMs\":${shownAfter.toInt()},\"finalAfterMs\":${((inputClockS() - j.arrivedS) * 1000).toInt()}}")
         }
         val latency = if (j.reason == "silence") (inputClockS() - j.arrivedS) * 1000 else null
+        val pending = diarizing && !stopped
         ages += ageMs(u.segmentS)
         val mean = ages.average()
         val t = (if (stats.cancelled && u.text.length < shown.length) shown else u.text).trim()
@@ -507,8 +546,55 @@ class AsrViewModel(
             lastPassMs = stats.totalMs
             transcribing = false
             if (t.isNotEmpty()) lines.add(AsrLine(j.segment, j.startS, j.endS, t, final = true, stats = stats,
-                language = u.language, latencyMs = latency, meanAgeMs = mean, revisedFrom = revised?.takeIf { it != t }))
+                language = u.language, latencyMs = latency, meanAgeMs = mean, revisedFrom = revised?.takeIf { it != t },
+                speakerPending = pending))
             if (partial?.segment == j.segment) partial = null
+        }
+        if (pending) diarize(j)
+    }
+
+    /** Loads CAM++ (engine thread) if it is not loaded; false when it cannot run. */
+    private fun openSpeaker(): Boolean {
+        if (speakerEngine != null) return true
+        return try {
+            speakerEngine = provider.openSpeaker(speakerFp16)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ui { error = e.message ?: e.toString(); diarization = false }
+            false
+        }
+    }
+
+    /**
+     * Diarization of a final segment (engine thread, after its text is shown): its embedding, its
+     * speaker, then the label on its line.
+     */
+    private fun diarize(j: AsrJob) {
+        val label: AsrLine.() -> AsrLine
+        if (!openSpeaker()) {
+            label = { copy(speakerPending = false) }
+        } else {
+            val engine = speakerEngine!!
+            val durationS = j.audio.size.toDouble() / ASR_SAMPLE_RATE
+            val turn = try {
+                // A segment too short for the filterbank (under 40 ms) has no embedding: it inherits.
+                speakers.assign(if (j.audio.size >= MIN_EMBED_SAMPLES) engine.embed(j.audio) else null, durationS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                ui { error = e.message ?: e.toString() }
+                null
+            }
+            val ms = engine.lastMs
+            val count = speakers.speakerCount
+            ui { speakerMs = ms; speakerCount = count }
+            label = { copy(speaker = turn?.speaker, speakerPending = false, speakerScore = turn?.score?.takeIf { !it.isNaN() }) }
+        }
+        ui {
+            val i = lines.indexOfLast { it.segment == j.segment }
+            if (i >= 0) lines[i] = lines[i].label()
         }
     }
 
@@ -575,18 +661,20 @@ class AsrViewModel(
         if (!j.final && !stats.cancelled) segmenter.minIntervalMs = (stats.totalMs * 1.2).toInt()
         val latency = if (j.final && j.reason == "silence") (inputClockS() - j.arrivedS) * 1000 else null
         val byUser = userCancelled
+        val pending = j.final && diarizing && !stats.cancelled
         ui {
             lastPassMs = stats.totalMs
             transcribing = queueSize() > 0
             if (stats.cancelled && !(j.final && byUser)) return@ui   // a partial superseded by its final
             if (j.final) {
                 if (t.isNotEmpty()) lines.add(AsrLine(j.segment, j.startS, j.endS, t, final = true, stats = stats,
-                    language = stats.language, latencyMs = latency))
+                    language = stats.language, latencyMs = latency, speakerPending = pending))
                 if (partial?.segment == j.segment) partial = null
             } else {
                 partial = AsrLine(j.segment, j.startS, j.endS, t, final = false, streaming = false, stats = stats, language = stats.language)
             }
         }
+        if (pending) diarize(j)
     }
 
     private fun queueSize() = queue.size
@@ -605,10 +693,12 @@ class AsrViewModel(
     fun clear() {
         lines.clear()
         if (!recording) partial = null
+        speakers.reset(); speakerCount = 0
     }
 
-    /** The final lines as plain text, one per line. */
-    fun transcriptText(): String = lines.filter { !it.vadOnly }.joinToString("\n") { it.text }
+    /** The final lines as plain text, one per line; [speakerName] labels a diarized line ("Speaker 1: ..."). */
+    fun transcriptText(speakerName: (Int) -> String = { "S$it" }): String =
+        lines.filter { !it.vadOnly }.joinToString("\n") { l -> l.speaker?.let { speakerName(it) + ": " + l.text } ?: l.text }
 
     /** Segment boundaries as "start-end" seconds, one per line (QA log). */
     fun segmentsText(): String = lines.joinToString("\n") { "${it.startS}-${it.endS}" }
@@ -617,8 +707,8 @@ class AsrViewModel(
     suspend fun releaseModel(): Boolean {
         if (recording) return false
         withContext(worker) {
-            asr?.close(); vad?.close()
-            asr = null; vad = null
+            asr?.close(); vad?.close(); speakerEngine?.close()
+            asr = null; vad = null; speakerEngine = null
         }
         enginesLoaded = false
         openBackend = null

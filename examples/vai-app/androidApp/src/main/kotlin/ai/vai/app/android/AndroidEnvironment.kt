@@ -104,7 +104,7 @@ class AndroidEnvironment(private val context: Context) {
 
     fun asrProvider(): ai.vai.app.asr.AsrEngineProvider =
         if (debugStubAsr) ai.vai.app.asr.StubAsrProvider(asr = { ai.vai.app.asr.StubAsr(tokenDelayMs = 60, sleep = { Thread.sleep(it) }) })
-        else ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener)
+        else ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener, ai.vai.app.asr.NativeSpeaker.opener)
 
     /** The models in memory across the tabs: checked against what the system has (1.5 GB kept free) and the 4.5 GB GPU budget. */
     val memReader by lazy { ai.vai.app.monitor.MemReader(useAvail = true) }

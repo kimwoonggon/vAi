@@ -84,7 +84,7 @@ tasks.named<Test>("desktopTest") {
     providers.gradleProperty("vai.modelsDir").orNull?.let { systemProperty("vai.modelsDir", it) }
     providers.gradleProperty("vai.smokeModels").orNull?.let { systemProperty("vai.smokeModels", it) }
     providers.gradleProperty("vai.sam3.import").orNull?.let { systemProperty("vai.sam3.import", it) }
-    for (k in listOf("vai.sileroOnnx", "vai.sileroDir", "vai.vadWavs", "vai.qwenFiles", "vai.qwenTokenizerRef", "vai.qwenDir", "vai.asrWavs"))
+    for (k in listOf("vai.sileroOnnx", "vai.sileroDir", "vai.vadWavs", "vai.campplusPt", "vai.campplusDir", "vai.speakerWavs", "vai.qwenFiles", "vai.qwenTokenizerRef", "vai.qwenDir", "vai.asrWavs"))
         providers.gradleProperty(k).orNull?.let { systemProperty(k, it) }
     // tools/qa_sam3.py: the SAM 3.1 prompt x photo QA plan (Sam3QaTest).
     providers.gradleProperty("vai.qa").orNull?.let { systemProperty("vai.qa", it) }

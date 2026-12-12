@@ -50,6 +50,7 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
@@ -239,7 +240,9 @@ private fun Transcript(vm: AsrViewModel, modifier: Modifier) {
     }
     LazyColumn(modifier.fillMaxWidth().testTag("asr_transcript"), state = list, contentPadding = PaddingValues(12.dp)) {
         items(vm.lines.size) { i -> TranscriptLine(vm.lines[i], Modifier.testTag("asr_line_$i")) }
-        if (p != null) item { TranscriptLine(p, Modifier.testTag("asr_partial")) }
+        // While diarization is on, the open segment's speaker is not known yet: a pending chip.
+        if (p != null) item { TranscriptLine(if (vm.diarization && vm.speakerMissing == null && !p.vadOnly) p.copy(speakerPending = true) else p,
+            Modifier.testTag("asr_partial")) }
     }
 }
 
@@ -249,6 +252,7 @@ private fun TranscriptLine(l: AsrLine, modifier: Modifier) {
         Text(clockTime(l.startS), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.width(56.dp).padding(top = 3.dp))
         Column(Modifier.weight(1f)) {
+            if (l.speaker != null || l.speakerPending) SpeakerChip(l)
             if (l.vadOnly) {
                 Text(if (l.final) tr("asr.segment", clockTime(l.endS), duration((l.endS - l.startS) * 1000)) else tr("asr.speaking") + "…",
                     style = MaterialTheme.typography.bodyLarge,
@@ -304,6 +308,28 @@ private fun FinalText(l: AsrLine) {
     }
 }
 
+/** The colours speakers 1, 2, ... take (then again from the first). */
+private val speakerColors = listOf(
+    Color(0xFF1E88E5), Color(0xFFE53935), Color(0xFF43A047), Color(0xFF8E24AA),
+    Color(0xFFFB8C00), Color(0xFF00897B), Color(0xFF6D4C41), Color(0xFFD81B60),
+)
+
+/** The line's speaker (diarization), above its text: "Speaker 2", or "Speaker …" until it is known. */
+@Composable
+private fun SpeakerChip(l: AsrLine) {
+    val n = l.speaker
+    val color = if (n == null) MaterialTheme.colorScheme.outline else speakerColors[(n - 1) % speakerColors.size]
+    Surface(shape = RoundedCornerShape(6.dp), color = color.copy(alpha = if (n == null) 0.12f else 0.18f),
+        modifier = Modifier.padding(bottom = 3.dp).testTag(if (n == null) "asr_speaker_pending" else "asr_speaker_chip")) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)) {
+            Box(Modifier.size(8.dp).background(color, CircleShape))
+            Text(if (n == null) tr("asr.speaker.pending") else tr("asr.speaker", n),
+                style = MaterialTheme.typography.labelMedium, color = if (n == null) MaterialTheme.colorScheme.onSurfaceVariant else color,
+                modifier = Modifier.padding(start = 4.dp))
+        }
+    }
+}
+
 /** The language the model heard, small, under the line. */
 @Composable
 private fun LanguageChip(language: String) {
@@ -319,6 +345,8 @@ private fun LanguageChip(language: String) {
 private fun Controls(vm: AsrViewModel) {
     val platform = LocalPlatform.current
     val clipboard = LocalClipboardManager.current
+    val speakerWord = tr("asr.speaker", "{0}")
+    val speakerName: (Int) -> String = { speakerWord.replace("{0}", it.toString()) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     val ready = vm.unavailable == null
@@ -346,11 +374,11 @@ private fun Controls(vm: AsrViewModel) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { platform.pickAudioAsync { p -> if (p != null) vm.transcribeFile(p) } },
                     enabled = ready && !vm.recording, modifier = Modifier.testTag("asr_file")) { Icon(Icons.Outlined.AudioFile, tr("asr.file")) }
-                IconButton(onClick = { clipboard.setText(AnnotatedString(vm.transcriptText())); copied = true },
+                IconButton(onClick = { clipboard.setText(AnnotatedString(vm.transcriptText(speakerName))); copied = true },
                     enabled = vm.lines.isNotEmpty(), modifier = Modifier.testTag("asr_copy")) {
                     Icon(Icons.Outlined.ContentCopy, tr("asr.copy"))
                 }
-                if (platform.canShare) IconButton(onClick = { platform.share(vm.transcriptText()) }, enabled = vm.lines.isNotEmpty(),
+                if (platform.canShare) IconButton(onClick = { platform.share(vm.transcriptText(speakerName)) }, enabled = vm.lines.isNotEmpty(),
                     modifier = Modifier.testTag("asr_share")) { Icon(Icons.Outlined.Share, tr("asr.share")) }
                 IconButton(onClick = { vm.clear() }, enabled = vm.lines.isNotEmpty() && !vm.recording,
                     modifier = Modifier.testTag("asr_clear")) { Icon(Icons.Outlined.DeleteSweep, tr("asr.clear")) }
@@ -388,6 +416,20 @@ private fun AsrSettings(vm: AsrViewModel) {
         Text(tr("asr.settings.engines") + (vm.vadLoadMs?.let { " " + tr("asr.vad.loaded", duration(it)) } ?: ""),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.testTag("asr_engines_note"))
+    }
+    Section(tr("asr.settings.diarization"), icon = Icons.Outlined.RecordVoiceOver) {
+        val missing = vm.speakerMissing
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(tr("asr.diarization.toggle"), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            androidx.compose.material3.Switch(vm.diarization, { vm.diarization = it }, enabled = missing == null,
+                modifier = Modifier.testTag("asr_diarization"))
+        }
+        Text(when (missing) {
+            null -> tr("asr.diarization.note") + (if (vm.speakerCount > 0) " " + tr("asr.diarization.count", vm.speakerCount) else "")
+            is AsrUnavailable.ModelsMissing -> tr("asr.diarization.missing", ModelCatalog.campplus.displayName)
+            AsrUnavailable.EngineMissing -> tr("asr.diarization.engine")
+        }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("asr_diarization_note"))
     }
     Section(tr("asr.settings.silence"), icon = Icons.Outlined.Tune) {
         val opts = listOf(400, 800, 1200)

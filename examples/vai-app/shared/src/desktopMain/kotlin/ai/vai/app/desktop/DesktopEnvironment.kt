@@ -146,7 +146,7 @@ class DesktopEnvironment(
     val diagnostics: DiagnosticsSource = DesktopDiagnostics(),
     val worker: CoroutineDispatcher = engineDispatcher,
     val io: CoroutineDispatcher = Dispatchers.IO,
-    val asrProvider: ai.vai.app.asr.AsrEngineProvider = ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener),
+    val asrProvider: ai.vai.app.asr.AsrEngineProvider = ai.vai.app.asr.CatalogAsrProvider(store, ai.vai.app.asr.NativeVad.opener, ai.vai.app.asr.NativeAsr.opener, ai.vai.app.asr.NativeSpeaker.opener),
     val audio: ai.vai.app.asr.AudioInput = ai.vai.app.asr.DesktopAudioInput(),
     /** The resource monitor (the app turns it on; tests leave it off: its loop never ends). */
     val monitor: Boolean = false,
